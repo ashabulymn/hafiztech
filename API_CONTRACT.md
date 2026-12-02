@@ -48,7 +48,7 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
   - `GET /api/connections/youtube/oauth/callback?code&state` → tukar code → token, ambil channel, simpan koneksi `connected`; redirect ke `/?youtube=connected` (gagal → `/?youtube=error&reason=...`)
   - `POST /api/connections/{id}/youtube/refresh` → `{refreshed,verified,channel,expires_at}` (refresh + cek channel)
   - `GET /api/connections/{id}/youtube/channel` → `{channel_id,title,subscribers,videos}`
-  - **DIPARKIR 2 Des 19:08 WIB (perintah akhi): metode login YouTube = API Key + Cookie saja; tombol OAuth dihapus dari UI, endpoint backend tetap ada.**
+  - **DIPARKIR 2 Des 19:08 WIB lalu DIKEMBALIKAN 2 Des 19:52 WIB (perintah akhi "plus oauth tolong tambahkan") sebagai metode ketiga, di samping API Key + Cookie.**
 - YouTube API Key + Cookie (2 Des 2026):
   - `POST /api/connections` `{platform:"youtube", account_name, api_key, auth_method:"api"}` atau `{..., cookie, auth_method:"cookie"}` → status awal `unverified`; cookie ter-mask, tidak pernah dikirim utuh
   - Verify API key → `videos.list` video publik; verify Cookie → halaman utama YouTube (`isLoggedIn`)

@@ -587,13 +587,15 @@ async function pageConnection(page) {
     '<div id="yt-result" class="mt8"></div></div>'
     :
     '<div class="card mb16"><div class="space-between"><h2>YouTube</h2><span class="pill gray">belum terhubung</span></div>' +
-    '<p class="muted small mt8">Dua cara login — tanpa OAuth: <b>API Key</b> (untuk video Publik/Tidak publik) atau <b>Cookie</b> (login penuh — bisa cek video Pribadi milik sendiri).</p>' +
+    '<p class="muted small mt8">Tiga cara login: <b>API Key</b> (untuk video Publik/Tidak publik), <b>Cookie</b> (login penuh — bisa cek video Pribadi milik sendiri), atau <b>Google OAuth</b> (baca channel + upload).</p>' +
     '<div class="form-grid mt12"><div class="field"><label>Metode</label><select id="yt-method"><option value="api">API Key</option><option value="cookie">Cookie</option></select></div>' +
     '<div class="field"><label>Nama akun</label><input id="yt-name" placeholder="mis. Domang\'s World" autocomplete="off"></div>' +
     '<div class="field" id="yt-key-wrap"><label>API Key</label><input id="yt-key" type="password" placeholder="API key YouTube Data API v3" autocomplete="off"></div>' +
     '<div class="field" id="yt-cookie-wrap" style="display:none"><label>Cookie (cookies.txt / header Cookie)</label><textarea id="yt-cookie" rows="3" placeholder="Tempel isi cookies.txt atau header Cookie dari youtube.com"></textarea></div></div>' +
     '<div class="row mt12" style="flex-wrap:wrap;gap:8px"><button class="btn" id="yt-save">Simpan &amp; Verifikasi</button>' +
     '<button class="btn secondary sm" id="yt-guide-toggle">Panduan</button></div>' +
+    '<div class="mt12" style="border-top:1px solid var(--border);padding-top:12px"><p class="muted small">Atau login dengan Google (OAuth) — bisa baca channel + upload. Butuh client OAuth yang sudah dikonfigurasi di server.</p>' +
+    '<div class="row mt8"><button class="btn secondary" id="yt-connect">Hubungkan YouTube (Google)</button></div></div>' +
     '<div id="yt-guide" style="display:none">' + ytGuideHtml + '</div>' +
     '<div id="yt-result" class="mt8"></div></div>';
   page.innerHTML =
@@ -653,8 +655,12 @@ async function pageConnection(page) {
       toast("Koneksi dihapus.", "ok"); renderPage();
     } catch (e) { apiErrorToast(e); }
   });
-  // YouTube handlers — metode API Key / Cookie (2 Des 2026). OAuth diparkir:
-  // tombol Hubungkan dihapus dari UI, endpoint backend tetap ada.
+  // YouTube handlers — metode API Key / Cookie + OAuth (2 Des 2026).
+  const ytConnect = $("#yt-connect", page);
+  if (ytConnect) ytConnect.onclick = async () => {
+    try { const d = await apiGet("/api/connections/youtube/oauth/start"); if (d.auth_url) window.location.href = d.auth_url; }
+    catch (e) { apiErrorToast(e); }
+  };
   const ytMethod = $("#yt-method", page);
   if (ytMethod) {
     const toggleYtFields = () => {
