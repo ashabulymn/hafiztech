@@ -880,12 +880,14 @@ async function pageProvider(page) {
     '<div class="grid grid4">' + (typeCards || '<p class="empty">Tidak ada tipe provider.</p>') + "</div>" +
     '<div class="card mt16"><h2>Providers</h2><div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Type</th><th>Base URL</th><th>API Key</th><th>Auth Type</th><th>Models</th><th>Actions</th></tr></thead><tbody>' +
     (rows || '<tr><td colspan="7"><p class="empty">Belum ada provider.</p></td></tr>') + "</tbody></table></div></div>" +
-    '<div class="card mt16"><h3>Add Provider</h3><p class="muted small">Untuk muse2api: pilih tipe <b>OpenAI</b> lalu isi Base URL kustom muse2api Anda.</p>' +
+    '<div class="card mt16"><h3>Add Provider</h3><p class="muted small">Untuk endpoint yang OpenAI-compatible: pilih tipe <b>OpenAI</b> lalu isi Base URL kustom Anda.</p>' +
     '<div class="form-grid mt12"><div class="field"><label>Type</label><select id="pv-type">' + typeOptions + '</select></div>' +
-    '<div class="field"><label>Name</label><input id="pv-name" placeholder="mis. muse2api"></div>' +
+    '<div class="field"><label>Name</label><input id="pv-name" placeholder="mis. OpenAI"></div>' +
     '<div class="field"><label>Base URL (opsional)</label><input id="pv-url" placeholder="https://..."></div>' +
     '<div class="field"><label>API Key (opsional)</label><input id="pv-key" type="password" placeholder="sk-..."></div>' +
-    '<div class="field"><label>Auth Type (opsional)</label><input id="pv-auth" placeholder="mis. bearer"></div></div>' +
+    '<div class="field"><label>Auth Type (opsional)</label><input id="pv-auth" placeholder="mis. bearer"></div>' +
+    '<div class="field"><label>Models (opsional)</label><input id="pv-models" placeholder="gpt-4o, gpt-4o-mini"></div>' +
+    '<div class="field"><label>Modality model di atas</label><select id="pv-models-mod"><option value="chat">chat</option><option value="image">image</option><option value="video">video</option></select></div></div>' +
     '<button class="btn" id="pv-add">Add Provider</button><div id="pv-msg" class="mt8"></div></div>' +
     '<div class="card mt16"><h3>Router Settings</h3><p class="muted small">Pilih model default per modality, atau biarkan router memilih otomatis.</p>' +
     '<div class="form-grid mt12"><div class="field"><label>Auto Router</label><div class="row"><button class="toggle' + (router.auto ? " on" : "") + '" id="rt-auto"></button><span><b>' + (router.auto ? "ON" : "OFF") + "</b></span></div></div>" +
@@ -899,8 +901,8 @@ async function pageProvider(page) {
     const type = $("#pv-type", page).value, name = $("#pv-name", page).value.trim();
     if (!name) { toast("Isi nama provider.", "error"); return; }
     try {
-      await apiPost("/api/providers", { type, name, base_url: $("#pv-url", page).value.trim() || undefined, api_key: $("#pv-key", page).value.trim() || undefined, auth_type: $("#pv-auth", page).value.trim() || undefined });
-      toast("Provider ditambahkan.", "ok"); renderPage();
+      const d = await apiPost("/api/providers", { type, name, base_url: $("#pv-url", page).value.trim() || undefined, api_key: $("#pv-key", page).value.trim() || undefined, auth_type: $("#pv-auth", page).value.trim() || undefined, models: $("#pv-models", page).value.trim() || undefined, models_modality: $("#pv-models-mod", page).value });
+      toast("Provider ditambahkan." + (d.models_added ? " (" + d.models_added + " model)" : ""), "ok"); renderPage();
     } catch (e) { apiErrorToast(e); }
   };
   $("#rt-save", page).onclick = async () => {

@@ -167,6 +167,23 @@ class ProviderIn(BaseModel):
     base_url: str | None = None
     api_key: str | None = None
     auth_type: str = "api_key"
+    # Extra models at creation: comma-separated string ("a, b") or list.
+    # Added on top of the type's defaults, duplicates skipped.
+    models: str | list[str] | None = None
+    models_modality: str = "chat"
+
+
+def parse_models(value: str | list[str] | None) -> list[str]:
+    """Split comma-separated models (or a list) into clean unique names."""
+    if value is None:
+        return []
+    items = value.split(",") if isinstance(value, str) else value
+    out: list[str] = []
+    for item in items:
+        name = str(item).strip()
+        if name and name not in out:
+            out.append(name)
+    return out
 
 
 @router.post("/providers")
@@ -175,6 +192,9 @@ def add_provider(body: ProviderIn, account: dict = CurrentAccount):
     (OpenAI-compatible endpoint) — muse2api is not a separate provider type."""
     if body.type not in PROVIDER_TYPES:
         raise HTTPException(status_code=400, detail="Tipe provider tidak dikenal")
+    if body.models_modality not in ("chat", "image", "video"):
+        raise HTTPException(status_code=400, detail="Modality tidak dikenal")
+    extra_models = parse_models(body.models)
     base_url = (body.base_url or PROVIDER_TYPES[body.type]["base_url"]).rstrip("/")
     with connect() as conn:
         cur = conn.execute(
@@ -183,12 +203,25 @@ def add_provider(body: ProviderIn, account: dict = CurrentAccount):
             (account["id"], body.type, body.name, base_url, body.api_key, body.auth_type, now_iso()),
         )
         pid = cur.lastrowid
+        existing = {r[0] for r in conn.execute(
+            "SELECT model FROM provider_models WHERE provider_id = ?", (pid,)).fetchall()}
         for model, modality in PROVIDER_TYPES[body.type]["models"]:
             conn.execute(
                 "INSERT INTO provider_models (provider_id, model, modality) VALUES (?, ?, ?)",
                 (pid, model, modality))
+            existing.add(model)
+        added = 0
+        for model in extra_models:
+            if model in existing:
+                continue
+            conn.execute(
+                "INSERT INTO provider_models (provider_id, model, modality) VALUES (?, ?, ?)",
+                (pid, model, body.models_modality))
+            existing.add(model)
+            added += 1
         row = row_to_dict(conn.execute("SELECT * FROM providers WHERE id = ?", (pid,)).fetchone())
     row["api_key_masked"] = mask_secret(row.pop("api_key", None))
+    row["models_added"] = added
     return row
 
 
