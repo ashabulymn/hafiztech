@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from ..auth import CurrentAccount
 from ..db import connect, now_iso, row_to_dict
+from ..services import active_rules, assigned_bibles, project_memory, router_pick
 
 router = APIRouter(prefix="/api", tags=["prompts"])
 
@@ -102,6 +103,97 @@ def archive_chatroom(chatroom_id: int, body: dict, account: dict = CurrentAccoun
         conn.execute("UPDATE chatrooms SET archived = ? WHERE id = ?",
                      (1 if archived else 0, chatroom_id))
     return {"archived": archived}
+
+
+OPENAI_COMPATIBLE_TYPES = ("openai", "deepseek")
+
+
+def _leader_system_prompt(conn, room: dict) -> str:
+    """System prompt for the chatroom leader: project identity + bible
+    rules + project memory. Generic rooms get a plain assistant prompt."""
+    if not room.get("project_id"):
+        return (
+            "Kamu adalah asisten di dalam aplikasi HAFIZTECH. Jawab dengan "
+            "singkat, jelas, dan jujur dalam Bahasa Indonesia. Jangan pernah "
+            "mengaku sudah melakukan sesuatu yang belum kamu lakukan — kalau "
+            "sebuah perintah butuh tindakan di aplikasi (mis. membuka browser, "
+            "login, upload), jelaskan langkahnya atau arahkan ke menu yang tepat."
+        )
+    project = row_to_dict(conn.execute(
+        "SELECT * FROM projects WHERE id = ?", (room["project_id"],)).fetchone())
+    parts = []
+    name = project["name"] if project else room["name"]
+    parts.append(
+        f"Kamu adalah Leader project '{name}' di aplikasi HAFIZTECH. "
+        "Tugasmu: membantu owner menjalankan project ini — menjawab pertanyaan, "
+        "menjelaskan rencana, dan mengarahkan langkah berikutnya. Jawab singkat, "
+        "jelas, dan jujur dalam Bahasa Indonesia. Jangan pernah mengaku sudah "
+        "melakukan sesuatu yang belum kamu lakukan. Kalau owner meminta tindakan "
+        "di aplikasi (mis. membuka browser, login ke platform, upload), jelaskan "
+        "langkahnya atau arahkan ke menu yang tepat — jangan berpura-pura sudah "
+        "mengerjakannya.")
+    if project and project.get("description"):
+        parts.append(f"Deskripsi project: {project['description']}")
+    if project and project.get("niche"):
+        parts.append(f"Niche: {project['niche']}")
+    rules = []
+    for bible in assigned_bibles(conn, room["project_id"]):
+        for rule in active_rules(conn, bible["id"]):
+            rules.append(f"- [{bible['name']}] {rule['text']}")
+            if len(rules) >= 80:
+                break
+        if len(rules) >= 80:
+            break
+    if rules:
+        parts.append("ATURAN PROJECT (bible — harus dipatuhi saat generate):\n" + "\n".join(rules))
+    memories = [f"- {m['content']}" for m in project_memory(conn, room["project_id"], limit=20)]
+    if memories:
+        parts.append("MEMORY PROJECT (fakta/contoh dari owner):\n" + "\n".join(memories))
+    return "\n\n".join(parts)
+
+
+def _leader_model_reply(account_id: int, room: dict, text: str):
+    """Ask the configured chat model to answer in the chatroom.
+
+    Returns (reply_text, note): reply_text is None when the model could
+    not answer, and note explains why (shown honestly to the user)."""
+    picked = router_pick(account_id, "chat")
+    model = picked.get("model")
+    if not model:
+        return None, "belum ada model chat yang terdaftar di Provider"
+    if model.get("provider_type") not in OPENAI_COMPATIBLE_TYPES:
+        return None, (f"provider '{model.get('provider_name')}' bertipe "
+                      f"{model.get('provider_type')} — belum didukung untuk chat")
+    with connect() as conn:
+        prov = row_to_dict(conn.execute(
+            "SELECT api_key, base_url FROM providers WHERE id = ? AND account_id = ?",
+            (model["provider_id"], account_id)).fetchone())
+        system = _leader_system_prompt(conn, room)
+        history = [dict(r) for r in conn.execute(
+            "SELECT role, body FROM chat_messages WHERE chatroom_id = ? "
+            "ORDER BY id DESC LIMIT 10", (room["id"],)).fetchall()][::-1]
+    if not prov or not prov.get("api_key"):
+        return None, f"provider '{model.get('provider_name')}' belum punya API key"
+    base_url = (prov.get("base_url") or model.get("base_url") or "").rstrip("/")
+    messages = [{"role": "system", "content": system}]
+    for h in history:
+        messages.append({"role": "assistant" if h["role"] == "assistant" else "user",
+                         "content": h["body"]})
+    try:
+        resp = httpx.post(
+            base_url + "/chat/completions",
+            headers={"Authorization": f"Bearer {prov['api_key']}"},
+            json={"model": model["model"], "messages": messages, "temperature": 0.7},
+            timeout=90)
+        if resp.status_code != 200:
+            return None, f"provider menjawab HTTP {resp.status_code}"
+        content = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        content = content.strip()
+        if not content:
+            return None, "provider mengembalikan jawaban kosong"
+        return content[:4000], None
+    except Exception as e:
+        return None, f"gagal menghubungi provider: {str(e)[:120]}"
 
 
 def _assistant_reply(conn, chatroom_id: int, body: str):
@@ -233,18 +325,30 @@ def send_chat_message(chatroom_id: int, body: MessageIn, account: dict = Current
             "Atau ucapkan 'semua accept dan otomatis' untuk melewati persetujuan ke depannya.",
             approval=approval)
 
-    # Project chatroom: store the owner's answers as project memory.
+    # Project chatroom: store the owner's answers as project memory,
+    # then let the configured chat model actually answer (2 Des 2026:
+    # sebelumnya semua pesan dijawab kalimat baku "Dicatat ke memory
+    # project" tanpa pernah memanggil model — itu sebabnya chat selalu
+    # terlihat sama).
     if room.get("project_id"):
         with connect() as conn:
             conn.execute(
                 "INSERT INTO project_memory (project_id, content, kind, created_at) VALUES (?, ?, 'fact', ?)",
                 (room["project_id"], text, now_iso()))
+        reply_text, note = _leader_model_reply(account["id"], room, text)
+        if reply_text:
+            return reply_with(reply_text, model_reply=True)
         return reply_with(
             "Dicatat ke memory project. Leader akan memakai ini sebagai aturan/contoh "
-            "saat generate — dan bila ini aturan tetap, saya akan mempelajarinya ke bible.")
+            "saat generate — dan bila ini aturan tetap, saya akan mempelajarinya ke bible."
+            + (f" (Catatan: {note}.)" if note else ""))
+    reply_text, note = _leader_model_reply(account["id"], room, text)
+    if reply_text:
+        return reply_with(reply_text, model_reply=True)
     return reply_with(
         "Baik, saya catat. Perintahkan saya lewat chat ini — misalnya 'buatkan project <nama>', "
-        "'install <nama> dari <link>', atau tanyakan status project Anda.")
+        "'install <nama> dari <link>', atau tanyakan status project Anda."
+        + (f" (Catatan: {note}.)" if note else ""))
 
 
 # ---------------------------------------------------------------- approvals
