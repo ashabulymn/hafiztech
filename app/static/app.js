@@ -1304,7 +1304,7 @@ async function pageAddProject(page) {
     '<div class="field"><label>Description</label><textarea id="np-desc" rows="3" placeholder="Deskripsi project..."></textarea></div>' +
     '<div class="form-grid"><div class="field"><label>Template</label><select id="np-tpl">' + tplOptions + '</select></div>' +
     '<div class="field"><label>Niche</label><input id="np-niche" placeholder="mis. edukasi, kuliner"></div>' +
-    '<div class="field"><label>Timezone</label><select id="np-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option></select></div></div>' +
+    '<div class="field"><label>Timezone</label><select id="np-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option><option value="America/New_York">America/New_York (ET)</option></select></div></div>' +
     '<button class="btn" id="np-create">Create Project</button><div id="np-msg" class="mt8"></div></div>';
 
   $("#np-create", page).onclick = async () => {
@@ -1469,7 +1469,7 @@ async function pageProject(page, id) {
         '<button class="btn ghost sm" style="color:var(--red)" data-sch-del="' + esc(s.id) + '">Delete</button></div></div></div>').join("") : '<p class="empty">Belum ada jadwal.</p>') +
       '<h3 class="mt16 mb8">Create Schedule</h3><div class="form-grid"><div class="field"><label>Name</label><input id="ns-name" placeholder="Nama jadwal"></div>' +
       '<div class="field"><label>Time (HH:MM)</label><input id="ns-time" type="time" value="09:00"></div>' +
-      '<div class="field"><label>Timezone</label><select id="ns-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option></select></div>' +
+      '<div class="field"><label>Timezone</label><select id="ns-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option><option value="America/New_York">America/New_York (ET)</option></select></div>' +
       '<div class="field"><label>Task</label><input id="ns-task" placeholder="Tugas yang dijalankan"></div></div>' +
       '<button class="btn" id="ns-add">Create Schedule</button><div id="ns-msg" class="mt8"></div></div>';
     $("#ns-add", box).onclick = async () => {
