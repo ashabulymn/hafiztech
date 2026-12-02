@@ -145,7 +145,7 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `DELETE /api/projects/{id}/schedules/{id}` → `{deleted}`
 - `POST /api/projects/{id}/schedules/{id}/toggle` `{enabled}` → `{schedule_id,enabled}`
 - `POST /api/projects/{id}/schedules/{id}/dry-run` → `{schedule_id,dry_run:true,posted:false,message}`
-- `POST /api/projects/{id}/schedules/{id}/run` → `{schedule_id,status,posted,note}` (400 when automation OFF)
+- `POST /api/projects/{id}/schedules/{id}/run` → `{schedule_id,status,posted,note}` (400 when automation OFF). `posted` SELALU `false` sampai upload nyata diimplementasikan (koreksi 3 Des 2026); `note` menjelaskan alasannya dengan jujur.
 - `POST /api/projects/{id}/schedules/{id}/retry` → run result or `{status:max_retries}`
 - `GET /api/projects/{id}/log?kind=` → `{log}`
 - `GET /api/projects/{id}/memory` → `{memory}`

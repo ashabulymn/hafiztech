@@ -162,9 +162,13 @@ def test_scheduler_dry_run_run_retry_and_wib(client, owner, monkeypatch):
     assert r.json()["timezone"] == "America/New_York"
     assert r.json()["wib"] != "19:00"  # WIB comparison differs
     us_sid = r.json()["id"]
-    # Run: youtube connection exists -> posted.
+    # Run: walau koneksi youtube terhubung, upload BELUM diimplementasikan
+    # -> posted SELALU False dan note-nya jujur (koreksi 3 Des 2026:
+    # run lama mengklaim "ter-posting" hanya karena ada koneksi connected,
+    # padahal tidak ada pengiriman apa pun ke YouTube).
     r = client.post(f"/api/projects/{pid}/schedules/{us_sid}/run", headers=owner)
-    assert r.json()["posted"] is True
+    assert r.json()["posted"] is False
+    assert "belum diimplementasikan" in r.json()["note"]
     # Retry path: force a failure then retry.
     with open("/dev/null") as _:
         pass
@@ -174,7 +178,7 @@ def test_scheduler_dry_run_run_retry_and_wib(client, owner, monkeypatch):
     conn.execute("UPDATE schedules SET last_status='failed', retry_count=0 WHERE id=?", (us_sid,))
     conn.commit(); conn.close()
     r = client.post(f"/api/projects/{pid}/schedules/{us_sid}/retry", headers=owner)
-    assert r.json()["posted"] is True
+    assert r.json()["posted"] is False
 
 
 def test_backup_snapshot_rollback_archive(client, owner):

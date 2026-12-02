@@ -6,7 +6,7 @@ dari `hafiztech-repo`, `hafiztech-rebuild`, maupun ASY Company.
 
 ## Hasil tes
 
-- **172 pytest — SEMUA HIJAU** (`tests/`, ±307 detik, full suite dari kondisi
+- **173 pytest — SEMUA HIJAU** (`tests/`, ±303 detik, full suite dari kondisi
   bersih 3 Des 2026; `node --check app/static/app.js` lolos).
   Cakupan: auth + isolasi multi-tenant, Owner Space, Connection, Provider +
   Router, Bible + wrapper + QC, Template, Project (leader, checklist,
@@ -464,9 +464,12 @@ mengerjakan tugasnya sampai otomatisasi berjalan. Build ini TIDAK di-deploy
 
 - **Generasi video async TIDAK ada di tick** — task video hanya menyiapkan
   prompt video (`video_prompt_ready`); file video tidak dibuat di tick.
-- **Upload YouTube nyata butuh akun terhubung + token segar** — tick hanya
-  me-refresh token dan menjalankan pipeline internal; `posted=True` hanya
-  bila ada koneksi platform target yang efektif + connected.
+- **Upload YouTube BELUM DIIMPLEMENTASIKAN (koreksi 3 Des 2026)** — tick
+  hanya me-refresh token dan menjalankan pipeline internal; `posted`
+  SELALU False. Sebelum koreksi ini, run mengklaim `posted=True` +
+  "ter-posting" hanya karena ada koneksi connected, padahal tidak ada
+  pengiriman apa pun — klaim palsu itu sudah diperbaiki (lihat
+  "Koreksi klaim ter-posting" di bawah) dan tesnya melarangnya kembali.
 - **Tick tiap 5 menit** (loop latar) + tick manual
   (`POST /api/projects/{id}/leader/tick`).
 - **Balasan chat tetap teks model** — yang dijamin adalah data (snapshot/DB)
@@ -485,3 +488,44 @@ mengerjakan tugasnya sampai otomatisasi berjalan. Build ini TIDAK di-deploy
 - **UI expand/collapse checklist project (tambahan 12) diverifikasi manual
   setelah deploy** — bukan oleh tes otomatis (tes hanya membuktikan endpoint
   checklist mengembalikan data yang sesuai state nyata).
+
+### Koreksi klaim "ter-posting" (3 Des 2026, ditemukan saat verifikasi live)
+
+- **Yang salah:** `services.run_schedule_now` menganggap jadwal
+  "ter-posting" (`posted=True`, log "ter-posting ke platform yang
+  terhubung", task `posted:True`, `content_stats.posts` +1, pesan inbox
+  "ter-posting") hanya karena tugas menyebut platform yang punya koneksi
+  `connected` yang efektif — padahal fungsi itu TIDAK PERNAH mengunggah
+  apa pun ke platform mana pun. Tes lama (`test_projects.py`,
+  `test_leader_tick.py`) mengabadikan perilaku ini sebagai "benar".
+- **Dampak live:** satu jalan perdana Shorts Domang's World (tick pertama,
+  3 Des 2026 03:10 WIB) tercatat "ter-posting" di log, inbox, dan task,
+  serta `content_stats.posts` = 1 untuk 2026-12-02 — padahal TIDAK ADA
+  video yang diunggah ke YouTube. Baris-baris riwayat itu tetap ada di DB
+  live (tidak ditulis ulang) dan harus diabaikan; owner sudah diberitahu.
+- **Perbaikan:** `posted` kini SELALU `False` sampai upload nyata
+  diimplementasikan; `note` menjelaskan alasannya (akun terhubung tapi
+  upload belum diimplementasikan / tidak ada akun terhubung / tugas tidak
+  menyebut platform); tidak ada lagi pesan inbox "ter-posting", tidak ada
+  penambahan `posts`. Tes diperbarui + tes baru
+  `test_schedule_run_never_claims_posted_without_upload` melarang klaim
+  ini kembali (assert: posted False, tanpa "ter-posting" di log/inbox/
+  task, `posts` == 0 — walau akun YouTube terhubung).
+
+### Koreksi Action Center (3 Des 2026, ditemukan saat verifikasi live + tes)
+
+- **Aksi conn- muncul lagi sesudah resolve "VERIFIED":** kondisi
+  terhitung lama memakai ambang "kedaluwarsa dalam 3 hari". Token OAuth
+  YouTube habis tiap jam dan di-refresh otomatis oleh tick, jadi aksi itu
+  muncul terus-menerus dan langsung muncul lagi sesudah resolve berhasil
+  — persis keluhan owner. Sekarang aksi conn- hanya muncul bila token
+  SUDAH kedaluwarsa (yang benar-benar butuh owner / refresh); peringatan
+  "segera habis" tetap ada di health Connection. Resolve conn- yang
+  kedaluwarsa tetap mencoba refresh dulu, lalu verifikasi ulang.
+- **Resolve conflict- memverifikasi bible yang salah:** id item
+  `conflict-{rule_id}` membawa ID ATURAN, sedangkan verifikasi
+  `bible_no_conflict` memakai ref itu sebagai ID BIBLE. Di DB segar
+  keduanya kebetulan sama (1 = 1) sehingga tes lolos, tapi begitu ada
+  bible/aturan lain, resolve mengembalikan 'verified' palsu. Sekarang
+  resolve conflict- mengambil `bible_id` dari baris aturan itu dulu,
+  baru memverifikasi bible yang benar.

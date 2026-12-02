@@ -7,6 +7,7 @@ import sqlite3
 from conftest import make_project
 
 import app.routers.prompts as pr
+import app.routers.resources as res
 from app.config import settings
 
 
@@ -17,6 +18,10 @@ class _FakeResp:
 
     def json(self):
         return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise Exception(f"HTTP {self.status_code}")
 
 
 def _completion(text):
@@ -135,6 +140,52 @@ def test_chat_prompt_shows_real_unverified_status(client, owner, monkeypatch):
     # Instruksi kejujuran eksplisit ada di prompt.
     assert "HANYA nyatakan fakta" in system
     assert "tidak ada data" in system
+
+
+def test_schedule_run_never_claims_posted_without_upload(client, owner, monkeypatch):
+    """Koreksi 3 Des 2026: run lama mengklaim 'ter-posting' hanya karena ada
+    koneksi connected, padahal tidak ada pengiriman apa pun ke platform.
+    Sekarang: posted SELALU False, tidak ada 'ter-posting' di log/inbox/
+    task, dan statistik posts tetap 0 — walau akun YouTube terhubung.
+    (Akun kedua sendiri — koneksi 'connected' di akun owner mencemari
+    tes lain, lihat BUILD-REPORT.md.)"""
+    from conftest import second_user
+
+    u = second_user(client, owner, email="honest-nopost@test.id")
+    p = make_project(client, u, name="Honest NoPost Proj")
+    pid = p["id"]
+    client.post(f"/api/projects/{pid}/schedules", json={
+        "name": "Daily", "time": "08:00", "timezone": "Asia/Jakarta",
+        "task": "Publish youtube video"}, headers=u)
+    client.post(f"/api/projects/{pid}/automation", json={"enabled": True}, headers=u)
+    r = client.post("/api/connections", json={
+        "platform": "youtube", "account_name": "YT", "api_key": "k",
+        "auth_method": "api"}, headers=u)
+    conn_id = r.json()["id"]
+    monkeypatch.setattr(
+        res.httpx, "get",
+        lambda url, **kw: _FakeResp(200, {"items": [{"id": "dQw4w9WgXcQ"}]}))
+    r = client.post(f"/api/connections/{conn_id}/verify", headers=u)
+    assert r.json()["status"] == "connected", r.text
+    r = client.get(f"/api/projects/{pid}/schedules", headers=u)
+    sid = r.json()["schedules"][0]["id"]
+    before = _max_inbox_id(client, u)
+    r = client.post(f"/api/projects/{pid}/schedules/{sid}/run", headers=u)
+    assert r.status_code == 200, r.text
+    assert r.json()["posted"] is False
+    assert "belum diimplementasikan" in r.json()["note"]
+    # Tidak ada klaim "ter-posting" yang palsu di mana pun. (Frasa jujur
+    # "belum ter-posting" BOLEH muncul — itu justru penanda kejujuran.)
+    r = client.get(f"/api/projects/{pid}/log", headers=u)
+    log_text = "\n".join(e.get("message", "") for e in r.json().get("log", []))
+    assert "ter-posting ke platform yang terhubung" not in log_text
+    bodies = _inbox_bodies(client, u, after_id=before)
+    assert not any("ter-posting." in b for b in bodies)
+    r = client.get(f"/api/projects/{pid}/tasks", headers=u)
+    assert not any("posted:True" in (t.get("result_url") or "")
+                   for t in r.json().get("tasks", []))
+    r = client.get(f"/api/projects/{pid}/stats", headers=u)
+    assert r.json()["totals"]["posts"] == 0
 
 
 def test_failed_task_escalation_names_reason_and_retries(client, owner, monkeypatch):

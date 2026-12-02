@@ -431,9 +431,12 @@ def task_revise(conn, account_id: int, project_id: int, task: dict, reason: str 
 def run_schedule_now(conn, project: dict, sched: dict, account_id: int) -> dict:
     """Jalankan satu jadwal (dipakai endpoint /run dan leader tick).
     `conn` adalah koneksi terbuka milik pemanggil. Pipeline internal jalan
-    nyata (task, log, statistik, notifikasi); posting eksternal hanya bila
-    ada koneksi platform target yang EFEKTIF untuk project ini dan
-    statusnya 'connected' — tidak pernah mengklaim ter-posting tanpa itu."""
+    nyata (task, log, statistik). POSTING EKSTERNAL BELUM DIIMPLEMENTASIKAN:
+    fungsi ini TIDAK PERNAH mengunggah apa pun ke platform mana pun, jadi
+    `posted` SELALU False — berapa pun koneksi yang terhubung. Koneksi yang
+    efektif hanya dipakai untuk menjelaskan alasan di `note` (akun mana yang
+    terhubung, platform mana yang belum punya akun). Bila suatu hari upload
+    nyata dibangun, ubah fungsi ini DAN tesnya — jangan hanya membalik flag."""
     target = (sched["task"] or "").lower()
     platforms = [p for p in ("tiktok", "youtube", "instagram", "facebook", "shopee")
                  if p in target]
@@ -441,38 +444,39 @@ def run_schedule_now(conn, project: dict, sched: dict, account_id: int) -> dict:
     if platforms:
         effective = project_connections_for(conn, project["id"], account_id)
         connected = [c for c in effective if c.get("status") == "connected"]
-    posted = bool(platforms and any(c["platform"] in platforms for c in connected))
-    if posted:
-        note = "Ter-posting."
-    elif not platforms:
+    posted = False
+    if not platforms:
         note = "Selesai internal — belum ter-posting (tugas tidak menyebut platform target)."
     else:
-        missing = [p for p in platforms if not any(c["platform"] == p for c in connected)]
-        note = ("Selesai internal — belum ter-posting (tidak ada akun "
-                + ", ".join(missing) + " yang terhubung untuk project ini).")
+        have = [c for c in connected if c["platform"] in platforms]
+        if have:
+            names = ", ".join(
+                f"{c['platform']} ({c.get('account_name') or 'tanpa nama'})" for c in have)
+            note = ("Selesai internal — belum ter-posting (upload ke platform belum "
+                    "diimplementasikan; akun terhubung: " + names + ", tapi tidak ada "
+                    "pengiriman yang dilakukan).")
+        else:
+            missing = [p for p in platforms if not any(c["platform"] == p for c in connected)]
+            note = ("Selesai internal — belum ter-posting (tidak ada akun "
+                    + ", ".join(missing) + " yang terhubung untuk project ini).")
     today = utcnow().date().isoformat()
     conn.execute(
         "UPDATE schedules SET last_run_at = ?, last_status = ?, retry_count = 0 WHERE id = ?",
-        (now_iso(), "completed" if posted else "completed_no_post", sched["id"]))
+        (now_iso(), "completed_no_post", sched["id"]))
     conn.execute(
         "INSERT INTO tasks (project_id, title, kind, status, result_url, created_at, updated_at) "
         "VALUES (?, ?, 'scheduled', 'done', ?, ?, ?)",
         (project["id"], sched["task"] or sched["name"],
-         f"posted:{posted}", now_iso(), now_iso()))
+         "posted:False", now_iso(), now_iso()))
     conn.execute(
         "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
         (project["id"], now_iso(), "info",
-         f"Jadwal '{sched['name']}' dijalankan: "
-         + ("ter-posting ke platform yang terhubung." if posted else note)))
+         f"Jadwal '{sched['name']}' dijalankan: {note}"))
     conn.execute(
         "INSERT INTO content_stats (project_id, date, views, likes, followers, posts) "
-        "VALUES (?, ?, 0, 0, 0, ?) ON CONFLICT(project_id, date) DO UPDATE SET posts = posts + excluded.posts",
-        (project["id"], today, 1 if posted else 0))
-    if posted:
-        inbox_message(account_id, project["id"], "info",
-                      f"Konten '{sched['task'] or sched['name']}' ter-posting.",
-                      conn=conn)
-    return {"schedule_id": sched["id"], "status": "completed", "posted": posted, "note": note}
+        "VALUES (?, ?, 0, 0, 0, 0) ON CONFLICT(project_id, date) DO UPDATE SET posts = posts + excluded.posts",
+        (project["id"], today))
+    return {"schedule_id": sched["id"], "status": "completed", "posted": False, "note": note}
 
 
 def _leader_log(project_id: int, message: str, kind: str = "leader"):

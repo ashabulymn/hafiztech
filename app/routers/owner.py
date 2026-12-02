@@ -78,14 +78,20 @@ def overview(account: dict = Depends(require_owner)):
 # ---------------------------------------------------------------- action center
 def _computed_actions(conn, account_id: int) -> list:
     actions = []
+    # KOREKSI 3 Des 2026: aksi conn- hanya muncul bila token SUDAH
+    # kedaluwarsa. Sebelumnya ambang "+3 hari" membuat aksi YouTube OAuth
+    # (token habis tiap jam, di-refresh otomatis oleh tick) muncul TERUS
+    # dan langsung muncul lagi sesudah resolve "VERIFIED" — persis keluhan
+    # owner. Peringatan "segera habis" tetap ada di health Connection;
+    # Action Center hanya berisi yang benar-benar butuh owner.
     expiring = conn.execute(
         "SELECT id, platform, account_name, expires_at FROM connections "
         "WHERE account_id = ? AND expires_at IS NOT NULL "
-        "AND date(expires_at) <= date('now', '+3 days')",
+        "AND datetime(expires_at) <= datetime('now')",
         (account_id,)).fetchall()
     for e in expiring:
         actions.append({
-            "id": f"conn-{e['id']}", "title": f"Koneksi {e['platform']} ({e['account_name']}) akan habis {e['expires_at']}",
+            "id": f"conn-{e['id']}", "title": f"Koneksi {e['platform']} ({e['account_name']}) sudah kedaluwarsa {e['expires_at']}",
             "why": "Otomatisasi bisa gagal bila koneksi habis.",
             "project_id": None, "risk": "Otomatisasi berhenti",
             "steps": "Buka Connection > pilih platform > Reauth.",
@@ -299,6 +305,19 @@ def resolve_computed_action(item_id: str, account: dict = Depends(require_owner)
         ref_int = int(ref)
     except ValueError:
         raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+    if kind == "conflict":
+        # KOREKSI 3 Des 2026: id item conflict-{rule_id} membawa ID ATURAN,
+        # sedangkan verifikasi bible_no_conflict butuh ID BIBLE
+        # (verify_ref di _computed_actions). Resolve lama memakai rule_id
+        # sebagai bible_id — di DB segar kebetulan sama (keduanya 1) sehingga
+        # tes lolos, tapi begitu ada bible/aturan lain, resolve memverifikasi
+        # bible yang salah dan mengembalikan 'verified' palsu.
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT bible_id FROM bible_rules WHERE id = ?", (ref_int,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+        ref_int = row[0]
     detail = ""
     if kind == "conn":
         with connect() as conn:

@@ -389,13 +389,20 @@ def test_run_pipeline_uses_effective_connections(client, owner, monkeypatch):
     sid = [s for s in r.json()["schedules"] if s["name"] == "Daily"][0]["id"]
     a = _youtube_conn(client, u, "A")
     _verify_youtube(client, u, a["id"], monkeypatch)
+    # Upload BELUM diimplementasikan: posted SELALU False (koreksi 3 Des
+    # 2026 — run lama mengklaim "ter-posting" hanya karena ada koneksi
+    # connected, padahal tidak ada pengiriman apa pun). Yang diuji di sini
+    # adalah pemilihan koneksi EFEKTIF, yang tercermin di `note`, bukan di
+    # klaim posted.
     # (c) tanpa tautan: perilaku lama — koneksi akun connected dihitung
     r = client.post(f"/api/projects/{pid}/schedules/{sid}/run", headers=u)
-    assert r.json()["posted"] is True
-    # (a) koneksi tertaut connected -> posted True
+    assert r.json()["posted"] is False
+    assert "terhubung" in r.json()["note"] and "belum diimplementasikan" in r.json()["note"]
+    # (a) koneksi tertaut connected -> note menyebut akun terhubung
     client.post(f"/api/projects/{pid}/connections/{a['id']}", headers=u)
     r = client.post(f"/api/projects/{pid}/schedules/{sid}/run", headers=u)
-    assert r.json()["posted"] is True
+    assert r.json()["posted"] is False
+    assert "terhubung" in r.json()["note"] and "belum diimplementasikan" in r.json()["note"]
     # (b) yang tertaut error menang atas yang tidak tertaut connected
     b = _youtube_conn(client, u, "B")
     conn = sqlite3.connect(settings.db_path)
@@ -407,10 +414,12 @@ def test_run_pipeline_uses_effective_connections(client, owner, monkeypatch):
     client.post(f"/api/projects/{pid}/connections/{b['id']}", headers=u)
     r = client.post(f"/api/projects/{pid}/schedules/{sid}/run", headers=u)
     assert r.json()["posted"] is False
+    assert "tidak ada akun youtube yang terhubung" in r.json()["note"]
     # lepas semua tautan -> perilaku lama lagi
     client.delete(f"/api/projects/{pid}/connections/{b['id']}", headers=u)
     r = client.post(f"/api/projects/{pid}/schedules/{sid}/run", headers=u)
-    assert r.json()["posted"] is True
+    assert r.json()["posted"] is False
+    assert "terhubung" in r.json()["note"] and "belum diimplementasikan" in r.json()["note"]
 
 
 def test_tick_config_check_uses_effective_connections(client, owner, monkeypatch):

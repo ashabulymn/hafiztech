@@ -780,8 +780,8 @@ def dry_run_schedule(project_id: int, schedule_id: int, account: dict = CurrentA
 @router.post("/{project_id}/schedules/{schedule_id}/run")
 def run_schedule(project_id: int, schedule_id: int, account: dict = CurrentAccount):
     """Run a schedule now. The shared pipeline (services.run_schedule_now)
-    executes for real; external posting happens only when a connected
-    platform account effective for this project exists for the target."""
+    executes for real; external posting is NOT implemented yet, so the run
+    always reports posted=False with an honest note (see services.py)."""
     with connect() as conn:
         project = _get_project(conn, project_id, account["id"])
         sched = row_to_dict(conn.execute(

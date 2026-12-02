@@ -246,14 +246,17 @@ def test_readiness_reflects_open_actions_and_stuck_tasks(client, owner):
 
 
 def test_action_center_shows_all_four_computed_types(client, owner):
-    # conn-: koneksi youtube connected tapi akan habis besok
-    tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    # conn-: koneksi youtube connected tapi SUDAH kedaluwarsa (koreksi
+    # 3 Des 2026: aksi conn- hanya muncul bila token sudah habis — token
+    # yang "akan habis" masih ditangani refresh otomatis tick dan hanya
+    # tampil sebagai health di Connection, bukan aksi).
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     conn = sqlite3.connect(settings.db_path)
     conn.execute(
         "INSERT INTO connections (account_id, platform, account_name, auth_method, "
         "status, expires_at, created_at) VALUES (?, 'youtube', 'YT Soon', 'api', "
         "'connected', ?, ?)",
-        (_account_id(client, owner), tomorrow,
+        (_account_id(client, owner), yesterday,
          datetime.now(timezone.utc).isoformat()))
     conn.commit()
     conn.close()
