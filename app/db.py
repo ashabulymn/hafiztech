@@ -130,7 +130,8 @@ CREATE TABLE IF NOT EXISTS connections (
     refresh_token TEXT,
     external_id TEXT,
     external_name TEXT,
-    scopes TEXT
+    scopes TEXT,
+    cookie TEXT
 );
 
 CREATE TABLE IF NOT EXISTS oauth_states (
@@ -624,7 +625,7 @@ def init_db(db_path: str = None):
         # Migrasi ringan: kolom OAuth ditambahkan 2 Des 2026 — DB lama yang
         # dibuat sebelum itu belum punya kolom ini.
         cols = {r[1] for r in conn.execute("PRAGMA table_info(connections)").fetchall()}
-        for col in ("access_token", "refresh_token", "external_id", "external_name", "scopes"):
+        for col in ("access_token", "refresh_token", "external_id", "external_name", "scopes", "cookie"):
             if col not in cols:
                 conn.execute(f"ALTER TABLE connections ADD COLUMN {col} TEXT")
         # 2 Des 2026: status 'connected' palsu dihapus — koneksi API yang

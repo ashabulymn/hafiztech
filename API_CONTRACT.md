@@ -38,8 +38,8 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 ## Connections — `/api/connections`
 - `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar). `connected` = HANYA yang statusnya `connected` terverifikasi (2 Des 2026).
 - `GET /api/connections` → `{connections:[{id,platform,account_name,api_key_masked,auth_method,status,expires_at,days_left,health}]}` (token OAuth tidak pernah dikirim)
-- `POST /api/connections` `{platform,account_name,api_key?,auth_method:api|browser}` → connection, status awal SELALU `unverified`, `expires_at` NULL (2 Des 2026: tidak ada lagi `connected` + 90 hari karangan)
-- `POST /api/connections/{id}/verify` → `{verified,detail,...connection}` — probe nyata (YouTube OAuth: channel; YouTube API key: video publik; GitHub: /user). `connected` hanya bila probe berhasil; gagal auth → status `error`; tanpa probe → tetap `unverified` + penjelasan jujur
+- `POST /api/connections` `{platform,account_name,api_key?,cookie?,auth_method:api|browser|cookie}` → connection, status awal SELALU `unverified`, `expires_at` NULL (2 Des 2026: tidak ada lagi `connected` + 90 hari karangan)
+- `POST /api/connections/{id}/verify` → `{verified,detail,...connection}` — probe nyata (YouTube OAuth: channel; YouTube API key: video publik; YouTube Cookie: halaman utama, `isLoggedIn`; GitHub: /user). `connected` hanya bila probe berhasil; gagal auth → status `error`; tanpa probe → tetap `unverified` + penjelasan jujur
 - `POST /api/connections/{id}/reauth` → verifikasi ulang nyata (YouTube OAuth: refresh token + cek channel). TIDAK PERNAH menandai `connected` tanpa bukti.
 - `DELETE /api/connections/{id}?confirm=true` → `{deleted}` (confirm=false → `{requires_double_confirm:true}`; koneksi OAuth ikut dicabut tokennya di Google, best-effort)
 - `GET /api/connections/{id}/open` → `{platform,account_name,open_url,browser:"internal"}`
@@ -48,7 +48,11 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
   - `GET /api/connections/youtube/oauth/callback?code&state` → tukar code → token, ambil channel, simpan koneksi `connected`; redirect ke `/?youtube=connected` (gagal → `/?youtube=error&reason=...`)
   - `POST /api/connections/{id}/youtube/refresh` → `{refreshed,verified,channel,expires_at}` (refresh + cek channel)
   - `GET /api/connections/{id}/youtube/channel` → `{channel_id,title,subscribers,videos}`
-  - `GET /api/connections/youtube/check-video?video=<id|url>` → `{found,title,channel_title,privacy_status,published_at,upload_status}`
+  - **DIPARKIR 2 Des 19:08 WIB (perintah akhi): metode login YouTube = API Key + Cookie saja; tombol OAuth dihapus dari UI, endpoint backend tetap ada.**
+- YouTube API Key + Cookie (2 Des 2026):
+  - `POST /api/connections` `{platform:"youtube", account_name, api_key, auth_method:"api"}` atau `{..., cookie, auth_method:"cookie"}` → status awal `unverified`; cookie ter-mask, tidak pernah dikirim utuh
+  - Verify API key → `videos.list` video publik; verify Cookie → halaman utama YouTube (`isLoggedIn`)
+  - `GET /api/connections/youtube/check-video?video=<id|url>` → `{found,title,channel_title,privacy_status,published_at,upload_status}` — API key: Data API (hanya Publik/Tidak publik; video Pribadi → `found:false` + catatan pakai Cookie); Cookie: Innertube player (bisa video Pribadi milik sendiri)
 
 ## Providers — `/api/providers`
 - `GET /api/providers/types` → `{types:[{type,label,base_url,models:[{model,modality}]}]}` (openai, gemini, claude, deepseek)

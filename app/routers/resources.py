@@ -40,6 +40,7 @@ def _days_left(expires_at):
 def _conn_view(row: dict) -> dict:
     row = dict(row)
     row["api_key_masked"] = mask_secret(row.pop("api_key", None))
+    row["cookie_masked"] = mask_secret(row.pop("cookie", None))
     # Token OAuth tidak pernah dikirim ke frontend.
     row.pop("access_token", None)
     row.pop("refresh_token", None)
@@ -88,25 +89,29 @@ class ConnectionIn(BaseModel):
     platform: str
     account_name: str
     api_key: str | None = None
+    cookie: str | None = None
     auth_method: str = "api"
 
 
 @router.post("/connections")
 def add_connection(body: ConnectionIn, account: dict = CurrentAccount):
-    """Add account: (1) login in internal browser, or (2) write + submit API
-    (fields: account name + API). Status awal SELALU 'unverified' — 'connected'
-    hanya diberikan setelah verifikasi nyata (2 Des 2026: status palsu dihapus).
-    Tidak ada lagi tanggal kedaluwarsa 90 hari karangan."""
+    """Add account: (1) login in internal browser, (2) write + submit API
+    (fields: account name + API), atau (3) tempel Cookie sesi browser.
+    Status awal SELALU 'unverified' — 'connected' hanya diberikan setelah
+    verifikasi nyata (2 Des 2026: status palsu dihapus). Tidak ada lagi
+    tanggal kedaluwarsa 90 hari karangan."""
     if body.platform not in [p[0] for p in PLATFORMS]:
         raise HTTPException(status_code=400, detail="Platform tidak dikenal")
     if body.auth_method == "api" and not body.api_key:
         raise HTTPException(status_code=400, detail="API key wajib diisi untuk cara submit API")
+    if body.auth_method == "cookie" and not body.cookie:
+        raise HTTPException(status_code=400, detail="Cookie wajib ditempel untuk cara Cookie")
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO connections (account_id, platform, account_name, api_key, auth_method, status, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 'unverified', NULL, ?)",
+            "INSERT INTO connections (account_id, platform, account_name, api_key, cookie, auth_method, status, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'unverified', NULL, ?)",
             (account["id"], body.platform, body.account_name, body.api_key,
-             body.auth_method, now_iso()),
+             body.cookie, body.auth_method, now_iso()),
         )
         row = row_to_dict(conn.execute(
             "SELECT * FROM connections WHERE id = ?", (cur.lastrowid,)).fetchone())
@@ -148,6 +153,22 @@ def _verify_connection(row: dict):
             resp.raise_for_status()
             login = resp.json().get("login") or ""
             return True, f"Token GitHub valid (akun {login}).", False
+        if platform == "youtube" and method == "cookie" and row.get("cookie"):
+            # Probe login: halaman utama YouTube menandai isLoggedIn true
+            # hanya bila cookie sesi masih berlaku.
+            resp = httpx.get("https://www.youtube.com/",
+                             headers={"Cookie": row["cookie"],
+                                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"},
+                             timeout=20, follow_redirects=True)
+            html = resp.text or ""
+            if '"isLoggedIn":true' in html:
+                return True, "Cookie YouTube valid — login terdeteksi.", False
+            if '"isLoggedIn":false' in html:
+                return False, "Cookie tidak valid / sudah logout — tempel cookie baru.", True
+            if "consent.youtube.com" in str(getattr(resp, "url", "")):
+                return False, "YouTube meminta halaman persetujuan — coba lagi nanti.", False
+            return False, "Tidak bisa memastikan status login dari jawaban YouTube.", False
     except httpx.HTTPStatusError as e:
         return False, f"Platform menjawab HTTP {e.response.status_code}.", \
             e.response.status_code in (401, 403)
@@ -325,6 +346,46 @@ def _youtube_get(row: dict, path: str, params: dict) -> dict:
         raise HTTPException(status_code=400, detail=f"Gagal menghubungi YouTube API: {e}")
 
 
+def _youtube_get_key(api_key: str, path: str, params: dict) -> dict:
+    """GET ke YouTube Data API v3 dengan API key (tanpa OAuth)."""
+    try:
+        resp = httpx.get(YOUTUBE_API_BASE + path, params={**params, "key": api_key}, timeout=20)
+        if resp.status_code in (400, 401, 403):
+            raise HTTPException(status_code=400,
+                                detail=f"YouTube API menolak key (HTTP {resp.status_code}).")
+        resp.raise_for_status()
+        return resp.json()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Gagal menghubungi YouTube API: {e}")
+
+
+# Key publik client WEB YouTube sendiri (dipakai halaman youtube.com) —
+# hanya untuk endpoint Innertube player lewat cookie; bila Google memutarnya,
+# panggilan gagal jujur dan metode API key tetap jalan.
+YOUTUBE_WEB_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+
+
+def _youtube_player_with_cookie(cookie: str, video_id: str) -> dict:
+    """Cek video sebagai pemilik lewat cookie (endpoint Innertube player)."""
+    try:
+        resp = httpx.post(
+            "https://www.youtube.com/youtubei/v1/player",
+            params={"key": YOUTUBE_WEB_KEY},
+            headers={"Cookie": cookie, "Content-Type": "application/json",
+                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"},
+            json={"context": {"client": {"clientName": "WEB",
+                                         "clientVersion": "2.20250626.00.00"}},
+                  "videoId": video_id},
+            timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Gagal memeriksa video lewat cookie: {e}")
+
+
 def _extract_video_id(text: str):
     """Terima ID mentah, URL watch, youtu.be, atau /shorts/."""
     text = (text or "").strip()
@@ -475,21 +536,56 @@ def youtube_channel(conn_id: int, account: dict = CurrentAccount):
 
 @router.get("/connections/youtube/check-video")
 def youtube_check_video(video: str, account: dict = CurrentAccount):
-    """Cek status publish sebuah video (ID atau URL): judul + publik/tidak publik/pribadi."""
+    """Cek status publish sebuah video (ID atau URL): judul + publik/tidak publik/pribadi.
+    Metode koneksi menentukan jalurnya: OAuth -> Data API (token), API key ->
+    Data API (key, hanya video Publik/Tidak publik), Cookie -> Innertube player
+    (sebagai pemilik, bisa video Pribadi)."""
     vid = _extract_video_id(video)
     if not vid:
         raise HTTPException(status_code=400, detail="ID atau URL video YouTube tidak dikenali.")
     with connect() as conn:
-        row = row_to_dict(conn.execute(
+        rows = [dict(r) for r in conn.execute(
             "SELECT * FROM connections WHERE account_id = ? AND platform = 'youtube' "
-            "AND auth_method = 'oauth' AND status = 'connected' ORDER BY id DESC LIMIT 1",
-            (account["id"],)).fetchone())
+            "AND status = 'connected' ORDER BY id DESC",
+            (account["id"],)).fetchall()]
+    row = (next((r for r in rows if r.get("auth_method") == "oauth"), None)
+           or next((r for r in rows if r.get("auth_method") == "cookie"), None)
+           or (rows[0] if rows else None))
     if not row:
-        raise HTTPException(status_code=404, detail="Belum ada koneksi YouTube OAuth yang terhubung.")
-    data = _youtube_get(row, "/videos", {"part": "snippet,status", "id": vid})
+        raise HTTPException(status_code=404, detail="Belum ada koneksi YouTube terverifikasi.")
+    method = row.get("auth_method")
+    if method == "cookie":
+        data = _youtube_player_with_cookie(row["cookie"], vid)
+        ps = data.get("playabilityStatus") or {}
+        vd = data.get("videoDetails") or {}
+        pstatus = ps.get("status")
+        if pstatus == "OK":
+            if vd.get("isPrivate") is True:
+                priv = "private"
+            elif vd.get("isUnlisted") is True:
+                priv = "unlisted"
+            elif vd.get("isPrivate") is False and vd.get("isUnlisted") is False:
+                priv = "public"
+            else:
+                priv = "tidak diketahui"
+            return {"video_id": vid, "found": True, "title": vd.get("title"),
+                    "channel_title": vd.get("author"),
+                    "privacy_status": priv, "published_at": None,
+                    "upload_status": None}
+        if pstatus == "LOGIN_REQUIRED":
+            return {"video_id": vid, "found": False,
+                    "reason": "butuh login — cookie tidak berlaku untuk video ini"}
+        return {"video_id": vid, "found": False,
+                "reason": ps.get("reason") or "video tidak bisa diputar"}
+    if method == "api":
+        data = _youtube_get_key(row["api_key"], "/videos", {"part": "snippet,status", "id": vid})
+    else:
+        data = _youtube_get(row, "/videos", {"part": "snippet,status", "id": vid})
     items = data.get("items") or []
     if not items:
-        return {"video_id": vid, "found": False}
+        note = ("Video tidak ditemukan — bila ini video Pribadi, API key tidak bisa "
+                "melihatnya; pakai metode Cookie.") if method == "api" else None
+        return {"video_id": vid, "found": False, **({"note": note} if note else {})}
     v = items[0]
     sn, st = v.get("snippet") or {}, v.get("status") or {}
     return {"video_id": vid, "found": True, "title": sn.get("title"),

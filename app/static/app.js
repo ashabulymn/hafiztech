@@ -548,28 +548,53 @@ async function pageConnection(page) {
       '<button class="btn ghost sm" style="color:var(--red)" data-del-conn="' + esc(c.id) + '">Delete</button></td></tr>';
   }).join("");
   const platOptions = (plats.platforms || []).map(p => '<option value="' + esc(p.key) + '">' + esc(p.label) + "</option>").join("");
-  // Kartu YouTube OAuth (2 Des 2026): hubungkan sekali, token tersimpan —
-  // nanti tinggal klik Reauth bila kedaluwarsa.
-  const yt = list.find(c => c.platform === "youtube" && c.auth_method === "oauth");
+  // Kartu YouTube (2 Des 2026): metode login = API Key atau Cookie saja
+  // (OAuth diparkir atas perintah akhi — backend tetap ada, tidak tampil di UI).
+  const yt = list.find(c => c.platform === "youtube");
+  const ytMethodLabel = yt ? (yt.auth_method === "oauth" ? "OAuth" : yt.auth_method === "cookie" ? "Cookie" : "API Key") : "";
   const ytPill = yt && yt.status === "connected"
     ? '<span class="pill green">connected</span>'
     : yt ? '<span class="pill ' + (yt.status === "error" ? "red" : "amber") + '">' + esc(yt.status === "unverified" ? "belum terverifikasi" : yt.status || "—") + '</span>'
     : '<span class="pill gray">belum terhubung</span>';
+  const ytGuideHtml =
+    '<div class="mt12"><b>Cara mendapatkan API Key</b><ol class="small mt8" style="padding-left:20px">' +
+    '<li>Buka <b>console.cloud.google.com</b> → buat/pilih project.</li>' +
+    '<li>APIs &amp; Services → Library → cari <b>YouTube Data API v3</b> → Enable.</li>' +
+    '<li>Credentials → Create Credentials → <b>API key</b> → salin.</li>' +
+    '<li>(Disarankan) batasi key: API restrictions → YouTube Data API v3 saja.</li>' +
+    '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
+    '<p class="muted small">Key hanya melihat video <b>Publik/Tidak publik</b>; video <b>Pribadi</b> butuh Cookie. Kuota gratis 10.000 unit/hari.</p>' +
+    '<b>Cara mendapatkan Cookie</b><ol class="small mt8" style="padding-left:20px">' +
+    '<li>Di browser yang sudah login YouTube (akun pemilik channel), buka <b>youtube.com</b>.</li>' +
+    '<li>Pasang ekstensi <b>Get cookies.txt LOCALLY</b> → klik ekstensi → Export → salin seluruh isi file.<br>' +
+    '<span class="muted">— atau lewat DevTools: F12 → Network → refresh → klik request youtube.com → Headers → salin seluruh isi "Cookie".</span></li>' +
+    '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
+    '<p class="muted small">Cookie = kunci akun penuh, jangan dibagikan. Bila logout/ganti password, cookie mati — tempel ulang dan verifikasi lagi.</p></div>';
+  const ytBtns = yt ? (
+    (yt.auth_method === "oauth"
+      ? '<button class="btn sm" id="yt-channel">Cek channel</button><button class="btn secondary sm" id="yt-refresh">Reauth</button>'
+      : '<button class="btn sm" id="yt-verify">Verify</button>')
+    + '<button class="btn ghost sm" style="color:var(--red)" id="yt-delete">Hapus</button>'
+  ) : "";
   const ytCard = yt ?
     '<div class="card mb16"><div class="space-between"><h2>YouTube</h2>' + ytPill + '</div>' +
     '<p class="mt8"><b>' + esc(yt.external_name || yt.account_name) + '</b>' +
-    ' · <span class="muted small">token berlaku s.d. ' + esc(fmtDate(yt.expires_at)) + '</span></p>' +
-    '<div class="row mt12" style="flex-wrap:wrap;gap:8px">' +
-    '<button class="btn sm" id="yt-channel">Cek channel</button>' +
-    '<button class="btn secondary sm" id="yt-refresh">Reauth</button>' +
-    '<button class="btn ghost sm" style="color:var(--red)" id="yt-delete">Hapus</button></div>' +
+    ' · <span class="muted small">metode ' + esc(ytMethodLabel) +
+    (yt.auth_method === "oauth" ? ' · token berlaku s.d. ' + esc(fmtDate(yt.expires_at)) : "") + '</span></p>' +
+    '<div class="row mt12" style="flex-wrap:wrap;gap:8px">' + ytBtns + '</div>' +
     '<div class="row mt12" style="flex-wrap:wrap;gap:8px"><input id="yt-video" placeholder="ID atau URL video YouTube (mis. S1E1)" style="flex:1;min-width:220px" autocomplete="off">' +
     '<button class="btn sm" id="yt-check-video">Cek video</button></div>' +
     '<div id="yt-result" class="mt8"></div></div>'
     :
     '<div class="card mb16"><div class="space-between"><h2>YouTube</h2><span class="pill gray">belum terhubung</span></div>' +
-    '<p class="muted small mt8">Hubungkan sekali — token tersimpan di akun ini, nanti tinggal klik Reauth bila kedaluwarsa. Login dengan akun Google pemilik channel (mis. Domang\'s World). Scope: baca channel + upload.</p>' +
-    '<div class="row mt12"><button class="btn" id="yt-connect">Hubungkan YouTube</button></div>' +
+    '<p class="muted small mt8">Dua cara login — tanpa OAuth: <b>API Key</b> (untuk video Publik/Tidak publik) atau <b>Cookie</b> (login penuh — bisa cek video Pribadi milik sendiri).</p>' +
+    '<div class="form-grid mt12"><div class="field"><label>Metode</label><select id="yt-method"><option value="api">API Key</option><option value="cookie">Cookie</option></select></div>' +
+    '<div class="field"><label>Nama akun</label><input id="yt-name" placeholder="mis. Domang\'s World" autocomplete="off"></div>' +
+    '<div class="field" id="yt-key-wrap"><label>API Key</label><input id="yt-key" type="password" placeholder="API key YouTube Data API v3" autocomplete="off"></div>' +
+    '<div class="field" id="yt-cookie-wrap" style="display:none"><label>Cookie (cookies.txt / header Cookie)</label><textarea id="yt-cookie" rows="3" placeholder="Tempel isi cookies.txt atau header Cookie dari youtube.com"></textarea></div></div>' +
+    '<div class="row mt12" style="flex-wrap:wrap;gap:8px"><button class="btn" id="yt-save">Simpan &amp; Verifikasi</button>' +
+    '<button class="btn secondary sm" id="yt-guide-toggle">Panduan</button></div>' +
+    '<div id="yt-guide" style="display:none">' + ytGuideHtml + '</div>' +
     '<div id="yt-result" class="mt8"></div></div>';
   page.innerHTML =
     pageHead("Connection", "Kelola semua koneksi platform Anda di satu tempat") +
@@ -581,16 +606,24 @@ async function pageConnection(page) {
     '<div class="card mt16"><h3>Add Account</h3><p class="muted small">Tambah koneksi baru ke platform.</p>' +
     '<div class="form-grid mt12"><div class="field"><label>Platform</label><select id="nc-platform">' + platOptions + '</select></div>' +
     '<div class="field"><label>Account Name</label><input id="nc-name" placeholder="Nama akun"></div>' +
-    '<div class="field"><label>Auth Method</label><select id="nc-method"><option value="api">API Key</option><option value="browser">Browser</option></select></div>' +
-    '<div class="field"><label>API Key <span class="muted">(wajib bila Auth Method = API)</span></label><input id="nc-key" type="password" placeholder="API key"></div></div>' +
+    '<div class="field"><label>Auth Method</label><select id="nc-method"><option value="api">API Key</option><option value="browser">Browser</option><option value="cookie">Cookie</option></select></div>' +
+    '<div class="field" id="nc-key-wrap"><label>API Key <span class="muted">(wajib bila Auth Method = API)</span></label><input id="nc-key" type="password" placeholder="API key"></div>' +
+    '<div class="field" id="nc-cookie-wrap" style="display:none"><label>Cookie <span class="muted">(wajib bila Auth Method = Cookie)</span></label><textarea id="nc-cookie" rows="2" placeholder="Tempel cookie sesi browser"></textarea></div></div>' +
     '<button class="btn" id="nc-add">Add Account</button><div id="nc-msg" class="mt8"></div></div>';
 
+  $("#nc-method", page).onchange = () => {
+    const m = $("#nc-method", page).value;
+    $("#nc-key-wrap", page).style.display = m === "api" ? "" : "none";
+    $("#nc-cookie-wrap", page).style.display = m === "cookie" ? "" : "none";
+  };
   $("#nc-add", page).onclick = async () => {
     const platform = $("#nc-platform", page).value, account_name = $("#nc-name", page).value.trim();
     const auth_method = $("#nc-method", page).value, api_key = $("#nc-key", page).value.trim();
+    const cookie = $("#nc-cookie", page).value.trim();
     if (!account_name) { toast("Isi Account Name.", "error"); return; }
     if (auth_method === "api" && !api_key) { toast("API key wajib bila Auth Method = API.", "error"); return; }
-    try { await apiPost("/api/connections", { platform, account_name, api_key: api_key || undefined, auth_method }); toast("Koneksi ditambahkan.", "ok"); renderPage(); }
+    if (auth_method === "cookie" && !cookie) { toast("Cookie wajib bila Auth Method = Cookie.", "error"); return; }
+    try { await apiPost("/api/connections", { platform, account_name, api_key: api_key || undefined, cookie: cookie || undefined, auth_method }); toast("Koneksi ditambahkan.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
   };
   $$("[data-verify-conn]", page).forEach(b => b.onclick = async () => {
@@ -620,11 +653,46 @@ async function pageConnection(page) {
       toast("Koneksi dihapus.", "ok"); renderPage();
     } catch (e) { apiErrorToast(e); }
   });
-  // YouTube OAuth handlers.
-  const ytConnect = $("#yt-connect", page);
-  if (ytConnect) ytConnect.onclick = async () => {
-    try { const d = await apiGet("/api/connections/youtube/oauth/start"); if (d.auth_url) window.location.href = d.auth_url; }
-    catch (e) { apiErrorToast(e); }
+  // YouTube handlers — metode API Key / Cookie (2 Des 2026). OAuth diparkir:
+  // tombol Hubungkan dihapus dari UI, endpoint backend tetap ada.
+  const ytMethod = $("#yt-method", page);
+  if (ytMethod) {
+    const toggleYtFields = () => {
+      const m = ytMethod.value;
+      $("#yt-key-wrap", page).style.display = m === "api" ? "" : "none";
+      $("#yt-cookie-wrap", page).style.display = m === "cookie" ? "" : "none";
+    };
+    ytMethod.onchange = toggleYtFields;
+    toggleYtFields();
+  }
+  const ytSave = $("#yt-save", page);
+  if (ytSave) ytSave.onclick = async () => {
+    const method = $("#yt-method", page).value;
+    const name = $("#yt-name", page).value.trim();
+    const key = $("#yt-key", page).value.trim();
+    const cookie = $("#yt-cookie", page).value.trim();
+    if (!name) { toast("Isi Nama akun.", "error"); return; }
+    if (method === "api" && !key) { toast("Isi API Key.", "error"); return; }
+    if (method === "cookie" && !cookie) { toast("Tempel cookie.", "error"); return; }
+    try {
+      const c = await apiPost("/api/connections", { platform: "youtube", account_name: name, api_key: method === "api" ? key : undefined, cookie: method === "cookie" ? cookie : undefined, auth_method: method });
+      const v = await apiPost("/api/connections/" + encodeURIComponent(c.id) + "/verify", {});
+      toast(v.detail || (v.verified ? "YouTube terhubung — terverifikasi." : "Disimpan, belum terverifikasi."), v.verified ? "ok" : "amber");
+      renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
+  const ytGuideToggle = $("#yt-guide-toggle", page);
+  if (ytGuideToggle) ytGuideToggle.onclick = () => {
+    const g = $("#yt-guide", page);
+    g.style.display = g.style.display === "none" ? "block" : "none";
+  };
+  const ytVerify = $("#yt-verify", page);
+  if (ytVerify) ytVerify.onclick = async () => {
+    try {
+      const d = await apiPost("/api/connections/" + encodeURIComponent(yt.id) + "/verify", {});
+      toast(d.detail || (d.verified ? "Terverifikasi — connected." : "Belum terverifikasi."), d.verified ? "ok" : "amber");
+      renderPage();
+    } catch (e) { apiErrorToast(e); }
   };
   const ytRefresh = $("#yt-refresh", page);
   if (ytRefresh) ytRefresh.onclick = async () => {
@@ -640,7 +708,7 @@ async function pageConnection(page) {
   };
   const ytDelete = $("#yt-delete", page);
   if (ytDelete) ytDelete.onclick = async () => {
-    const ok = await confirmDialog("Delete Connection", "Hapus koneksi YouTube ini? Token dicabut di Google. Aksi ini tidak bisa dibatalkan.", "Yes, delete");
+    const ok = await confirmDialog("Delete Connection", "Hapus koneksi YouTube ini? Aksi ini tidak bisa dibatalkan.", "Yes, delete");
     if (!ok) return;
     try { await apiDel("/api/connections/" + encodeURIComponent(yt.id) + "?confirm=true"); toast("Koneksi YouTube dihapus.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
@@ -651,9 +719,9 @@ async function pageConnection(page) {
     if (!v) { toast("Isi ID atau URL video.", "error"); return; }
     try {
       const d = await apiGet("/api/connections/youtube/check-video?video=" + encodeURIComponent(v));
-      if (!d.found) { $("#yt-result", page).innerHTML = '<div class="alert amber">Video tidak ditemukan (ID: ' + esc(d.video_id) + ').</div>'; return; }
+      if (!d.found) { $("#yt-result", page).innerHTML = '<div class="alert amber">Video tidak ditemukan (ID: ' + esc(d.video_id) + ')' + (d.reason ? ' — ' + esc(d.reason) : '') + (d.note ? '<br>' + esc(d.note) : '') + '.</div>'; return; }
       const priv = d.privacy_status === "public" ? "Publik" : d.privacy_status === "unlisted" ? "Tidak publik" : d.privacy_status === "private" ? "Pribadi" : (d.privacy_status || "—");
-      $("#yt-result", page).innerHTML = '<div class="alert blue">Video: <b>' + esc(d.title || "—") + '</b><br>Status: <b>' + esc(priv) + '</b> · Channel: ' + esc(d.channel_title || "—") + ' · Publish: ' + esc(d.published_at || "—") + '</div>';
+      $("#yt-result", page).innerHTML = '<div class="alert blue">Video: <b>' + esc(d.title || "—") + '</b><br>Status: <b>' + esc(priv) + '</b> · Channel: ' + esc(d.channel_title || "—") + (d.published_at ? ' · Publish: ' + esc(d.published_at) : '') + '</div>';
     } catch (e) { apiErrorToast(e); }
   };
 }
