@@ -1,0 +1,1 @@
+"""HAFIZTECH package."""

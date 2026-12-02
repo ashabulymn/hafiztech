@@ -1,0 +1,54 @@
+"""HAFIZTECH — automation system with wrapper (bible + memory), leader agents,
+and per-project automation. Build 3, from scratch, per BLUEPRINT-KESEPAKATAN-2026-12-02.md.
+
+Login: email code + Google OAuth (both degrade gracefully when unconfigured).
+No password. Invite-only multi-tenant accounts.
+"""
+import os
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .config import settings
+from .db import init_db
+from .routers import auth, owner, projects, prompts, resources
+
+app = FastAPI(title="HAFIZTECH", version="3.0.0")
+
+# Initialise schema at import (idempotent) as well as on startup, so the
+# app works even when the ASGI lifespan is not run (e.g. TestClient).
+init_db()
+
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "app": "HAFIZTECH", "version": "3.0.0",
+            "smtp_configured": settings.smtp_configured,
+            "oauth_configured": settings.oauth_configured}
+
+
+app.include_router(auth.router)
+app.include_router(owner.router)
+app.include_router(resources.router)
+app.include_router(projects.router)
+app.include_router(prompts.router)
+
+
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/")
+def index():
+    index_path = os.path.join(STATIC_DIR, "index.html")
+    if os.path.exists(index_path):
+        return FileResponse(index_path)
+    return JSONResponse({"app": "HAFIZTECH", "message": "API running — see /health and /docs"})

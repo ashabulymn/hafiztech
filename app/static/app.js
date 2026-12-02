@@ -1,0 +1,1461 @@
+/* HAFIZTECH SPA — vanilla JS. All data comes from the live API (see API_CONTRACT.md). */
+"use strict";
+
+/* ---------------- helpers ---------------- */
+const $ = (s, el) => (el || document).querySelector(s);
+const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
+const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtDate = (v) => { if (!v) return "—"; const d = new Date(v); return isNaN(d) ? esc(v) : d.toLocaleString("id-ID", {day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"}); };
+const fmtDateOnly = (v) => { if (!v) return "—"; const d = new Date(v); return isNaN(d) ? esc(v) : d.toLocaleDateString("id-ID", {day:"2-digit",month:"short",year:"numeric"}); };
+const initials = (email) => (email || "?").trim().slice(0, 2).toUpperCase();
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+const state = {
+  token: localStorage.getItem("hafiztech_token") || "",
+  user: null,
+  route: { page: "owner", id: null },
+  projects: [],
+  unread: 0,
+  pendingPopup: [],
+  authConfig: null,
+};
+
+/* ---------------- API ---------------- */
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "Content-Type": "application/json", ...(state.token ? { Authorization: "Bearer " + state.token } : {}), ...(opts.headers || {}) },
+  });
+  if (res.status === 401) { logout(true); throw new Error("Unauthorized"); }
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = {}; }
+  if (!res.ok) {
+    const msg = data.detail || data.message || ("Request failed (" + res.status + ")");
+    const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    err.status = res.status; err.data = data; throw err;
+  }
+  return data;
+}
+const apiGet = (p) => api(p);
+const apiPost = (p, body) => api(p, { method: "POST", body: JSON.stringify(body || {}) });
+const apiPut = (p, body) => api(p, { method: "PUT", body: JSON.stringify(body || {}) });
+const apiDel = (p) => api(p, { method: "DELETE" });
+
+function toast(msg, kind) {
+  const root = $("#toast-root"); if (!root) return;
+  const el = document.createElement("div");
+  el.className = "toast" + (kind === "error" ? " err" : kind === "ok" ? " ok" : "");
+  el.textContent = msg;
+  root.appendChild(el);
+  setTimeout(() => el.remove(), 5200);
+}
+function apiErrorToast(err) { toast(err && err.message ? err.message : "Terjadi kesalahan", "error"); }
+
+function openModal(html) {
+  const root = $("#modal-root");
+  root.innerHTML = '<div class="modal-backdrop" id="modal-backdrop"><div class="modal">' + html + "</div></div>";
+  $("#modal-backdrop").addEventListener("click", (e) => { if (e.target.id === "modal-backdrop") closeModal(); });
+}
+function closeModal() { $("#modal-root").innerHTML = ""; }
+
+/* confirm modal returning a Promise<boolean> */
+function confirmDialog(title, body, okLabel) {
+  return new Promise((resolve) => {
+    openModal('<h3>' + esc(title) + '</h3><p class="muted mt8">' + body + '</p>' +
+      '<div class="row mt16" style="justify-content:flex-end">' +
+      '<button class="btn secondary" id="cf-no">Cancel</button>' +
+      '<button class="btn danger" id="cf-yes">' + esc(okLabel || "Yes, proceed") + '</button></div>');
+    $("#cf-no").onclick = () => { closeModal(); resolve(false); };
+    $("#cf-yes").onclick = () => { closeModal(); resolve(true); };
+  });
+}
+
+/* ---------------- icons (inline SVG) ---------------- */
+const I = {
+  home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>',
+  plug: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0V7zM12 16v5"/></svg>',
+  template: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
+  book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5v14zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg>',
+  cloud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 3.5 3.5 0 0 0 6 19h11.5z"/></svg>',
+  tool: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7z"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>',
+  mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 7 10 6L22 7"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>',
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
+  logo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/><circle cx="12" cy="4" r="1.8"/><circle cx="19" cy="16" r="1.8"/><circle cx="5" cy="16" r="1.8"/><path d="M12 6.5v3M12 14.4v0M10.6 10.8 6.6 14.6M13.4 10.8l4 3.8M7 16.5h10"/></svg>',
+  robot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9" cy="13" r="1" fill="currentColor"/><circle cx="15" cy="13" r="1" fill="currentColor"/><path d="M9 17h6"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg>',
+  clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+};
+const logoSvg = I.logo;
+
+/* ---------------- auth / session ---------------- */
+function logout(silent) {
+  state.token = ""; state.user = null;
+  localStorage.removeItem("hafiztech_token");
+  if (!silent) apiPost("/api/auth/logout", {}).catch(() => {});
+  render();
+}
+async function loadMe() {
+  try { state.user = await apiGet("/api/auth/me"); } catch (e) { state.user = null; }
+}
+async function loadProjects() {
+  try { const d = await apiGet("/api/projects"); state.projects = d.projects || []; }
+  catch (e) { state.projects = []; }
+}
+async function loadUnread() {
+  try { const d = await apiGet("/api/inbox"); state.unread = d.unread_count || 0; }
+  catch (e) { state.unread = 0; }
+}
+
+/* ---------------- routing ---------------- */
+function go(page, id) { state.route = { page, id: id || null }; render(); window.scrollTo(0, 0); }
+window.go = go;
+
+async function render() {
+  const app = $("#app");
+  if (!state.token) { renderLogin(app); return; }
+  if (!state.user) { await loadMe(); if (!state.user) { renderLogin(app); return; } }
+  await Promise.all([loadProjects(), loadUnread()]);
+  renderShell(app);
+  await renderPage();
+  maybeShowOwnerPopup();
+}
+
+function renderShell(app) {
+  const u = state.user || {};
+  const r = state.route;
+  const navItem = (page, icon, label, badge) =>
+    '<button class="nav-item' + (r.page === page && (page !== "project" || true) ? (r.page === page ? " active" : "") : "") +
+    '" onclick="go(\'' + page + '\')"><span class="ic">' + icon + '</span>' + esc(label) +
+    (badge ? '<span class="badge">' + badge + '</span>' : "") + "</button>";
+  const projItems = state.projects.map(p =>
+    '<button class="nav-item' + (r.page === "project" && r.id === p.id ? " active" : "") +
+    '" onclick="go(\'project\',\'' + esc(p.id) + '\')"><span class="ic">' + I.folder + '</span>' + esc(p.name) + "</button>").join("");
+  app.innerHTML =
+    '<div class="layout">' +
+    '<aside class="sidebar">' +
+      '<div class="logo"><span class="mark">' + logoSvg + '</span>HAFIZTECH</div>' +
+      '<nav class="nav">' +
+        navItem("owner", I.home, "Owner Space") +
+        navItem("connection", I.plug, "Connection") +
+        navItem("templates", I.template, "Project Templates") +
+        navItem("bible", I.book, "Bible") +
+        navItem("prompts", I.chat, "Prompts") +
+        navItem("provider", I.cloud, "Provider") +
+        navItem("skills", I.tool, "Skill and Tool") +
+        '<div class="nav-sep">Projects</div>' + projItems +
+        '<button class="nav-item nav-add" onclick="go(\'add-project\')"><span class="ic">' + I.plus + '</span>Add New Project</button>' +
+        navItem("messages", I.mail, "Messages", state.unread > 0 ? state.unread : null) +
+      '</nav>' +
+      '<div class="sidebar-user"><span class="avatar">' + esc(initials(u.email)) + '</span>' +
+        '<div style="min-width:0;flex:1"><div style="font-weight:700;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(u.email || "") + '</div>' +
+        '<div style="font-size:12px;color:#8b91ad">' + (u.is_owner ? "Owner" : "User") + '</div></div>' +
+        '<button class="btn ghost" style="color:#c7cbe0" onclick="logout()" title="Logout">Logout</button>' +
+      '</div>' +
+    '</aside>' +
+    '<main class="main">' +
+      '<div class="topbar"><div class="spacer"></div>' +
+        '<button class="icon-btn" onclick="openSearch()" title="Search">' + I.search + '</button>' +
+        '<button class="icon-btn" onclick="go(\'messages\')" title="Menu Pesan">' + I.bell + (state.unread > 0 ? '<span class="dot">' + state.unread + '</span>' : "") + '</button>' +
+        '<button class="user-chip" onclick="go(\'owner\')"><span class="avatar sm">' + esc(initials(u.email)) + '</span>' + esc(initials(u.email)) + '</button>' +
+      '</div>' +
+      '<div id="page"></div>' +
+    '</main></div>';
+}
+window.logout = logout;
+
+/* ---------------- global search ---------------- */
+function openSearch() {
+  const root = document.createElement("div");
+  root.id = "search-overlay";
+  root.innerHTML = '<div class="search-overlay" id="search-ov"><div class="search-panel">' +
+    '<input id="global-search-input" placeholder="Search projects, bibles, chatrooms, logs..." autocomplete="off">' +
+    '<div id="search-results" class="mt12"><p class="muted small">Ketik untuk mencari di seluruh sistem.</p></div></div></div>';
+  document.body.appendChild(root);
+  const input = $("#global-search-input");
+  input.focus();
+  const run = debounce(async () => {
+    const q = input.value.trim();
+    const box = $("#search-results");
+    if (q.length < 2) { box.innerHTML = '<p class="muted small">Ketik minimal 2 karakter.</p>'; return; }
+    box.innerHTML = '<p class="muted small">Mencari...</p>';
+    try {
+      const d = await apiGet("/api/search?q=" + encodeURIComponent(q));
+      const res = d.results || [];
+      if (!res.length) { box.innerHTML = '<p class="empty">Tidak ada hasil untuk "' + esc(q) + '".</p>'; return; }
+      box.innerHTML = res.map(r => '<div class="search-result" data-type="' + esc(r.type) + '" data-id="' + esc(r.id) + '">' +
+        '<span><b>' + esc(r.name) + '</b></span><span class="kbd-tag">' + esc(r.type) + '</span></div>').join("");
+      $$(".search-result", box).forEach(el => el.onclick = () => {
+        closeSearch();
+        const t = el.dataset.type, id = el.dataset.id;
+        if (t === "project") go("project", id);
+        else if (t === "bible") go("bible", id);
+        else if (t === "chatroom") go("prompts", id);
+        else go("owner");
+      });
+    } catch (e) { box.innerHTML = '<p class="empty">Pencarian gagal: ' + esc(e.message) + '</p>'; }
+  }, 350);
+  input.addEventListener("input", run);
+  $("#search-ov").addEventListener("click", (e) => { if (e.target.id === "search-ov") closeSearch(); });
+  document.addEventListener("keydown", function escClose(e) { if (e.key === "Escape") { closeSearch(); document.removeEventListener("keydown", escClose); } });
+}
+function closeSearch() { const el = $("#search-overlay"); if (el) el.remove(); }
+window.openSearch = openSearch;
+
+/* ---------------- owner-message popup ---------------- */
+async function maybeShowOwnerPopup() {
+  if (state.pendingPopupShown) return;
+  try {
+    const d = await apiGet("/api/inbox/owner-messages");
+    const pending = (d.messages || []).filter(m => !m.acked && (d.pending_popup || []).includes(m.id));
+    if (!pending.length) return;
+    state.pendingPopupShown = true;
+    const m = pending[0];
+    openModal('<h3>Pesan dari Owner</h3><p class="mt12">' + esc(m.body || "") + '</p>' +
+      (m.link_url ? '<p class="mt8"><a href="' + esc(m.link_url) + '" target="_blank" rel="noopener">' + esc(m.button_label || m.link_url) + '</a></p>' : "") +
+      '<button class="btn btn-block mt16" id="popup-ack">Sudah</button>');
+    $("#popup-ack").onclick = async () => {
+      try { await apiPost("/api/inbox/owner-messages/" + m.id + "/ack", {}); } catch (e) { apiErrorToast(e); }
+      closeModal();
+    };
+  } catch (e) { /* non-fatal */ }
+}
+
+/* ---------------- login ---------------- */
+function renderLogin(app) {
+  const cfg = state.authConfig;
+  app.innerHTML =
+    '<div class="login-wrap"><div class="login-card">' +
+    '<div class="login-logo"><span class="mark">' + logoSvg + '</span>HAFIZTECH</div>' +
+    '<p class="muted">Masuk ke Owner Space Anda</p>' +
+    '<div id="login-body" class="mt16">' +
+      '<div class="field"><label>Email</label><input id="login-email" type="email" placeholder="nama@email.com" autocomplete="email"></div>' +
+      '<div id="login-code-wrap" style="display:none" class="field"><label>Kode verifikasi</label><input id="login-code" type="text" inputmode="numeric" placeholder="6 digit kode" autocomplete="one-time-code"></div>' +
+      '<div id="login-msg"></div>' +
+      '<button class="btn btn-block" id="login-btn">Request Code</button>' +
+      '<div id="login-oauth" class="mt16"></div>' +
+      (cfg && cfg.registration_contact ? '<p class="muted small mt16">Belum terdaftar? Hubungi: ' + esc(cfg.registration_contact) + '</p>' : "") +
+    '</div></div></div>';
+  const emailEl = $("#login-email"), codeEl = $("#login-code"), btn = $("#login-btn"), msg = $("#login-msg");
+  const setMsg = (html, kind) => { msg.innerHTML = html ? '<div class="alert ' + (kind || "blue") + '">' + html + "</div>" : ""; };
+  const renderOAuth = () => {
+    const wrap = $("#login-oauth"); if (!wrap) return;
+    const c = state.authConfig;
+    if (!c) return;
+    if (c.oauth_configured) {
+      wrap.innerHTML = '<div class="divider">atau</div><button class="oauth-btn" id="oauth-btn"><img src="https://www.google.com/favicon.ico" alt="">Continue with Google</button>';
+      $("#oauth-btn").onclick = async () => {
+        try { const d = await apiGet("/api/auth/oauth/google"); if (d.auth_url) window.location.href = d.auth_url; }
+        catch (e) { apiErrorToast(e); }
+      };
+    } else {
+      wrap.innerHTML = '<div class="divider">atau</div><button class="oauth-btn" disabled title="Google OAuth belum dikonfigurasi">Continue with Google</button>' +
+        '<p class="muted small mt8" style="text-align:center">Login Google belum tersedia — OAuth belum dikonfigurasi di server.</p>';
+    }
+  };
+  if (!cfg) {
+    apiGet("/api/auth/config").then(c => { state.authConfig = c; renderOAuth(); }).catch(() => { state.authConfig = { smtp_configured: false, oauth_configured: false }; renderOAuth(); });
+  } else renderOAuth();
+  // OAuth callback: ?code= in URL
+  const params = new URLSearchParams(location.search);
+  const oauthCode = params.get("code");
+  if (oauthCode && !state._oauthDone) {
+    state._oauthDone = true;
+    setMsg("Memverifikasi login Google...", "blue");
+    apiGet("/api/auth/oauth/google/callback?code=" + encodeURIComponent(oauthCode)).then(d => {
+      state.token = d.token; localStorage.setItem("hafiztech_token", d.token);
+      history.replaceState({}, "", location.pathname);
+      render();
+    }).catch(e => setMsg("Login Google gagal: " + esc(e.message), "red"));
+  }
+  let codeRequested = false;
+  btn.onclick = async () => {
+    const email = emailEl.value.trim();
+    if (!email) { setMsg("Masukkan alamat email Anda.", "amber"); return; }
+    btn.disabled = true;
+    try {
+      if (!codeRequested) {
+        const d = await apiPost("/api/auth/request-code", { email });
+        if (d.smtp_configured === false) {
+          setMsg("SMTP belum dikonfigurasi di server, jadi kode tidak bisa dikirim lewat email. " + esc(d.message || "Minta owner untuk mengkonfigurasi SMTP, atau gunakan login Google bila tersedia."), "amber");
+        } else if (d.sent) {
+          setMsg("Kode verifikasi telah dikirim ke <b>" + esc(email) + "</b>. " + esc(d.message || ""), "green");
+        } else {
+          setMsg(esc(d.message || "Kode tidak terkirim."), "amber");
+        }
+        if (d.dev_code) setMsg(msg.innerHTML + '<br><span class="mono">Dev code: ' + esc(d.dev_code) + "</span>", "blue");
+        $("#login-code-wrap").style.display = "block";
+        btn.textContent = "Verify Code";
+        codeRequested = true;
+      } else {
+        const code = codeEl.value.trim();
+        if (!code) { setMsg("Masukkan kode verifikasi.", "amber"); return; }
+        const d = await apiPost("/api/auth/verify-code", { email, code });
+        state.token = d.token; localStorage.setItem("hafiztech_token", d.token);
+        state.user = d.account || null;
+        render();
+      }
+    } catch (e) {
+      setMsg("Gagal: " + esc(e.message), "red");
+    } finally { btn.disabled = false; }
+  };
+  codeEl.addEventListener("keydown", (e) => { if (e.key === "Enter") btn.click(); });
+  emailEl.addEventListener("keydown", (e) => { if (e.key === "Enter") btn.click(); });
+}
+
+/* ---------------- page router ---------------- */
+async function renderPage() {
+  const page = $("#page"); if (!page) return;
+  const r = state.route;
+  page.innerHTML = '<p class="muted">Loading...</p>';
+  try {
+    if (r.page === "owner") await pageOwner(page);
+    else if (r.page === "connection") await pageConnection(page);
+    else if (r.page === "templates") await pageTemplates(page);
+    else if (r.page === "bible") await pageBible(page, r.id);
+    else if (r.page === "prompts") await pagePrompts(page, r.id);
+    else if (r.page === "provider") await pageProvider(page);
+    else if (r.page === "skills") await pageSkills(page);
+    else if (r.page === "project") await pageProject(page, r.id);
+    else if (r.page === "add-project") await pageAddProject(page);
+    else if (r.page === "messages") await pageMessages(page);
+    else await pageOwner(page);
+  } catch (e) {
+    if (e && e.message === "Unauthorized") return;
+    page.innerHTML = '<div class="alert red">Gagal memuat halaman: ' + esc(e.message) + '</div><button class="btn" onclick="renderPage()">Retry</button>';
+  }
+}
+window.renderPage = renderPage;
+
+const pageHead = (title, sub, extra) =>
+  '<div class="page-head"><div class="space-between"><div><h1>' + esc(title) + '</h1><p class="subtitle">' + esc(sub || "") + '</p></div>' +
+  (extra || "") + "</div></div>";
+
+/* ================= OWNER SPACE ================= */
+async function pageOwner(page) {
+  const [ov, ac, onb, gt, users, actLog, loginLog] = await Promise.all([
+    apiGet("/api/owner/overview").catch(e => { throw e; }),
+    apiGet("/api/owner/action-center").catch(() => ({ items: [] })),
+    apiGet("/api/owner/onboarding").catch(() => ({ steps: [], done: 0, total: 0 })),
+    apiGet("/api/owner/global-toggle").catch(() => ({ automation_global: false })),
+    apiGet("/api/owner/users").catch(() => ({ users: [], invites: [] })),
+    apiGet("/api/owner/activity-log").catch(() => ({ activity_log: [] })),
+    apiGet("/api/owner/login-log").catch(() => ({ login_log: [] })),
+  ]);
+  const projects = ov.projects || [];
+  const statCard = (icon, label, num, sub) =>
+    '<div class="stat-card"><div class="stat-ic">' + icon + '</div><div class="stat-label">' + esc(label) + '</div>' +
+    '<div class="stat-num">' + esc(num) + '</div><div class="stat-sub">' + esc(sub || "") + "</div></div>";
+  const rows = projects.map(p => {
+    const pct = Math.round((p.progress || 0) * 100) / 100;
+    const prog = typeof p.progress === "number" ? (p.progress <= 1 ? Math.round(p.progress * 100) : Math.round(p.progress)) : 0;
+    const missing = (p.missing || []).join(", ");
+    const cls = p.status === "active" ? "green" : p.status === "archived" ? "gray" : "amber";
+    return "<tr><td><b>" + esc(p.name) + "</b></td><td><span class=\"pill " + cls + "\">" + esc(p.status || "—") + "</span></td>" +
+      "<td>" + fmtDate(p.updated_at) + "</td><td><div class=\"row\"><div class=\"progress\"><i style=\"width:" + prog + "%\"></i></div><b>" + prog + "%</b></div></td>" +
+      "<td class=\"muted\">" + (missing ? esc(missing) : "—") + "</td>" +
+      "<td><button class=\"btn ghost sm\" onclick=\"go('project','" + esc(p.id) + "')\">Open</button></td></tr>";
+  }).join("");
+  const items = ac.items || [];
+  const actionHtml = items.length ? items.map(it =>
+    '<div class="list-item"><div class="space-between"><div><b>' + esc(it.title) + '</b>' +
+    (it.risk ? ' <span class="pill ' + (it.risk === "high" ? "red" : it.risk === "medium" ? "amber" : "blue") + '">' + esc(it.risk) + "</span>" : "") +
+    '<div class="muted small">' + esc(it.why || "") + (it.deadline ? " · Deadline: " + esc(it.deadline) : "") + '</div>' +
+    (it.steps ? '<div class="small muted">' + esc(Array.isArray(it.steps) ? it.steps.join(" → ") : it.steps) + "</div>" : "") +
+    '</div><button class="btn sm" data-ac="' + esc(it.id) + '">Complete</button></div></div>').join("")
+    : '<p class="empty">Tidak ada aksi tertunda. Semua sistem berjalan baik.</p>';
+  const steps = onb.steps || [];
+  const stepsHtml = steps.map(s =>
+    '<div class="check"><span class="box ' + (s.done ? "done" : "todo") + '">' + (s.done ? "✓" : "") + "</span>" +
+    '<div><b>' + esc(s.label) + '</b><div class="muted small">' + esc(s.done ? "Completed ✓" : (s.hint || "Pending")) + "</div></div>" +
+    (s.done ? "" : '<button class="btn ghost sm" style="margin-left:auto" data-onb="' + esc(s.step) + '">Mark done</button>') + "</div>").join("");
+  const usersHtml = (users.users || []).map(u =>
+    '<tr><td>' + esc(u.email) + '</td><td>' + (u.is_owner ? '<span class="pill green">Owner</span>' : '<span class="pill gray">User</span>') + "</td>" +
+    "<td>" + fmtDate(u.created_at) + "</td><td>" + fmtDate(u.last_login_at) + "</td>" +
+    '<td><button class="btn ghost sm" data-login-hist="' + esc(u.id) + '">Login history</button> ' +
+    '<button class="btn ghost sm" data-msg-user="' + esc(u.id) + '" data-msg-email="' + esc(u.email) + '">Send message</button></td></tr>').join("");
+  const logRows = (arr, cols) => (arr || []).slice(0, 15).map(x => {
+    if (typeof x !== "object" || x === null) return "<tr><td>" + esc(String(x)) + "</td></tr>";
+    return "<tr>" + cols.map(c => "<td>" + esc(x[c] == null ? "—" : (typeof x[c] === "object" ? JSON.stringify(x[c]) : String(x[c]))) + "</td>").join("") + "</tr>";
+  }).join("");
+  page.innerHTML =
+    pageHead("Owner Space", "Rangkuman semua project", '<button class="btn" onclick="go(\'add-project\')">+ New Project</button>') +
+    '<div class="grid grid4">' +
+    statCard(I.folder, "Total Projects", ov.total_projects ?? projects.length, "") +
+    statCard(I.robot, "Active Agents", ov.active_agents ?? "—", "") +
+    statCard(I.check, "Tasks Completed", ov.tasks_completed ?? "—", "") +
+    statCard(I.clock, "Scheduled Jobs", ov.scheduled_jobs ?? "—", "") +
+    "</div>" +
+    '<div class="grid grid4 mt16">' +
+    statCard(I.mail, "Unread Messages", ov.unread_messages ?? state.unread, "") +
+    statCard(I.search, "Total Views", ov.total_views ?? "—", "") +
+    statCard(I.check, "Total Likes", ov.total_likes ?? "—", "") +
+    statCard(I.plus, "Total Posts", ov.total_posts ?? "—", "") +
+    "</div>" +
+    '<div class="two-col mt16"><div class="card"><div class="space-between"><h2>Project Summary</h2></div>' +
+    '<div style="overflow-x:auto"><table><thead><tr><th>Project Name</th><th>Status</th><th>Last Updated</th><th>Progress</th><th>Missing</th><th></th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="6"><p class="empty">Belum ada project.</p></td></tr>') + "</tbody></table></div></div>" +
+    '<div><div class="card"><h3>Action Center</h3><p class="muted small mb8">Hal yang perlu perhatian Anda.</p>' + actionHtml + "</div>" +
+    '<div class="card mt16"><h3>Checklist — Onboarding Wizard Progress</h3><p class="muted small">' + (onb.done || 0) + " of " + (onb.total || steps.length) + ' selesai</p>' + stepsHtml +
+    '<button class="btn secondary btn-block mt12" onclick="go(\'add-project\')">Continue Setup →</button></div></div></div>' +
+    '<div class="grid grid2 mt16">' +
+    '<div class="card"><h3>Global Automation</h3><p class="muted small">Mengaktifkan atau menonaktifkan semua otomasi di semua project.</p>' +
+    '<div class="row mt12"><button class="toggle' + (gt.automation_global ? " on" : "") + '" id="global-toggle" aria-label="Global automation toggle"></button>' +
+    "<span><b>" + (gt.automation_global ? "ON" : "OFF") + "</b></span></div>" +
+    '<p class="muted small mt8">Klik sekali untuk meminta konfirmasi, klik lagi untuk mengonfirmasi perubahan.</p>' +
+    '<div id="global-toggle-msg" class="mt8"></div></div>' +
+    '<div class="card"><h3>User Management</h3><p class="muted small">Undang pengguna baru dan kirim pesan ke pengguna.</p>' +
+    '<div class="row mt12"><input id="invite-email" type="email" placeholder="email@contoh.com"><button class="btn" id="invite-btn">Invite</button></div>' +
+    '<div id="invite-msg" class="mt8"></div>' +
+    '<div style="overflow-x:auto" class="mt8"><table><thead><tr><th>Email</th><th>Role</th><th>Created</th><th>Last Login</th><th></th></tr></thead><tbody>' +
+    (usersHtml || '<tr><td colspan="5"><p class="empty">Belum ada pengguna.</p></td></tr>') + "</tbody></table></div>" +
+    ((users.invites && users.invites.length) ? '<p class="muted small mt8">Pending invites: ' + esc(users.invites.map(i => i.email || i).join(", ")) + "</p>" : "") +
+    '<div id="user-detail" class="mt12"></div></div></div>' +
+    '<div class="grid grid2 mt16">' +
+    '<div class="card"><h3>Activity Log</h3><div style="overflow-x:auto;max-height:320px;overflow-y:auto"><table><tbody>' +
+    (logRows(actLog.activity_log, Object.keys((actLog.activity_log || [{}])[0] || {}).slice(0, 4)) || '<tr><td><p class="empty">Tidak ada aktivitas.</p></td></tr>') +
+    "</tbody></table></div></div>" +
+    '<div class="card"><h3>Login Log</h3><div style="overflow-x:auto;max-height:320px;overflow-y:auto"><table><tbody>' +
+    (logRows(loginLog.login_log, Object.keys((loginLog.login_log || [{}])[0] || {}).slice(0, 4)) || '<tr><td><p class="empty">Tidak ada login tercatat.</p></td></tr>') +
+    "</tbody></table></div></div></div>";
+
+  // Action Center complete
+  $$("[data-ac]", page).forEach(b => b.onclick = async () => {
+    const id = b.dataset.ac;
+    b.disabled = true;
+    try {
+      const d = String(id).startsWith("conn-")
+        ? await apiPost("/api/owner/action-center/" + encodeURIComponent(id) + "/resolve", {})
+        : await apiPost("/api/owner/action-center/" + encodeURIComponent(id) + "/complete", {});
+      toast(d.message || ("Item " + (d.status || "selesai") + "."), "ok");
+      renderPage();
+    } catch (e) { apiErrorToast(e); b.disabled = false; }
+  });
+  // Onboarding mark done
+  $$("[data-onb]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/owner/onboarding/" + encodeURIComponent(b.dataset.onb) + "/done", {}); toast("Step selesai.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  // Global toggle double-confirm
+  let gtArmed = false, gtTimer = null;
+  const gtBtn = $("#global-toggle", page);
+  if (gtBtn) gtBtn.onclick = async () => {
+    const target = !gt.automation_global;
+    const msgEl = $("#global-toggle-msg", page);
+    if (!gtArmed) {
+      gtArmed = true;
+      msgEl.innerHTML = '<div class="alert amber">Klik sekali lagi untuk mengonfirmasi: ubah Global Automation menjadi <b>' + (target ? "ON" : "OFF") + "</b>.</div>";
+      gtTimer = setTimeout(() => { gtArmed = false; msgEl.innerHTML = ""; }, 10000);
+      return;
+    }
+    clearTimeout(gtTimer); gtArmed = false;
+    try {
+      const d = await apiPost("/api/owner/global-toggle", { enabled: target, confirm: true });
+      if (d.requires_double_confirm) { msgEl.innerHTML = '<div class="alert amber">Konfirmasi ganda diperlukan dari server. Klik lagi.</div>'; gtArmed = true; return; }
+      gt.automation_global = d.automation_global;
+      toast("Global Automation " + (d.automation_global ? "ON" : "OFF") + ".", "ok");
+      renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
+  // Invite
+  $("#invite-btn", page).onclick = async () => {
+    const email = $("#invite-email", page).value.trim();
+    if (!email) { toast("Masukkan email.", "error"); return; }
+    try { const d = await apiPost("/api/owner/users/invite", { email }); $("#invite-msg", page).innerHTML = '<div class="alert green">Undangan dikirim: ' + esc(d.invited || email) + "</div>"; renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  // Login history + send message
+  $$("[data-login-hist]", page).forEach(b => b.onclick = async () => {
+    try {
+      const d = await apiGet("/api/owner/users/" + encodeURIComponent(b.dataset.loginHist) + "/login-history");
+      const h = d.login_history || [];
+      $("#user-detail", page).innerHTML = '<h3 class="mt8">Login History</h3>' + (h.length
+        ? "<ul class=\"mt8\">" + h.slice(0, 10).map(x => "<li class=\"small\">" + esc(typeof x === "object" ? JSON.stringify(x) : String(x)) + "</li>").join("") + "</ul>"
+        : '<p class="muted small">Tidak ada riwayat login.</p>');
+    } catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-msg-user]", page).forEach(b => b.onclick = () => {
+    openModal('<h3>Send Message</h3><p class="muted small">Kepada: ' + esc(b.dataset.msgEmail) + '</p>' +
+      '<div class="field mt12"><label>Pesan</label><textarea id="um-body" rows="4" placeholder="Tulis pesan..."></textarea></div>' +
+      '<div class="form-grid"><div class="field"><label>Link URL (opsional)</label><input id="um-link" placeholder="https://..."></div>' +
+      '<div class="field"><label>Button Label (opsional)</label><input id="um-label" placeholder="Buka"></div></div>' +
+      '<div class="row" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Cancel</button><button class="btn" id="um-send">Send</button></div>');
+    $("#um-send").onclick = async () => {
+      const body = $("#um-body").value.trim();
+      if (!body) { toast("Pesan tidak boleh kosong.", "error"); return; }
+      try {
+        await apiPost("/api/owner/users/" + encodeURIComponent(b.dataset.msgUser) + "/message",
+          { body, link_url: $("#um-link").value.trim() || undefined, button_label: $("#um-label").value.trim() || undefined });
+        closeModal(); toast("Pesan terkirim.", "ok");
+      } catch (e) { apiErrorToast(e); }
+    };
+  });
+}
+
+/* ================= CONNECTION ================= */
+async function pageConnection(page) {
+  const [plats, conns] = await Promise.all([apiGet("/api/connections/platforms"), apiGet("/api/connections")]);
+  const list = conns.connections || [];
+  const grid = (plats.platforms || []).map(p =>
+    '<div class="stat-card"><div class="space-between"><b>' + esc(p.label) + '</b>' +
+    '<span class="pill ' + (p.connected > 0 ? "green" : "gray") + '">' + (p.connected || 0) + ' connected</span></div>' +
+    '<p class="muted small mt8">Platform: ' + esc(p.key) + '</p>' +
+    (p.open_url ? '<a class="small" href="' + esc(p.open_url) + '" target="_blank" rel="noopener">Open ' + esc(p.label) + ' →</a>' : "") + "</div>").join("");
+  const rows = list.map(c => {
+    const healthCls = c.health === "ok" || c.health === "healthy" ? "green" : c.health === "warning" ? "amber" : "red";
+    const stCls = c.status === "connected" ? "green" : c.status === "expired" ? "red" : "amber";
+    return "<tr><td><b>" + esc(c.platform) + "</b></td><td>" + esc(c.account_name) + "</td><td class=\"mono\">" + esc(c.api_key_masked || "—") + "</td>" +
+      "<td>" + esc(c.auth_method || "—") + "</td><td><span class=\"pill " + stCls + "\">" + esc(c.status || "—") + "</span></td>" +
+      "<td>" + (c.days_left == null ? "—" : esc(c.days_left) + " hari") + "</td>" +
+      "<td><span class=\"pill " + healthCls + "\">" + esc(c.health || "—") + "</span></td>" +
+      "<td>" + fmtDate(c.expires_at) + "</td><td class=\"row\">" +
+      '<button class="btn ghost sm" data-reauth="' + esc(c.id) + '">Reauth</button>' +
+      '<button class="btn ghost sm" data-open-conn="' + esc(c.id) + '">Open Account</button>' +
+      '<button class="btn ghost sm" style="color:var(--red)" data-del-conn="' + esc(c.id) + '">Delete</button></td></tr>';
+  }).join("");
+  const platOptions = (plats.platforms || []).map(p => '<option value="' + esc(p.key) + '">' + esc(p.label) + "</option>").join("");
+  page.innerHTML =
+    pageHead("Connection", "Kelola semua koneksi platform Anda di satu tempat") +
+    '<div class="grid grid4">' + (grid || '<p class="empty">Tidak ada platform.</p>') + "</div>" +
+    '<div class="card mt16"><div class="space-between"><h2>Connections</h2></div>' +
+    '<div style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Account</th><th>API Key</th><th>Auth Method</th><th>Status</th><th>Days Left</th><th>Health</th><th>Expires</th><th>Actions</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="9"><p class="empty">Belum ada koneksi. Tambahkan akun di bawah.</p></td></tr>') + "</tbody></table></div></div>" +
+    '<div class="card mt16"><h3>Add Account</h3><p class="muted small">Tambah koneksi baru ke platform.</p>' +
+    '<div class="form-grid mt12"><div class="field"><label>Platform</label><select id="nc-platform">' + platOptions + '</select></div>' +
+    '<div class="field"><label>Account Name</label><input id="nc-name" placeholder="Nama akun"></div>' +
+    '<div class="field"><label>Auth Method</label><select id="nc-method"><option value="api">API Key</option><option value="browser">Browser</option></select></div>' +
+    '<div class="field"><label>API Key <span class="muted">(wajib bila Auth Method = API)</span></label><input id="nc-key" type="password" placeholder="API key"></div></div>' +
+    '<button class="btn" id="nc-add">Add Account</button><div id="nc-msg" class="mt8"></div></div>';
+
+  $("#nc-add", page).onclick = async () => {
+    const platform = $("#nc-platform", page).value, account_name = $("#nc-name", page).value.trim();
+    const auth_method = $("#nc-method", page).value, api_key = $("#nc-key", page).value.trim();
+    if (!account_name) { toast("Isi Account Name.", "error"); return; }
+    if (auth_method === "api" && !api_key) { toast("API key wajib bila Auth Method = API.", "error"); return; }
+    try { await apiPost("/api/connections", { platform, account_name, api_key: api_key || undefined, auth_method }); toast("Koneksi ditambahkan.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  $$("[data-reauth]", page).forEach(b => b.onclick = async () => {
+    try { const d = await apiPost("/api/connections/" + encodeURIComponent(b.dataset.reauth) + "/reauth", {}); toast("Reauth berhasil — status: " + (d.status || "connected") + ".", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-open-conn]", page).forEach(b => b.onclick = async () => {
+    try {
+      const d = await apiGet("/api/connections/" + encodeURIComponent(b.dataset.openConn) + "/open");
+      if (d.open_url) window.open(d.open_url, "_blank", "noopener");
+      else toast("Tidak ada URL untuk akun ini (" + (d.browser || "internal") + ").");
+    } catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-del-conn]", page).forEach(b => b.onclick = async () => {
+    const ok = await confirmDialog("Delete Connection", "Hapus koneksi ini? Aksi ini tidak bisa dibatalkan.", "Yes, delete");
+    if (!ok) return;
+    try {
+      const d = await apiDel("/api/connections/" + encodeURIComponent(b.dataset.delConn) + "?confirm=true");
+      if (d.requires_double_confirm) { toast("Konfirmasi ganda diperlukan.", "error"); return; }
+      toast("Koneksi dihapus.", "ok"); renderPage();
+    } catch (e) { apiErrorToast(e); }
+  });
+}
+
+/* ================= PROJECT TEMPLATES ================= */
+async function pageTemplates(page) {
+  const d = await apiGet("/api/templates");
+  const list = d.templates || [];
+  const cards = list.map(t =>
+    '<div class="card"><div class="space-between"><span class="pill blue">' + esc(t.category || "—") + '</span>' +
+    (t.source ? '<span class="kbd-tag">' + esc(t.source) + '</span>' : "") + "</div>" +
+    '<h3 class="mt8">' + esc(t.name) + '</h3><p class="muted small">' + esc(t.description || "") + "</p>" +
+    (t.structure ? '<p class="small mt8 muted">' + esc(typeof t.structure === "string" ? t.structure : JSON.stringify(t.structure)) + "</p>" : "") +
+    '<div class="row mt12"><button class="btn sm" data-use-tpl="' + esc(t.id) + '" data-tpl-name="' + esc(t.name) + '">Use Template</button>' +
+    (t.source === "learned" ? '<button class="btn ghost sm" style="color:var(--red)" data-del-tpl="' + esc(t.id) + '">Delete</button>' : "") + "</div></div>").join("");
+  const projOptions = state.projects.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + "</option>").join("");
+  page.innerHTML =
+    pageHead("Project Templates", "Mulai cepat dari template siap pakai, atau pelajari dari project yang sudah jadi") +
+    '<div class="grid grid3">' + (cards || '<p class="empty">Belum ada template.</p>') + "</div>" +
+    '<div class="card mt16"><h3>Learn from Project</h3><p class="muted small">Buat template baru dengan mempelajari project yang sudah automation-ready.</p>' +
+    '<div class="form-grid mt12"><div class="field"><label>Project</label><select id="lf-project">' + projOptions + '</select></div>' +
+    '<div class="field"><label>Template Name</label><input id="lf-name" placeholder="Nama template baru"></div>' +
+    '<div class="field"><label>Category</label><input id="lf-cat" placeholder="mis. Content, Automation"></div>' +
+    '<div class="field"><label>Notes (opsional)</label><input id="lf-notes" placeholder="Catatan pembelajaran"></div></div>' +
+    '<button class="btn" id="lf-btn">Learn from Project</button><div id="lf-msg" class="mt8"></div></div>';
+
+  $$("[data-use-tpl]", page).forEach(b => b.onclick = () => {
+    openModal('<h3>Use Template: ' + esc(b.dataset.tplName) + '</h3>' +
+      '<div class="field mt12"><label>Project Name</label><input id="ut-name" placeholder="Nama project baru"></div>' +
+      '<div class="field"><label>Description (opsional)</label><input id="ut-desc" placeholder="Deskripsi singkat"></div>' +
+      '<div class="row" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Cancel</button>' +
+      '<button class="btn" id="ut-create">Create Project</button></div>');
+    $("#ut-create").onclick = async () => {
+      const name = $("#ut-name").value.trim();
+      if (!name) { toast("Isi nama project.", "error"); return; }
+      try {
+        const p = await apiPost("/api/templates/" + encodeURIComponent(b.dataset.useTpl) + "/create-project", { name, description: $("#ut-desc").value.trim() || undefined });
+        closeModal(); toast("Project dibuat.", "ok");
+        go("project", p.id || p.project_id);
+      } catch (e) { apiErrorToast(e); }
+    };
+  });
+  $$("[data-del-tpl]", page).forEach(b => b.onclick = async () => {
+    const ok = await confirmDialog("Delete Template", "Hapus template yang dipelajari ini?", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/templates/" + encodeURIComponent(b.dataset.delTpl)); toast("Template dihapus.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $("#lf-btn", page).onclick = async () => {
+    const project_id = $("#lf-project", page).value, name = $("#lf-name", page).value.trim(), category = $("#lf-cat", page).value.trim();
+    if (!name || !category) { toast("Isi nama template dan kategori.", "error"); return; }
+    try {
+      const d = await apiPost("/api/templates/learn-from-project", { project_id, name, category, notes: $("#lf-notes", page).value.trim() || undefined });
+      $("#lf-msg", page).innerHTML = '<div class="alert green">Template "' + esc(d.name) + '" dibuat dari project. Checklist: ' + esc(JSON.stringify(d.checklist || [])) + "</div>";
+      renderPage();
+    } catch (e) { $("#lf-msg", page).innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
+  };
+}
+
+/* ================= BIBLE ================= */
+async function pageBible(page, bibleId) {
+  if (bibleId) return pageBibleDetail(page, bibleId);
+  const d = await apiGet("/api/bibles");
+  const list = d.bibles || [];
+  const cards = list.map(b =>
+    '<div class="card"><div class="space-between"><span class="pill ' + (b.kind === "character" ? "green" : "blue") + '">' + esc(b.kind || "—") + '</span>' +
+    '<span class="small muted">v' + esc(b.version ?? "—") + "</span></div>" +
+    '<h3 class="mt8">' + esc(b.name) + '</h3><p class="muted small">' + esc(b.description || "") + "</p>" +
+    '<p class="small mt8">Rules: <b>' + esc(b.rules ?? "—") + '</b> · Conflicts: <b>' + esc(b.conflicts ?? 0) + '</b> · Projects: <b>' + esc(Array.isArray(b.projects) ? b.projects.length : (b.projects ?? "—")) + "</b></p>" +
+    '<button class="btn sm mt12" onclick="go(\'bible\',\'' + esc(b.id) + '\')">Open Bible</button></div>').join("");
+  page.innerHTML =
+    pageHead("Bible", "Aturan dunia dan karakter — sumber kebenaran untuk semua konten") +
+    '<div class="grid grid3">' + (cards || '<p class="empty">Belum ada bible. Buat yang pertama di bawah.</p>') + "</div>" +
+    '<div class="card mt16"><h3>Create Bible</h3><div class="form-grid mt12">' +
+    '<div class="field"><label>Name</label><input id="nb-name" placeholder="Nama bible"></div>' +
+    '<div class="field"><label>Kind</label><select id="nb-kind"><option value="character">Character</option><option value="world">World</option></select></div></div>' +
+    '<div class="field"><label>Description (opsional)</label><textarea id="nb-desc" rows="2" placeholder="Deskripsi bible..."></textarea></div>' +
+    '<button class="btn" id="nb-create">Create Bible</button></div>';
+
+  $("#nb-create", page).onclick = async () => {
+    const name = $("#nb-name", page).value.trim(), kind = $("#nb-kind", page).value;
+    if (!name) { toast("Isi nama bible.", "error"); return; }
+    try { const b = await apiPost("/api/bibles", { name, kind, description: $("#nb-desc", page).value.trim() || undefined }); toast("Bible dibuat.", "ok"); go("bible", b.id); }
+    catch (e) { apiErrorToast(e); }
+  };
+}
+
+async function pageBibleDetail(page, id) {
+  const [b, vers, tl] = await Promise.all([
+    apiGet("/api/bibles/" + encodeURIComponent(id)),
+    apiGet("/api/bibles/" + encodeURIComponent(id) + "/versions").catch(() => ({ versions: [] })),
+    apiGet("/api/bibles/" + encodeURIComponent(id) + "/timeline").catch(() => ({ timeline: [] })),
+  ]);
+  const rules = b.rules || [];
+  const rulesHtml = rules.length ? rules.map(r =>
+    '<div class="list-item"><div class="space-between"><div><b>' + esc(r.text || r.rule || "") + "</b>" +
+    '<div class="muted small">Status: ' + esc(r.status || "active") + (r.conflict_with ? " · Konflik dengan: " + esc(r.conflict_with) : "") +
+    (r.source ? " · Source: " + esc(r.source) : "") + "</div></div>" +
+    '<div class="row">' +
+    (r.status === "conflicted" ? '<button class="btn sm" data-resolve="' + esc(r.id || r.rule_id) + '" data-keep="new">Keep New</button><button class="btn secondary sm" data-resolve="' + esc(r.id || r.rule_id) + '" data-keep="old">Keep Old</button>' : "") +
+    '<button class="btn ghost sm" style="color:var(--red)" data-del-rule="' + esc(r.id || r.rule_id) + '">Delete</button></div></div></div>').join("")
+    : '<p class="empty">Belum ada rule.</p>';
+  const timeline = tl.timeline || b.timeline || [];
+  const versions = vers.versions || [];
+  const projOptions = state.projects.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + "</option>").join("");
+  page.innerHTML =
+    pageHead(b.name || "Bible", (b.kind || "") + " · v" + (b.version ?? "—") + " · " + (b.description || ""), '<button class="btn secondary" onclick="go(\'bible\')">← Back to Bible</button>') +
+    '<div class="grid grid2">' +
+    '<div class="card"><h3>Rules</h3>' + rulesHtml +
+    '<div class="mt16"><h3 class="mb8">Add Rule</h3><div class="field"><label>Rule Text</label><textarea id="ar-text" rows="2" placeholder="Tulis aturan..."></textarea></div>' +
+    '<div class="form-grid"><div class="field"><label>Source (opsional)</label><input id="ar-source" placeholder="Sumber aturan"></div>' +
+    '<div class="field"><label>Must Contain (opsional)</label><input id="ar-must" placeholder="Kata yang wajib ada"></div>' +
+    '<div class="field"><label>Must Not Contain (opsional)</label><input id="ar-mustnot" placeholder="Kata yang dilarang"></div></div>' +
+    '<button class="btn" id="ar-add">Add Rule</button><div id="ar-msg" class="mt8"></div></div></div>' +
+    '<div><div class="card"><h3>Versions</h3><p class="muted small">Snapshot versi bible saat ini.</p>' +
+    '<button class="btn mt8" id="snap-btn">Snapshot Version</button><div id="snap-msg" class="mt8"></div>' +
+    '<div class="mt12">' + (versions.length ? versions.map(v => '<div class="list-item"><b>v' + esc(v.version ?? v) + "</b> <span class=\"muted small\">" + esc(v.created_at || v.at || "") + "</span></div>").join("") : '<p class="muted small">Belum ada snapshot.</p>') + "</div></div>" +
+    '<div class="card mt16"><h3>Assign to Project</h3><div class="row mt8"><select id="as-proj">' + projOptions + '</select><button class="btn" id="as-btn">Assign</button></div>' +
+    '<p class="muted small mt8">Assigned: ' + esc(Array.isArray(b.projects) ? b.projects.join(", ") : (b.projects || "—")) + "</p></div>" +
+    '<div class="card mt16"><h3>Duplicate Bible</h3><div class="field mt8"><label>New Name</label><input id="dup-name" placeholder="Nama salinan"></div>' +
+    '<div class="field"><label>Tweaks (opsional)</label><input id="dup-tweaks" placeholder="Perubahan singkat"></div>' +
+    '<button class="btn secondary" id="dup-btn">Duplicate</button></div>' +
+    '<div class="card mt16"><h3>Timeline</h3><div style="max-height:280px;overflow-y:auto">' +
+    (timeline.length ? timeline.map(t => '<div class="list-item small">' + esc(typeof t === "object" ? (t.at || t.created_at || "") + " — " + (t.event || t.text || JSON.stringify(t)) : String(t)) + "</div>").join("") : '<p class="muted small">Tidak ada riwayat.</p>') +
+    '</div></div></div></div>' +
+    '<div class="card mt16"><div class="space-between"><h3>Danger Zone</h3><button class="btn danger sm" id="bible-del">Delete Bible</button></div>' +
+    '<p class="muted small">Menghapus bible akan menghapus semua rule dan versinya.</p></div>';
+
+  $("#ar-add", page).onclick = async () => {
+    const text = $("#ar-text", page).value.trim();
+    if (!text) { toast("Isi teks rule.", "error"); return; }
+    try {
+      const d = await apiPost("/api/bibles/" + encodeURIComponent(id) + "/rules", { text, source: $("#ar-source", page).value.trim() || undefined, must_contain: $("#ar-must", page).value.trim() || undefined, must_not_contain: $("#ar-mustnot", page).value.trim() || undefined });
+      $("#ar-msg", page).innerHTML = '<div class="alert ' + (d.status === "conflicted" ? "amber" : "green") + '">Rule ditambahkan — status: ' + esc(d.status || "active") + (d.conflict_with ? " (konflik dengan " + esc(d.conflict_with) + ")" : "") + "</div>";
+      renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
+  $$("[data-resolve]", page).forEach(btn => btn.onclick = async () => {
+    try { const d = await apiPost("/api/bibles/" + encodeURIComponent(id) + "/rules/" + encodeURIComponent(btn.dataset.resolve) + "/resolve", { keep: btn.dataset.keep }); toast("Konflik diselesaikan — keep: " + (d.keep || btn.dataset.keep) + ".", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-del-rule]", page).forEach(btn => btn.onclick = async () => {
+    const ok = await confirmDialog("Delete Rule", "Hapus rule ini?", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/bibles/" + encodeURIComponent(id) + "/rules/" + encodeURIComponent(btn.dataset.delRule)); toast("Rule dihapus.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $("#snap-btn", page).onclick = async () => {
+    try { const d = await apiPost("/api/bibles/" + encodeURIComponent(id) + "/versions", {}); $("#snap-msg", page).innerHTML = '<div class="alert green">Snapshot v' + esc(d.version) + " dibuat.</div>"; renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  $("#as-btn", page).onclick = async () => {
+    try { await apiPost("/api/bibles/" + encodeURIComponent(id) + "/assign", { project_id: $("#as-proj", page).value }); toast("Bible di-assign ke project.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  $("#dup-btn", page).onclick = async () => {
+    const name = $("#dup-name", page).value.trim();
+    if (!name) { toast("Isi nama salinan.", "error"); return; }
+    try { const d = await apiPost("/api/bibles/" + encodeURIComponent(id) + "/duplicate", { name, tweaks: $("#dup-tweaks", page).value.trim() || undefined }); toast("Duplikat dibuat.", "ok"); go("bible", d.id); }
+    catch (e) { apiErrorToast(e); }
+  };
+  $("#bible-del", page).onclick = async () => {
+    const ok = await confirmDialog("Delete Bible", "Hapus bible \"" + (b.name || "") + "\" beserta semua rule-nya?", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/bibles/" + encodeURIComponent(id)); toast("Bible dihapus.", "ok"); go("bible"); }
+    catch (e) { apiErrorToast(e); }
+  };
+}
+
+/* ================= PROMPTS / CHATROOMS ================= */
+async function pagePrompts(page, chatId) {
+  if (chatId) return pageChatroom(page, chatId);
+  const [d, approvals] = await Promise.all([
+    apiGet("/api/chatrooms"),
+    apiGet("/api/approvals?status=pending").catch(() => ({ approvals: [] })),
+  ]);
+  const rooms = d.chatrooms || [];
+  const listHtml = rooms.length ? rooms.map(r =>
+    '<div class="list-item"><div class="space-between"><div><b>' + esc(r.name) + "</b> " +
+    '<span class="kbd-tag">' + esc(r.kind || "general") + "</span> " + (r.pinned ? '<span class="pill green">Pinned</span>' : "") + (r.archived ? '<span class="pill gray">Archived</span>' : "") +
+    (r.project_id ? '<span class="muted small"> · project: ' + esc(r.project_id) + "</span>" : "") + "</div>" +
+    '<div class="row"><button class="btn sm" onclick="go(\'prompts\',\'' + esc(r.id) + '\')">Open Chat</button>' +
+    '<button class="btn ghost sm" data-pin="' + esc(r.id) + '" data-pinned="' + (r.pinned ? "false" : "true") + '">' + (r.pinned ? "Unpin" : "Pin") + "</button>" +
+    '<button class="btn ghost sm" data-arch="' + esc(r.id) + '" data-archived="' + (r.archived ? "false" : "true") + '">' + (r.archived ? "Unarchive" : "Archive") + "</button></div></div></div>").join("")
+    : '<p class="empty">Belum ada chatroom.</p>';
+  const appr = approvals.approvals || [];
+  const apprHtml = appr.length ? appr.map(a =>
+    '<div class="list-item"><div class="space-between"><div><b>' + esc(a.action || a.title || a.id) + '</b><div class="muted small">' + esc(a.detail || a.reason || "") + '</div></div>' +
+    '<div class="row"><button class="btn sm" data-appr="' + esc(a.id) + '" data-decide="true">Approve</button>' +
+    '<button class="btn danger sm" data-appr="' + esc(a.id) + '" data-decide="false">Reject</button></div></div></div>').join("")
+    : '<p class="empty">Tidak ada approval menunggu.</p>';
+  const projOptions = '<option value="">— General —</option>' + state.projects.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + "</option>").join("");
+  page.innerHTML =
+    pageHead("Prompts", "Chatroom untuk berinteraksi dengan agent dan meminta persetujuan") +
+    (appr.length ? '<div class="card mb16"><h3>Pending Approvals</h3>' + apprHtml + "</div>" : "") +
+    '<div class="grid grid2"><div class="card"><h3>Chatrooms</h3>' + listHtml + "</div>" +
+    '<div><div class="card"><h3>Create Chatroom</h3><div class="field mt12"><label>Name</label><input id="cr-name" placeholder="Nama chatroom"></div>' +
+    '<div class="field"><label>Kind</label><select id="cr-kind"><option value="general">General</option><option value="project">Project</option><option value="root">Root (owner only)</option></select></div>' +
+    '<div class="field"><label>Project (untuk kind Project)</label><select id="cr-project">' + projOptions + "</select></div>" +
+    '<button class="btn" id="cr-create">Create Chatroom</button></div>' +
+    '<div class="card mt16"><h3>Root Chatroom</h3><p class="muted small">Root chatroom hanya bisa dibuat oleh owner, dan hanya boleh ada satu. Perintah <span class="mono">/change &lt;teks&gt;</span> di root chatroom mencatat system change.</p>' +
+    '<button class="btn secondary mt8" id="cr-root">Create Root Chatroom</button></div></div></div>';
+
+  $("#cr-create", page).onclick = async () => {
+    const name = $("#cr-name", page).value.trim(), kind = $("#cr-kind", page).value;
+    if (!name) { toast("Isi nama chatroom.", "error"); return; }
+    try {
+      const r = await apiPost("/api/chatrooms", { name, kind, project_id: $("#cr-project", page).value || undefined });
+      toast("Chatroom dibuat.", "ok"); go("prompts", r.id);
+    } catch (e) { apiErrorToast(e); }
+  };
+  $("#cr-root", page).onclick = async () => {
+    try { const r = await apiPost("/api/chatrooms", { name: "Root", kind: "root" }); toast("Root chatroom dibuat.", "ok"); go("prompts", r.id); }
+    catch (e) { apiErrorToast(e); }
+  };
+  $$("[data-pin]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/chatrooms/" + encodeURIComponent(b.dataset.pin) + "/pin", { pinned: b.dataset.pinned === "true" }); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-arch]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/chatrooms/" + encodeURIComponent(b.dataset.arch) + "/archive", { archived: b.dataset.archived === "true" }); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-appr]", page).forEach(b => b.onclick = async () => {
+    try { const d = await apiPost("/api/approvals/" + encodeURIComponent(b.dataset.appr) + "/decide", { approve: b.dataset.decide === "true" }); toast("Approval " + (d.status || "diputuskan") + ".", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+}
+
+async function pageChatroom(page, id) {
+  const room = await apiGet("/api/chatrooms/" + encodeURIComponent(id));
+  const msgs = room.messages || [];
+  const msgsHtml = msgs.length ? msgs.map(m => {
+    const isUser = m.role === "user" || m.sender === "user";
+    let html = '<div class="msg ' + (isUser ? "user" : "assistant") + '">' + esc(m.body || m.text || m.content || "") +
+      (m.created_at ? '<div class="meta">' + fmtDate(m.created_at) + "</div>" : "") + "</div>";
+    if (m.approval) {
+      html += '<div class="approval"><b>Approval Request</b><p class="small mt8">' + esc(m.approval.action || m.approval.detail || JSON.stringify(m.approval)) + '</p>' +
+        '<div class="row mt8"><button class="btn sm" data-appr2="' + esc(m.approval.id) + '" data-decide="true">Approve</button>' +
+        '<button class="btn danger sm" data-appr2="' + esc(m.approval.id) + '" data-decide="false">Reject</button></div></div>';
+    }
+    return html;
+  }).join("") : '<p class="empty">Belum ada pesan. Mulai percakapan di bawah.</p>';
+  page.innerHTML =
+    pageHead(room.name || "Chatroom", "Kind: " + (room.kind || "general") + (room.project_id ? " · Project: " + room.project_id : ""), '<button class="btn secondary" onclick="go(\'prompts\')">← Back to Prompts</button>') +
+    (room.kind === "root" ? '<div class="notice mb16">Root chatroom (owner only). Perintah <span class="mono">/change &lt;teks&gt;</span> akan dicatat sebagai system change.</div>' : "") +
+    '<div class="card"><div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
+    '<div class="row mt16"><input id="chat-input" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off">' +
+    '<button class="btn" id="chat-send">Send</button></div>' +
+    '<p class="muted small mt8">Kata berisiko akan memicu approval request. Jawaban di chatroom project disimpan sebagai project memory.</p></div>';
+
+  const box = $("#chat-box", page);
+  box.scrollTop = box.scrollHeight;
+  const send = async () => {
+    const input = $("#chat-input", page);
+    const body = input.value.trim();
+    if (!body) return;
+    input.value = "";
+    box.innerHTML += '<div class="msg user">' + esc(body) + "</div>";
+    box.scrollTop = box.scrollHeight;
+    try {
+      const d = await apiPost("/api/chatrooms/" + encodeURIComponent(id) + "/messages", { body });
+      if (d.reply) box.innerHTML += '<div class="msg assistant">' + esc(d.reply) + "</div>";
+      if (d.approval) {
+        box.innerHTML += '<div class="approval"><b>Approval Request</b><p class="small mt8">' + esc(d.approval.action || d.approval.detail || JSON.stringify(d.approval)) + '</p>' +
+          '<div class="row mt8"><button class="btn sm" data-appr2="' + esc(d.approval.id) + '" data-decide="true">Approve</button>' +
+          '<button class="btn danger sm" data-appr2="' + esc(d.approval.id) + '" data-decide="false">Reject</button></div></div>';
+        bindApprovals();
+      }
+      if (d.risk_note) box.innerHTML += '<div class="alert amber mt8">' + esc(d.risk_note) + "</div>";
+      box.scrollTop = box.scrollHeight;
+    } catch (e) { apiErrorToast(e); }
+  };
+  const bindApprovals = () => $$("[data-appr2]", page).forEach(b => b.onclick = async () => {
+    try { const d = await apiPost("/api/approvals/" + encodeURIComponent(b.dataset.appr2) + "/decide", { approve: b.dataset.decide === "true" }); toast("Approval " + (d.status || "diputuskan") + ".", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  bindApprovals();
+  $("#chat-send", page).onclick = send;
+  $("#chat-input", page).addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+}
+
+/* ================= PROVIDER ================= */
+async function pageProvider(page) {
+  const [types, provs, router] = await Promise.all([
+    apiGet("/api/providers/types"),
+    apiGet("/api/providers"),
+    apiGet("/api/providers/router/settings").catch(() => ({ auto: false })),
+  ]);
+  const typeCards = (types.types || []).map(t =>
+    '<div class="stat-card"><b>' + esc(t.label || t.type) + '</b><p class="muted small mt8">Base URL: <span class="mono">' + esc(t.base_url || "—") + "</span></p>" +
+    '<p class="small mt8">Models: ' + esc((t.models || []).map(m => m.model + " (" + (m.modality || "?") + ")").join(", ") || "—") + "</p></div>").join("");
+  const list = provs.providers || [];
+  const rows = list.map(p =>
+    "<tr><td><b>" + esc(p.name) + "</b></td><td>" + esc(p.type) + "</td><td class=\"mono\">" + esc(p.base_url || "—") + "</td>" +
+    "<td class=\"mono\">" + esc(p.api_key_masked || "—") + "</td><td>" + esc(p.auth_type || "—") + "</td>" +
+    "<td>" + esc((p.models || []).map(m => typeof m === "string" ? m : m.model).join(", ") || "—") + "</td>" +
+    '<td class="row"><button class="btn ghost sm" data-models="' + esc(p.id) + '" data-pname="' + esc(p.name) + '">Models</button>' +
+    '<button class="btn ghost sm" style="color:var(--red)" data-del-prov="' + esc(p.id) + '">Delete</button></td></tr>').join("");
+  const typeOptions = (types.types || []).map(t => '<option value="' + esc(t.type) + '">' + esc(t.label || t.type) + "</option>").join("");
+  page.innerHTML =
+    pageHead("Provider", "Kelola provider AI dan router model") +
+    '<div class="grid grid4">' + (typeCards || '<p class="empty">Tidak ada tipe provider.</p>') + "</div>" +
+    '<div class="card mt16"><h2>Providers</h2><div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Type</th><th>Base URL</th><th>API Key</th><th>Auth Type</th><th>Models</th><th>Actions</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="7"><p class="empty">Belum ada provider.</p></td></tr>') + "</tbody></table></div></div>" +
+    '<div class="card mt16"><h3>Add Provider</h3><p class="muted small">Untuk muse2api: pilih tipe <b>OpenAI</b> lalu isi Base URL kustom muse2api Anda.</p>' +
+    '<div class="form-grid mt12"><div class="field"><label>Type</label><select id="pv-type">' + typeOptions + '</select></div>' +
+    '<div class="field"><label>Name</label><input id="pv-name" placeholder="mis. muse2api"></div>' +
+    '<div class="field"><label>Base URL (opsional)</label><input id="pv-url" placeholder="https://..."></div>' +
+    '<div class="field"><label>API Key (opsional)</label><input id="pv-key" type="password" placeholder="sk-..."></div>' +
+    '<div class="field"><label>Auth Type (opsional)</label><input id="pv-auth" placeholder="mis. bearer"></div></div>' +
+    '<button class="btn" id="pv-add">Add Provider</button><div id="pv-msg" class="mt8"></div></div>' +
+    '<div class="card mt16"><h3>Router Settings</h3><p class="muted small">Pilih model default per modality, atau biarkan router memilih otomatis.</p>' +
+    '<div class="form-grid mt12"><div class="field"><label>Auto Router</label><div class="row"><button class="toggle' + (router.auto ? " on" : "") + '" id="rt-auto"></button><span><b>' + (router.auto ? "ON" : "OFF") + "</b></span></div></div>" +
+    '<div class="field"><label>Chat Model ID</label><input id="rt-chat" value="' + esc(router.chat_model_id || "") + '" placeholder="model id"></div>' +
+    '<div class="field"><label>Image Model ID</label><input id="rt-image" value="' + esc(router.image_model_id || "") + '" placeholder="model id"></div>' +
+    '<div class="field"><label>Video Model ID</label><input id="rt-video" value="' + esc(router.video_model_id || "") + '" placeholder="model id"></div></div>' +
+    '<button class="btn" id="rt-save">Save Router Settings</button></div>' +
+    '<div id="prov-models" class="mt16"></div>';
+
+  $("#pv-add", page).onclick = async () => {
+    const type = $("#pv-type", page).value, name = $("#pv-name", page).value.trim();
+    if (!name) { toast("Isi nama provider.", "error"); return; }
+    try {
+      await apiPost("/api/providers", { type, name, base_url: $("#pv-url", page).value.trim() || undefined, api_key: $("#pv-key", page).value.trim() || undefined, auth_type: $("#pv-auth", page).value.trim() || undefined });
+      toast("Provider ditambahkan.", "ok"); renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
+  $("#rt-save", page).onclick = async () => {
+    try {
+      await apiPost("/api/providers/router/settings", { auto: $("#rt-auto", page).classList.contains("on"), chat_model_id: $("#rt-chat", page).value.trim() || undefined, image_model_id: $("#rt-image", page).value.trim() || undefined, video_model_id: $("#rt-video", page).value.trim() || undefined });
+      toast("Router settings disimpan.", "ok");
+    } catch (e) { apiErrorToast(e); }
+  };
+  $("#rt-auto", page).onclick = (e) => e.currentTarget.classList.toggle("on");
+  $$("[data-del-prov]", page).forEach(b => b.onclick = async () => {
+    const ok = await confirmDialog("Delete Provider", "Hapus provider ini?", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/providers/" + encodeURIComponent(b.dataset.delProv)); toast("Provider dihapus.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-models]", page).forEach(b => b.onclick = async () => {
+    const box = $("#prov-models", page);
+    box.innerHTML = '<div class="card"><p class="muted">Loading models...</p></div>';
+    try {
+      const d = await apiGet("/api/providers/" + encodeURIComponent(b.dataset.models) + "/models");
+      const models = d.models || [];
+      box.innerHTML = '<div class="card"><h3>Models — ' + esc(b.dataset.pname) + '</h3>' +
+        (models.length ? models.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.model) + '</b> <span class="kbd-tag">' + esc(m.modality || "?") + "</span></div>" +
+          '<button class="btn sm" data-test-model="' + esc(b.dataset.models) + '" data-model="' + esc(m.model) + '" data-modality="' + esc(m.modality || "chat") + '">Test</button></div></div>').join("") : '<p class="empty">Belum ada model.</p>') +
+        '<div class="form-grid mt12"><div class="field"><label>Model</label><input id="nm-model" placeholder="nama model"></div>' +
+        '<div class="field"><label>Modality</label><select id="nm-mod"><option value="chat">chat</option><option value="image">image</option><option value="video">video</option></select></div></div>' +
+        '<button class="btn" id="nm-add">Add Model</button><div id="nm-msg" class="mt8"></div></div>';
+      $$("[data-test-model]", box).forEach(tb => tb.onclick = async () => {
+        try {
+          const r = await apiPost("/api/providers/" + encodeURIComponent(tb.dataset.testModel) + "/test-model", { model: tb.dataset.model, modality: tb.dataset.modality });
+          toast("Model " + r.model + ": " + (r.usable ? "usable" : "not usable") + (r.reason ? " — " + r.reason : ""), r.usable ? "ok" : "error");
+        } catch (e) { apiErrorToast(e); }
+      });
+      $("#nm-add", box).onclick = async () => {
+        const model = $("#nm-model", box).value.trim();
+        if (!model) { toast("Isi nama model.", "error"); return; }
+        try { await apiPost("/api/providers/" + encodeURIComponent(b.dataset.models) + "/models", { model, modality: $("#nm-mod", box).value }); toast("Model ditambahkan.", "ok"); b.click(); }
+        catch (e) { apiErrorToast(e); }
+      };
+    } catch (e) { box.innerHTML = '<div class="card"><div class="alert red">' + esc(e.message) + "</div></div>"; }
+  });
+}
+
+/* ================= SKILL AND TOOL ================= */
+async function pageSkills(page) {
+  const [sk, tl, inst] = await Promise.all([
+    apiGet("/api/skills"),
+    apiGet("/api/tools"),
+    apiGet("/api/skills/installs").catch(() => ({ installs: [] })),
+  ]);
+  const skills = sk.skills || [], tools = tl.tools || [], installs = inst.installs || [];
+  page.innerHTML =
+    pageHead("Skill and Tool", "Skill dan tool yang bisa dipakai agent") +
+    '<div class="grid grid2">' +
+    '<div class="card"><h3>Skills</h3>' +
+    (skills.length ? skills.map(s => '<div class="list-item"><div class="space-between"><div><b>' + esc(s.name) + '</b><div class="muted small">' + esc(s.description || "") + "</div>" +
+      (s.steps ? '<div class="small muted">Steps: ' + esc(Array.isArray(s.steps) ? s.steps.join(" → ") : s.steps) + "</div>" : "") +
+      (s.source_url ? '<div class="small"><a href="' + esc(s.source_url) + '" target="_blank" rel="noopener">' + esc(s.source_url) + "</a></div>" : "") + "</div>" +
+      '<button class="btn ghost sm" style="color:var(--red)" data-del-skill="' + esc(s.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada skill.</p>') +
+    '<h3 class="mt16 mb8">Create Skill</h3><div class="field"><label>Name</label><input id="sk-name" placeholder="Nama skill"></div>' +
+    '<div class="field"><label>Description (opsional)</label><input id="sk-desc" placeholder="Deskripsi skill"></div>' +
+    '<div class="field"><label>Steps (opsional, pisahkan dengan koma)</label><input id="sk-steps" placeholder="langkah 1, langkah 2"></div>' +
+    '<button class="btn" id="sk-add">Create Skill</button></div>' +
+    '<div class="card"><h3>Tools</h3>' +
+    (tools.length ? tools.map(t => '<div class="list-item"><div class="space-between"><div><b>' + esc(t.name) + "</b>" +
+      (t.kind ? ' <span class="kbd-tag">' + esc(t.kind) + "</span>" : "") +
+      (t.detail ? '<div class="muted small">' + esc(typeof t.detail === "string" ? t.detail : JSON.stringify(t.detail)) + "</div>" : "") + "</div>" +
+      '<button class="btn ghost sm" style="color:var(--red)" data-del-tool="' + esc(t.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada tool.</p>') +
+    '<h3 class="mt16 mb8">Register Tool</h3><div class="field"><label>Name</label><input id="tl-name" placeholder="Nama tool"></div>' +
+    '<div class="form-grid"><div class="field"><label>Kind (opsional)</label><input id="tl-kind" placeholder="mis. api, cli"></div>' +
+    '<div class="field"><label>Detail (opsional)</label><input id="tl-detail" placeholder="Detail tool"></div></div>' +
+    '<button class="btn" id="tl-add">Register Tool</button></div></div>' +
+    '<div class="card mt16"><h3>Install Skill / Tool</h3><p class="muted small">Install dari sumber eksternal. API akan mengembalikan risk disclosure — keputusan tetap di tangan Anda, client tidak pernah menolak.</p>' +
+    '<div class="form-grid mt12"><div class="field"><label>Name</label><input id="in-name" placeholder="Nama skill/tool"></div>' +
+    '<div class="field"><label>Source URL</label><input id="in-url" placeholder="https://..."></div></div>' +
+    '<button class="btn" id="in-check">Check Install</button><div id="in-result" class="mt12"></div></div>' +
+    (installs.length ? '<div class="card mt16"><h3>Install History</h3>' + installs.map(x => '<div class="list-item small">' + esc(typeof x === "object" ? JSON.stringify(x) : String(x)) + "</div>").join("") + "</div>" : "");
+
+  $("#sk-add", page).onclick = async () => {
+    const name = $("#sk-name", page).value.trim();
+    if (!name) { toast("Isi nama skill.", "error"); return; }
+    try {
+      await apiPost("/api/skills", { name, description: $("#sk-desc", page).value.trim() || undefined, steps: $("#sk-steps", page).value.trim() ? $("#sk-steps", page).value.split(",").map(s => s.trim()).filter(Boolean) : undefined });
+      toast("Skill dibuat.", "ok"); renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
+  $$("[data-del-skill]", page).forEach(b => b.onclick = async () => {
+    const ok = await confirmDialog("Delete Skill", "Hapus skill ini?", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/skills/" + encodeURIComponent(b.dataset.delSkill)); toast("Skill dihapus.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $("#tl-add", page).onclick = async () => {
+    const name = $("#tl-name", page).value.trim();
+    if (!name) { toast("Isi nama tool.", "error"); return; }
+    try {
+      await apiPost("/api/tools", { name, kind: $("#tl-kind", page).value.trim() || undefined, detail: $("#tl-detail", page).value.trim() || undefined });
+      toast("Tool terdaftar.", "ok"); renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
+  $$("[data-del-tool]", page).forEach(b => b.onclick = async () => {
+    const ok = await confirmDialog("Delete Tool", "Hapus tool ini?", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/tools/" + encodeURIComponent(b.dataset.delTool)); toast("Tool dihapus.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $("#in-check", page).onclick = async () => {
+    const name = $("#in-name", page).value.trim(), source_url = $("#in-url", page).value.trim();
+    if (!name || !source_url) { toast("Isi nama dan source URL.", "error"); return; }
+    const box = $("#in-result", page);
+    box.innerHTML = '<p class="muted small">Memeriksa sumber...</p>';
+    try {
+      const d = await apiPost("/api/skills/install", { name, source_url });
+      box.innerHTML = '<div class="alert ' + (d.status === "installed" ? "green" : "amber") + '"><b>Status: ' + esc(d.status) + '</b><br>' +
+        (d.risk_note ? "Risk: " + esc(d.risk_note) + "<br>" : "") +
+        (d.problem ? "Problem: " + esc(d.problem) + "<br>" : "") +
+        (d.reachable != null ? "Reachable: " + (d.reachable ? "yes" : "no") + "<br>" : "") +
+        esc(d.message || "") + "</div>" +
+        (d.status !== "installed" ? '<button class="btn mt8" id="in-proceed">Install (proceed)</button>' : "");
+      const proceed = $("#in-proceed", box);
+      if (proceed) proceed.onclick = async () => {
+        try {
+          const r2 = await apiPost("/api/skills/install", { name, source_url, proceed: true });
+          box.innerHTML = '<div class="alert ' + (r2.status === "installed" ? "green" : "amber") + '"><b>Status: ' + esc(r2.status) + '</b><br>' + esc(r2.message || r2.risk_note || "") + "</div>";
+          if (r2.status === "installed") { toast("Install selesai.", "ok"); renderPage(); }
+        } catch (e) { apiErrorToast(e); }
+      };
+    } catch (e) { box.innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
+  };
+}
+
+/* ================= MESSAGES ================= */
+async function pageMessages(page) {
+  const [inbox, ownerMsgs] = await Promise.all([
+    apiGet("/api/inbox"),
+    apiGet("/api/inbox/owner-messages").catch(() => ({ messages: [], pending_popup: [] })),
+  ]);
+  const msgs = inbox.messages || [];
+  const om = ownerMsgs.messages || [];
+  const levelPill = (l) => l === "urgent" ? '<span class="pill red">urgent</span>' : '<span class="pill blue">info</span>';
+  page.innerHTML =
+    pageHead("Messages", "Menu Pesan — " + (inbox.unread_count || 0) + " belum dibaca", "") +
+    '<div class="card mb16"><h3>Owner Messages</h3><p class="muted small">Pesan dari owner — yang belum dibaca akan muncul sebagai popup saat login sampai Anda klik “Sudah”.</p>' +
+    (om.length ? om.map(m => '<div class="list-item" style="' + (m.acked ? "" : "background:#fffbeb;border-radius:8px") + '"><div class="space-between"><div><b>' + esc(m.body || "") + "</b>" +
+      '<div class="muted small">' + fmtDate(m.created_at) + (m.link_url ? ' · <a href="' + esc(m.link_url) + '" target="_blank" rel="noopener">' + esc(m.button_label || "Open link") + "</a>" : "") + "</div></div>" +
+      (m.acked ? '<span class="pill green">Sudah dibaca</span>' : '<button class="btn sm" data-ack-om="' + esc(m.id) + '">Sudah</button>') + "</div></div>").join("") : '<p class="empty">Tidak ada pesan owner.</p>') + "</div>" +
+    '<div class="card"><h3>Inbox</h3><p class="muted small">Unread: ' + (inbox.unread_count || 0) + (inbox.unread_by_project ? " · " + esc(JSON.stringify(inbox.unread_by_project)) : "") + "</p>" +
+    (msgs.length ? msgs.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.title || m.body || m.id) + "</b> " + levelPill(m.level) +
+      (m.project_id ? ' <span class="kbd-tag">' + esc(m.project_id) + "</span>" : "") +
+      (m.body && m.title ? '<div class="muted small">' + esc(m.body) + "</div>" : "") +
+      '<div class="muted small">' + fmtDate(m.created_at) + "</div></div>" +
+      (m.read ? '<span class="pill gray">Read</span>' : '<button class="btn sm" data-read-msg="' + esc(m.id) + '">Mark Read</button>') + "</div></div>").join("") : '<p class="empty">Inbox kosong.</p>') + "</div>";
+
+  $$("[data-read-msg]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/inbox/" + encodeURIComponent(b.dataset.readMsg) + "/read", {}); toast("Ditandai sudah dibaca.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-ack-om]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/inbox/owner-messages/" + encodeURIComponent(b.dataset.ackOm) + "/ack", {}); toast("Pesan owner dikonfirmasi.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+}
+
+/* ================= ADD NEW PROJECT ================= */
+async function pageAddProject(page) {
+  const tpls = await apiGet("/api/templates").catch(() => ({ templates: [] }));
+  const tplOptions = '<option value="">— None —</option>' + (tpls.templates || []).map(t => '<option value="' + esc(t.id) + '">' + esc(t.name) + " (" + esc(t.category || "") + ")</option>").join("");
+  page.innerHTML =
+    pageHead("Add New Project", "Buat project baru — leader dan agent akan dibuat otomatis") +
+    '<div class="card" style="max-width:640px"><div class="field"><label>Project Name</label><input id="np-name" placeholder="Nama project"></div>' +
+    '<div class="field"><label>Description</label><textarea id="np-desc" rows="3" placeholder="Deskripsi project..."></textarea></div>' +
+    '<div class="form-grid"><div class="field"><label>Template</label><select id="np-tpl">' + tplOptions + '</select></div>' +
+    '<div class="field"><label>Niche</label><input id="np-niche" placeholder="mis. edukasi, kuliner"></div>' +
+    '<div class="field"><label>Timezone</label><select id="np-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option></select></div></div>' +
+    '<button class="btn" id="np-create">Create Project</button><div id="np-msg" class="mt8"></div></div>';
+
+  $("#np-create", page).onclick = async () => {
+    const name = $("#np-name", page).value.trim();
+    if (!name) { toast("Isi nama project.", "error"); return; }
+    try {
+      const p = await apiPost("/api/projects", { name, description: $("#np-desc", page).value.trim() || undefined, template_id: $("#np-tpl", page).value || undefined, niche: $("#np-niche", page).value.trim() || undefined, timezone: $("#np-tz", page).value });
+      toast("Project dibuat.", "ok");
+      go("project", p.id);
+    } catch (e) { $("#np-msg", page).innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
+  };
+}
+
+/* ================= PROJECT PAGE ================= */
+async function pageProject(page, id) {
+  if (!id) { page.innerHTML = '<div class="alert amber">Project tidak ditemukan.</div>'; return; }
+  const p = await apiGet("/api/projects/" + encodeURIComponent(id));
+  const [checklist, agents, leader, tasks, schedules, bibles] = await Promise.all([
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/checklist").catch(() => ({ checklist: [], done: 0, total: 0 })),
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/agents").catch(() => ({ agents: [] })),
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/leader").catch(() => null),
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/tasks").catch(() => ({ tasks: [] })),
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/schedules").catch(() => ({ schedules: [] })),
+    apiGet("/api/bibles").catch(() => ({ bibles: [] })),
+  ]);
+  const cl = checklist.checklist || [];
+  const assignedBibles = (bibles.bibles || []).filter(b => Array.isArray(b.projects) && b.projects.includes(id));
+  const tab = state.projectTab || "overview";
+  const tabBtn = (key, label) => '<button class="tab' + (tab === key ? " active" : "") + '" data-ptab="' + key + '">' + label + "</button>";
+  page.innerHTML =
+    pageHead(p.name || "Project", p.description || "Tidak ada deskripsi", '<span class="pill ' + (p.status === "active" ? "green" : "gray") + '">' + esc(p.status || "—") + "</span>") +
+    '<div class="tabs">' + tabBtn("overview", "Overview") + tabBtn("tasks", "Tasks") + tabBtn("scheduler", "Scheduler") + tabBtn("log", "Log") + tabBtn("other", "Other") + tabBtn("gallery", "Gallery") + tabBtn("stats", "Stats") + tabBtn("calendar", "Content Calendar") + tabBtn("ab", "A/B Tests") + tabBtn("holidays", "Holidays") + "</div>" +
+    '<div id="proj-tab"></div>';
+  $$("[data-ptab]", page).forEach(b => b.onclick = () => { state.projectTab = b.dataset.ptab; renderPage(); });
+
+  const box = $("#proj-tab", page);
+  const refresh = () => renderPage();
+
+  if (tab === "overview") {
+    const agentRows = (agents.agents || []).map(a =>
+      "<tr><td><b>" + esc(a.name) + "</b></td><td>" + esc(a.role || "—") + "</td><td>" + esc(a.jobdesk || "—") + "</td><td>" + esc(a.status || "—") + "</td><td>" + fmtDate(a.last_worked_at) + "</td>" +
+      '<td><button class="btn ghost sm" data-edit-job="' + esc(a.id) + '" data-job="' + esc(a.jobdesk || "") + '">Edit Jobdesk</button></td></tr>').join("");
+    box.innerHTML =
+      '<div class="grid grid2">' +
+      '<div class="card"><h3>Description</h3><p class="muted small">' + esc(p.description || "Tidak ada deskripsi.") + '</p>' +
+      '<div class="field mt12"><label>Edit Description</label><textarea id="pd-desc" rows="3">' + esc(p.description || "") + '</textarea></div>' +
+      '<div class="form-grid"><div class="field"><label>Niche</label><input id="pd-niche" value="' + esc(p.niche || "") + '"></div>' +
+      '<div class="field"><label>Timezone</label><input id="pd-tz" value="' + esc(p.timezone || "") + '"></div></div>' +
+      '<button class="btn" id="pd-save">Save</button><div id="pd-msg" class="mt8"></div></div>' +
+      '<div class="card"><h3>Checklist</h3><p class="muted small">' + (checklist.done || 0) + " of " + (checklist.total || cl.length) + ' selesai</p>' +
+      cl.map(c => '<div class="check"><span class="box ' + (c.done ? "done" : "todo") + '">' + (c.done ? "✓" : "") + "</span><div><b>" + esc(c.label || c.key) + "</b></div></div>").join("") +
+      '<h3 class="mt16 mb8">Automation</h3><div class="row"><button class="toggle' + (p.automation_enabled ? " on" : "") + '" id="pa-toggle"></button><span><b>' + (p.automation_enabled ? "ON" : "OFF") + "</b></span></div>" +
+      '<div id="pa-msg" class="mt8"></div></div></div>' +
+      '<div class="card mt16"><h3>Bible Assignments</h3>' +
+      (assignedBibles.length ? assignedBibles.map(b => '<div class="list-item"><div class="space-between"><div><b>' + esc(b.name) + '</b> <span class="kbd-tag">' + esc(b.kind) + "</span></div>" +
+        '<button class="btn ghost sm" style="color:var(--red)" data-unassign="' + esc(b.id) + '">Unassign</button></div></div>').join("") : '<p class="muted small">Belum ada bible yang di-assign ke project ini.</p>') +
+      '<div class="row mt12"><select id="ab-select">' + (bibles.bibles || []).map(b => '<option value="' + esc(b.id) + '">' + esc(b.name) + "</option>").join("") + '</select><button class="btn" id="ab-assign">Assign Bible</button></div></div>' +
+      '<div class="card mt16"><h3>Leader</h3>' + (leader
+        ? '<div class="space-between"><div><b>' + esc(leader.name || "Leader") + "</b> " + (leader.working ? '<span class="pill green">Working</span>' : '<span class="pill gray">Idle</span>') +
+          (leader.task ? '<div class="muted small">Task: ' + esc(leader.task) + "</div>" : "") +
+          (leader.role ? '<div class="muted small">Role: ' + esc(leader.role) + "</div>" : "") + "</div>" +
+          '<div class="row"><button class="btn sm" id="leader-check">Check</button><button class="btn secondary sm" id="leader-summary">Daily Summary</button></div></div>' +
+          '<div id="leader-result" class="mt12"></div>'
+        : '<p class="muted small">Belum ada leader untuk project ini.</p>') + "</div>" +
+      '<div class="card mt16"><h3>Agents</h3><div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Role</th><th>Jobdesk</th><th>Status</th><th>Last Worked</th><th></th></tr></thead><tbody>' +
+      (agentRows || '<tr><td colspan="6"><p class="empty">Belum ada agent.</p></td></tr>') + "</tbody></table></div>" +
+      (leader ? '<button class="btn secondary mt12" id="decide-agents">Decide Agents (Leader)</button>' : "") + "</div>";
+
+    $("#pd-save", box).onclick = async () => {
+      try {
+        await apiPut("/api/projects/" + encodeURIComponent(id), { name: p.name, description: $("#pd-desc", box).value.trim(), niche: $("#pd-niche", box).value.trim() || undefined, timezone: $("#pd-tz", box).value.trim() || undefined });
+        $("#pd-msg", box).innerHTML = '<div class="alert green">Project disimpan.</div>'; refresh();
+      } catch (e) { apiErrorToast(e); }
+    };
+    $("#pa-toggle", box).onclick = async () => {
+      const target = !p.automation_enabled;
+      try {
+        const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/automation", { enabled: target });
+        let msg = '<div class="alert green">' + esc(d.message || ("Automation " + (d.automation_enabled ? "ON" : "OFF") + ".")) + "</div>";
+        if (d.warnings && d.warnings.length) {
+          msg += '<div class="alert amber mt8"><b>Warnings:</b><ul>' + d.warnings.map(w => "<li>" + esc(w.missing || w) + (w.effect ? " — " + esc(w.effect) : "") + "</li>").join("") + "</ul></div>";
+        }
+        $("#pa-msg", box).innerHTML = msg;
+        setTimeout(refresh, 1200);
+      } catch (e) { $("#pa-msg", box).innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
+    };
+    $$("[data-unassign]", box).forEach(b => b.onclick = async () => {
+      try { await apiDel("/api/bibles/" + encodeURIComponent(b.dataset.unassign) + "/assign/" + encodeURIComponent(id)); toast("Bible di-unassign.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+    const asBtn = $("#ab-assign", box);
+    if (asBtn) asBtn.onclick = async () => {
+      try { await apiPost("/api/bibles/" + encodeURIComponent($("#ab-select", box).value) + "/assign", { project_id: id }); toast("Bible di-assign.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-edit-job]", box).forEach(b => b.onclick = () => {
+      openModal('<h3>Edit Jobdesk</h3><div class="field mt12"><label>Jobdesk</label><textarea id="ej-text" rows="4">' + esc(b.dataset.job || "") + "</textarea></div>" +
+        '<div class="row" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Cancel</button><button class="btn" id="ej-save">Save</button></div>');
+      $("#ej-save").onclick = async () => {
+        try { await apiPut("/api/projects/" + encodeURIComponent(id) + "/agents/" + encodeURIComponent(b.dataset.editJob), { jobdesk: $("#ej-text").value.trim() }); closeModal(); toast("Jobdesk disimpan.", "ok"); refresh(); }
+        catch (e) { apiErrorToast(e); }
+      };
+    });
+    const lc = $("#leader-check", box);
+    if (lc) lc.onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/leader/check", {}); $("#leader-result", box).innerHTML = '<div class="codebox">' + esc(JSON.stringify(d, null, 2)) + "</div>"; }
+      catch (e) { apiErrorToast(e); }
+    };
+    const ls = $("#leader-summary", box);
+    if (ls) ls.onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/leader/daily-summary", {}); $("#leader-result", box).innerHTML = '<div class="alert blue">' + esc(d.summary || JSON.stringify(d)) + "</div>"; }
+      catch (e) { apiErrorToast(e); }
+    };
+    const da = $("#decide-agents", box);
+    if (da) da.onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/leader/decide-agents", {}); toast("Agents created: " + (d.agents_created ?? "?") + ".", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+  }
+
+  if (tab === "tasks") {
+    const list = tasks.tasks || [];
+    box.innerHTML =
+      '<div class="card"><h3>Tasks</h3>' +
+      (list.length ? list.map(t => '<div class="list-item"><div class="space-between"><div><b>' + esc(t.title) + "</b> " +
+        '<span class="pill ' + (t.status === "done" ? "green" : t.status === "failed" ? "red" : t.status === "needs_owner" ? "amber" : "blue") + '">' + esc(t.status || "—") + "</span>" +
+        (t.kind ? ' <span class="kbd-tag">' + esc(t.kind) + "</span>" : "") +
+        (t.revision != null ? ' <span class="muted small">rev ' + esc(t.revision) + "</span>" : "") + "</div>" +
+        '<div class="row"><select data-task-status="' + esc(t.id) + '">' + ["pending", "running", "done", "failed", "needs_owner"].map(s => '<option value="' + s + '"' + (t.status === s ? " selected" : "") + ">" + s + "</option>").join("") + "</select>" +
+        '<button class="btn ghost sm" data-revise="' + esc(t.id) + '">Revise</button></div></div></div>').join("") : '<p class="empty">Belum ada task.</p>') +
+      '<div class="form-grid mt16"><div class="field"><label>New Task Title</label><input id="nt-title" placeholder="Judul task"></div>' +
+      '<div class="field"><label>Kind (opsional)</label><input id="nt-kind" placeholder="mis. content, research"></div></div>' +
+      '<button class="btn" id="nt-add">Create Task</button></div>';
+    $("#nt-add", box).onclick = async () => {
+      const title = $("#nt-title", box).value.trim();
+      if (!title) { toast("Isi judul task.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/tasks", { title, kind: $("#nt-kind", box).value.trim() || undefined }); toast("Task dibuat.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-task-status]", box).forEach(sel => sel.onchange = async () => {
+      try { await apiPut("/api/projects/" + encodeURIComponent(id) + "/tasks/" + encodeURIComponent(sel.dataset.taskStatus), { status: sel.value }); toast("Status task diubah.", "ok"); }
+      catch (e) { apiErrorToast(e); refresh(); }
+    });
+    $$("[data-revise]", box).forEach(b => b.onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/tasks/" + encodeURIComponent(b.dataset.revise) + "/revise", {}); toast("Revisi ke-" + (d.revision ?? "?") + " — status: " + (d.status || "—") + (d.status === "needs_owner" ? " (butuh owner, masuk inbox urgent)" : "") + ".", d.status === "needs_owner" ? "error" : "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+  }
+
+  if (tab === "scheduler") {
+    const list = schedules.schedules || [];
+    box.innerHTML =
+      '<div class="card"><h3>Scheduler</h3><p class="muted small">Waktu ditampilkan dalam WIB untuk perbandingan.</p>' +
+      (list.length ? list.map(s => '<div class="list-item"><div class="space-between"><div><b>' + esc(s.name) + '</b> ' +
+        '<span class="pill ' + (s.enabled ? "green" : "gray") + '">' + (s.enabled ? "Enabled" : "Disabled") + "</span>" +
+        '<div class="muted small">Time: ' + esc(s.time) + " (" + esc(s.timezone || p.timezone || "Asia/Jakarta") + ") · WIB: " + esc(s.wib || s.wib_label || "—") +
+        " · Task: " + esc(s.task || "—") + " · Last run: " + fmtDate(s.last_run_at) + " (" + esc(s.last_status || "—") + ") · Retries: " + esc(s.retry_count ?? 0) + (s.dry_run_done ? " · Dry-run done" : "") + "</div></div>" +
+        '<div class="row"><button class="btn ghost sm" data-sch-toggle="' + esc(s.id) + '" data-enabled="' + (s.enabled ? "false" : "true") + '">' + (s.enabled ? "Disable" : "Enable") + "</button>" +
+        '<button class="btn ghost sm" data-sch-dry="' + esc(s.id) + '">Dry-Run</button>' +
+        '<button class="btn ghost sm" data-sch-run="' + esc(s.id) + '">Run</button>' +
+        '<button class="btn ghost sm" data-sch-retry="' + esc(s.id) + '">Retry</button>' +
+        '<button class="btn ghost sm" style="color:var(--red)" data-sch-del="' + esc(s.id) + '">Delete</button></div></div></div>').join("") : '<p class="empty">Belum ada jadwal.</p>') +
+      '<h3 class="mt16 mb8">Create Schedule</h3><div class="form-grid"><div class="field"><label>Name</label><input id="ns-name" placeholder="Nama jadwal"></div>' +
+      '<div class="field"><label>Time (HH:MM)</label><input id="ns-time" type="time" value="09:00"></div>' +
+      '<div class="field"><label>Timezone</label><select id="ns-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option></select></div>' +
+      '<div class="field"><label>Task</label><input id="ns-task" placeholder="Tugas yang dijalankan"></div></div>' +
+      '<button class="btn" id="ns-add">Create Schedule</button><div id="ns-msg" class="mt8"></div></div>';
+    $("#ns-add", box).onclick = async () => {
+      const name = $("#ns-name", box).value.trim(), time = $("#ns-time", box).value;
+      if (!name || !time) { toast("Isi nama dan waktu jadwal.", "error"); return; }
+      try {
+        const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules", { name, time, timezone: $("#ns-tz", box).value, task: $("#ns-task", box).value.trim() || undefined });
+        $("#ns-msg", box).innerHTML = '<div class="alert green">Jadwal dibuat — WIB: ' + esc(d.wib || d.wib_label || "—") + "</div>";
+        refresh();
+      } catch (e) { apiErrorToast(e); }
+    };
+    const schAction = (attr, fn) => $$(`[${attr}]`, box).forEach(b => b.onclick = async () => { try { const d = await fn(b); toast(typeof d === "string" ? d : (d.message || d.note || "OK"), "ok"); refresh(); } catch (e) { apiErrorToast(e); } });
+    schAction("data-sch-toggle", b => apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules/" + encodeURIComponent(b.dataset.schToggle) + "/toggle", { enabled: b.dataset.enabled === "true" }));
+    schAction("data-sch-dry", b => apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules/" + encodeURIComponent(b.dataset.schDry) + "/dry-run", {}));
+    schAction("data-sch-run", b => apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules/" + encodeURIComponent(b.dataset.schRun) + "/run", {}));
+    schAction("data-sch-retry", b => apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules/" + encodeURIComponent(b.dataset.schRetry) + "/retry", {}));
+    $$("[data-sch-del]", box).forEach(b => b.onclick = async () => {
+      const ok = await confirmDialog("Delete Schedule", "Hapus jadwal ini?", "Yes, delete");
+      if (!ok) return;
+      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/schedules/" + encodeURIComponent(b.dataset.schDel)); toast("Jadwal dihapus.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+  }
+
+  if (tab === "log") {
+    const log = await apiGet("/api/projects/" + encodeURIComponent(id) + "/log").catch(() => ({ log: [] }));
+    const mem = await apiGet("/api/projects/" + encodeURIComponent(id) + "/memory").catch(() => ({ memory: [] }));
+    const entries = log.log || [];
+    box.innerHTML =
+      '<div class="grid grid2"><div class="card"><h3>Project Log</h3>' +
+      (entries.length ? entries.slice(0, 50).map(x => '<div class="list-item small">' + esc(typeof x === "object" ? JSON.stringify(x) : String(x)) + "</div>").join("") : '<p class="empty">Belum ada log.</p>') + "</div>" +
+      '<div class="card"><h3>Memory</h3>' +
+      ((mem.memory || []).length ? (mem.memory || []).map(x => '<div class="list-item small">' + esc(typeof x === "object" ? JSON.stringify(x) : String(x)) + "</div>").join("") : '<p class="muted small">Belum ada memory.</p>') +
+      '<div class="field mt12"><label>Add Memory</label><textarea id="mem-text" rows="2" placeholder="Tulis memory..."></textarea></div>' +
+      '<button class="btn" id="mem-add">Add Memory</button></div></div>';
+    $("#mem-add", box).onclick = async () => {
+      const content = $("#mem-text", box).value.trim();
+      if (!content) return;
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/memory", { content }); toast("Memory ditambahkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+  }
+
+  if (tab === "other") {
+    const [backs, snaps] = await Promise.all([
+      apiGet("/api/projects/" + encodeURIComponent(id) + "/backups").catch(() => ({ backups: [] })),
+      apiGet("/api/projects/" + encodeURIComponent(id) + "/snapshots").catch(() => ({ snapshots: [] })),
+    ]);
+    box.innerHTML =
+      '<div class="grid grid2">' +
+      '<div class="card"><h3>Export &amp; Backup</h3><p class="muted small">Export seluruh data project sebagai JSON, atau buat backup.</p>' +
+      '<div class="row mt12"><button class="btn" id="exp-btn">Export Project (JSON)</button><button class="btn secondary" id="bkp-btn">Create Backup</button></div>' +
+      '<div id="exp-msg" class="mt8"></div>' +
+      '<h3 class="mt16 mb8">Backups</h3>' + ((backs.backups || []).length ? (backs.backups || []).map(b => '<div class="list-item small">' + esc(b.id) + " · " + fmtDate(b.at) + " · " + esc(b.kind || "—") + "</div>").join("") : '<p class="muted small">Belum ada backup.</p>') + "</div>" +
+      '<div class="card"><h3>Snapshots &amp; Rollback</h3><p class="muted small">Snapshot keadaan project, dan rollback bila diperlukan.</p>' +
+      '<div class="row mt12"><input id="snap-label" placeholder="Label snapshot"><button class="btn" id="snap-create">Create Snapshot</button></div>' +
+      ((snaps.snapshots || []).length ? (snaps.snapshots || []).map(s => '<div class="list-item"><div class="space-between"><div><b>' + esc(s.label || s.id) + '</b><div class="muted small">' + fmtDate(s.at) + "</div></div>" +
+        '<button class="btn ghost sm" data-rollback="' + esc(s.id) + '">Rollback</button></div></div>').join("") : '<p class="muted small mt8">Belum ada snapshot.</p>') + "</div></div>" +
+      '<div class="card mt16"><h3>Archive / Restore</h3><p class="muted small">Archive menonaktifkan otomasi project. Restore mengembalikannya.</p>' +
+      '<div class="row mt12"><button class="btn danger" id="arch-btn">Archive Project</button><button class="btn secondary" id="rest-btn">Restore Project</button></div></div>';
+    $("#exp-btn", box).onclick = async () => {
+      try {
+        const d = await apiGet("/api/projects/" + encodeURIComponent(id) + "/export");
+        const blob = new Blob([JSON.stringify(d, null, 2)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "project-" + id + "-export.json";
+        a.click();
+        $("#exp-msg", box).innerHTML = '<div class="alert green">Export diunduh.</div>';
+      } catch (e) { apiErrorToast(e); }
+    };
+    $("#bkp-btn", box).onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/backup", {}); toast("Backup dibuat: " + (d.backup_id || "") + ".", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $("#snap-create", box).onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/snapshots", { label: $("#snap-label", box).value.trim() || undefined }); toast("Snapshot dibuat: " + (d.label || d.snapshot_id || "") + ".", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-rollback]", box).forEach(b => b.onclick = async () => {
+      const ok = await confirmDialog("Rollback", "Rollback project ke snapshot ini? Perubahan setelah snapshot akan hilang.", "Yes, rollback");
+      if (!ok) return;
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/snapshots/" + encodeURIComponent(b.dataset.rollback) + "/rollback", {}); toast("Rolled back ke: " + (d.label || "") + ".", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+    $("#arch-btn", box).onclick = async () => {
+      const ok = await confirmDialog("Archive Project", "Archive project ini? Otomasi akan dimatikan.", "Yes, archive");
+      if (!ok) return;
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/archive", {}); toast("Project di-archive.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $("#rest-btn", box).onclick = async () => {
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/restore", {}); toast("Project di-restore.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+  }
+
+  if (tab === "gallery") {
+    const g = await apiGet("/api/projects/" + encodeURIComponent(id) + "/gallery").catch(() => ({ gallery: [], storage: "" }));
+    const items = g.gallery || [];
+    box.innerHTML =
+      '<div class="card"><h3>Gallery</h3><p class="muted small">Storage: ' + esc(g.storage || "Google Drive") + '</p>' +
+      (items.length ? '<div class="grid grid3 mt12">' + items.map(it =>
+        '<div class="card" style="box-shadow:none;border:1px solid var(--border)"><b>' + esc(it.title) + '</b> ' + (it.kind ? '<span class="kbd-tag">' + esc(it.kind) + "</span>" : "") +
+        (it.drive_url ? '<div class="mt8"><a href="' + esc(it.drive_url) + '" target="_blank" rel="noopener">Open in Drive →</a></div>' : "") +
+        (it.drive_file_id ? '<div class="muted small mono mt8">' + esc(it.drive_file_id) + "</div>" : "") + "</div>").join("") + "</div>" : '<p class="empty mt12">Belum ada item gallery.</p>') +
+      '<h3 class="mt16 mb8">Add Gallery Item</h3><div class="form-grid"><div class="field"><label>Title</label><input id="gal-title" placeholder="Judul item"></div>' +
+      '<div class="field"><label>Kind (opsional)</label><input id="gal-kind" placeholder="mis. image, video"></div>' +
+      '<div class="field"><label>Drive URL (opsional)</label><input id="gal-url" placeholder="https://drive.google.com/..."></div>' +
+      '<div class="field"><label>Drive File ID (opsional)</label><input id="gal-fid" placeholder="file id"></div></div>' +
+      '<button class="btn" id="gal-add">Add Item</button></div>';
+    $("#gal-add", box).onclick = async () => {
+      const title = $("#gal-title", box).value.trim();
+      if (!title) { toast("Isi judul item.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/gallery", { title, kind: $("#gal-kind", box).value.trim() || undefined, drive_url: $("#gal-url", box).value.trim() || undefined, drive_file_id: $("#gal-fid", box).value.trim() || undefined }); toast("Item gallery ditambahkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+  }
+
+  if (tab === "stats") {
+    const s = await apiGet("/api/projects/" + encodeURIComponent(id) + "/stats").catch(() => ({ totals: {}, daily: [] }));
+    const t = s.totals || {};
+    box.innerHTML =
+      '<div class="grid grid4">' +
+      '<div class="stat-card"><div class="stat-label">Views</div><div class="stat-num">' + esc(t.views ?? "—") + '</div></div>' +
+      '<div class="stat-card"><div class="stat-label">Likes</div><div class="stat-num">' + esc(t.likes ?? "—") + '</div></div>' +
+      '<div class="stat-card"><div class="stat-label">Followers</div><div class="stat-num">' + esc(t.followers ?? "—") + '</div></div>' +
+      '<div class="stat-card"><div class="stat-label">Posts</div><div class="stat-num">' + esc(t.posts ?? "—") + '</div></div></div>' +
+      '<div class="card mt16"><h3>Daily Stats</h3><div style="overflow-x:auto"><table><thead><tr><th>Date</th><th>Views</th><th>Likes</th><th>Followers</th><th>Posts</th></tr></thead><tbody>' +
+      (((s.daily || []).length ? (s.daily || []).map(r => "<tr><td>" + fmtDateOnly(r.date) + "</td><td>" + esc(r.views ?? "—") + "</td><td>" + esc(r.likes ?? "—") + "</td><td>" + esc(r.followers ?? "—") + "</td><td>" + esc(r.posts ?? "—") + "</td></tr>").join("") : '<tr><td colspan="5"><p class="empty">Belum ada data harian.</p></td></tr>')) + "</tbody></table></div>" +
+      '<h3 class="mt16 mb8">Add Daily Row</h3><div class="form-grid"><div class="field"><label>Date</label><input id="st-date" type="date"></div>' +
+      '<div class="field"><label>Views</label><input id="st-views" type="number" min="0" placeholder="0"></div>' +
+      '<div class="field"><label>Likes</label><input id="st-likes" type="number" min="0" placeholder="0"></div>' +
+      '<div class="field"><label>Followers</label><input id="st-foll" type="number" min="0" placeholder="0"></div>' +
+      '<div class="field"><label>Posts</label><input id="st-posts" type="number" min="0" placeholder="0"></div></div>' +
+      '<button class="btn" id="st-add">Add Daily Row</button></div>';
+    $("#st-add", box).onclick = async () => {
+      const date = $("#st-date", box).value;
+      if (!date) { toast("Pilih tanggal.", "error"); return; }
+      const num = (el) => { const v = $(el, box).value; return v === "" ? undefined : Number(v); };
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/stats", { date, views: num("#st-views"), likes: num("#st-likes"), followers: num("#st-foll"), posts: num("#st-posts") }); toast("Data harian ditambahkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+  }
+
+  if (tab === "calendar") {
+    const cal = await apiGet("/api/projects/" + encodeURIComponent(id) + "/calendar").catch(() => ({ calendar: [] }));
+    const items = cal.calendar || [];
+    box.innerHTML =
+      '<div class="card"><h3>Content Calendar</h3>' +
+      (items.length ? items.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.title) + "</b> " +
+        (c.kind ? '<span class="kbd-tag">' + esc(c.kind) + "</span>" : "") + (c.status ? ' <span class="pill blue">' + esc(c.status) + "</span>" : "") +
+        '<div class="muted small">' + fmtDateOnly(c.date) + "</div></div>" +
+        '<button class="btn ghost sm" style="color:var(--red)" data-del-cal="' + esc(c.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada konten terjadwal.</p>') +
+      '<h3 class="mt16 mb8">Add Content</h3><div class="form-grid"><div class="field"><label>Date</label><input id="cal-date" type="date"></div>' +
+      '<div class="field"><label>Title</label><input id="cal-title" placeholder="Judul konten"></div>' +
+      '<div class="field"><label>Kind (opsional)</label><input id="cal-kind" placeholder="mis. post, video"></div>' +
+      '<div class="field"><label>Status (opsional)</label><input id="cal-status" placeholder="mis. draft, scheduled"></div></div>' +
+      '<button class="btn" id="cal-add">Add to Calendar</button></div>';
+    $("#cal-add", box).onclick = async () => {
+      const date = $("#cal-date", box).value, title = $("#cal-title", box).value.trim();
+      if (!date || !title) { toast("Isi tanggal dan judul.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/calendar", { date, title, kind: $("#cal-kind", box).value.trim() || undefined, status: $("#cal-status", box).value.trim() || undefined }); toast("Konten ditambahkan ke kalender.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-del-cal]", box).forEach(b => b.onclick = async () => {
+      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar/" + encodeURIComponent(b.dataset.delCal)); toast("Item kalender dihapus.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+  }
+
+  if (tab === "ab") {
+    const ab = await apiGet("/api/projects/" + encodeURIComponent(id) + "/ab-tests").catch(() => ({ ab_tests: [] }));
+    const list = ab.ab_tests || [];
+    box.innerHTML =
+      '<div class="card"><h3>A/B Tests</h3>' +
+      (list.length ? list.map(t => '<div class="list-item"><div class="space-between"><div><b>' + esc(t.name) + "</b>" +
+        '<div class="muted small">A: ' + esc(t.variant_a) + " · B: " + esc(t.variant_b) +
+        (t.winner ? " · Winner: <b>" + esc(t.winner) + "</b>" : "") +
+        (t.metric_a != null ? " · Metric A: " + esc(t.metric_a) : "") + (t.metric_b != null ? " · Metric B: " + esc(t.metric_b) : "") + "</div></div>" +
+        '<div class="row"><button class="btn ghost sm" data-metric="' + esc(t.id) + '" data-variant="a">Record A</button>' +
+        '<button class="btn ghost sm" data-metric="' + esc(t.id) + '" data-variant="b">Record B</button>' +
+        '<button class="btn sm" data-decide-ab="' + esc(t.id) + '">Decide</button></div></div></div>').join("") : '<p class="empty">Belum ada A/B test.</p>') +
+      '<h3 class="mt16 mb8">Create A/B Test</h3><div class="form-grid"><div class="field"><label>Name</label><input id="ab-name" placeholder="Nama test"></div>' +
+      '<div class="field"><label>Variant A</label><input id="ab-a" placeholder="Varian A"></div>' +
+      '<div class="field"><label>Variant B</label><input id="ab-b" placeholder="Varian B"></div></div>' +
+      '<button class="btn" id="ab-add">Create A/B Test</button></div>';
+    $("#ab-add", box).onclick = async () => {
+      const name = $("#ab-name", box).value.trim(), a = $("#ab-a", box).value.trim(), b = $("#ab-b", box).value.trim();
+      if (!name || !a || !b) { toast("Isi nama dan kedua varian.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/ab-tests", { name, variant_a: a, variant_b: b }); toast("A/B test dibuat.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-metric]", box).forEach(b => b.onclick = () => {
+      openModal('<h3>Record Metric — Variant ' + esc(b.dataset.variant.toUpperCase()) + '</h3>' +
+        '<div class="field mt12"><label>Value</label><input id="mt-val" type="number" step="any" placeholder="Nilai metrik"></div>' +
+        '<div class="row" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Cancel</button><button class="btn" id="mt-save">Record</button></div>');
+      $("#mt-save").onclick = async () => {
+        const value = Number($("#mt-val").value);
+        if (isNaN(value)) { toast("Isi nilai numerik.", "error"); return; }
+        try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/ab-tests/" + encodeURIComponent(b.dataset.metric) + "/metric", { variant: b.dataset.variant, value }); closeModal(); toast("Metrik tercatat.", "ok"); refresh(); }
+        catch (e) { apiErrorToast(e); }
+      };
+    });
+    $$("[data-decide-ab]", box).forEach(b => b.onclick = async () => {
+      try {
+        const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/ab-tests/" + encodeURIComponent(b.dataset.decideAb) + "/decide", {});
+        toast("Winner: " + (d.winner || (d.ab_test && d.ab_test.winner) || "?") + " (A: " + (d.metric_a ?? "?") + " vs B: " + (d.metric_b ?? "?") + ").", "ok");
+        refresh();
+      } catch (e) { apiErrorToast(e); }
+    });
+  }
+
+  if (tab === "holidays") {
+    const h = await apiGet("/api/projects/" + encodeURIComponent(id) + "/holidays").catch(() => ({ holidays: [] }));
+    const list = h.holidays || [];
+    box.innerHTML =
+      '<div class="card"><h3>Holidays</h3><p class="muted small">Hari libur project — scheduler tidak menjalankan tugas di tanggal ini.</p>' +
+      (list.length ? list.map(x => '<div class="list-item"><div class="space-between"><div><b>' + esc(x.name) + "</b><div class=\"muted small\">" + fmtDateOnly(x.date) + "</div></div>" +
+        '<button class="btn ghost sm" style="color:var(--red)" data-del-hol="' + esc(x.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada hari libur.</p>') +
+      '<h3 class="mt16 mb8">Add Holiday</h3><div class="form-grid"><div class="field"><label>Date</label><input id="hol-date" type="date"></div>' +
+      '<div class="field"><label>Name</label><input id="hol-name" placeholder="Nama hari libur"></div></div>' +
+      '<button class="btn" id="hol-add">Add Holiday</button></div>';
+    $("#hol-add", box).onclick = async () => {
+      const date = $("#hol-date", box).value, name = $("#hol-name", box).value.trim();
+      if (!date || !name) { toast("Isi tanggal dan nama.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/holidays", { date, name }); toast("Hari libur ditambahkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-del-hol]", box).forEach(b => b.onclick = async () => {
+      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/holidays/" + encodeURIComponent(b.dataset.delHol)); toast("Hari libur dihapus.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+  }
+}
+
+/* ---------------- boot ---------------- */
+render();
