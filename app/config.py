@@ -40,6 +40,11 @@ class Settings:
     # (local testing only — never enable on a public deployment).
     allow_dev_code: bool = _bool("ALLOW_DEV_CODE", False)
 
+    # TEMPORARY direct login (until SMTP is configured): when true, the
+    # owner email may log in without an email code via /api/auth/direct-login.
+    # Owner-only, env-gated. Disable (remove the env var) once SMTP works.
+    temp_direct_login: bool = _bool("TEMP_DIRECT_LOGIN", False)
+
     code_ttl_minutes: int = 10
     session_ttl_days: int = 30
 

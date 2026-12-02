@@ -39,6 +39,7 @@ def auth_config():
         "oauth_configured": settings.oauth_configured,
         "registration_contact": settings.registration_contact,
         "password_required": False,
+        "direct_login_available": settings.temp_direct_login and bool(settings.owner_email),
     }
 
 
@@ -93,6 +94,27 @@ def _public_account(account: dict) -> dict:
     return {"id": account["id"], "email": account["email"],
             "is_owner": bool(account["is_owner"]),
             "auto_accept": bool(account.get("auto_accept"))}
+
+
+class DirectLoginIn(BaseModel):
+    email: str
+
+
+@router.post("/direct-login")
+def direct_login(body: DirectLoginIn, request: Request):
+    """TEMPORARY: direct login for the owner email only, without an email
+    code. Active only while TEMP_DIRECT_LOGIN=1 and OWNER_EMAIL is set.
+    Disable (remove the env var) once SMTP is configured."""
+    if not settings.temp_direct_login or not settings.owner_email:
+        raise HTTPException(status_code=404, detail="Tidak tersedia")
+    email = body.email.strip().lower()
+    if email != settings.owner_email or not is_email_allowed(email):
+        raise HTTPException(status_code=403, detail=REGISTRATION_MESSAGE)
+    account = create_or_get_account(email)
+    token = create_session(account["id"])
+    log_login(account["id"], "direct_login_temp", request)
+    log_activity(account["id"], "login", "Login langsung sementara (tanpa kode email)")
+    return {"token": token, "account": _public_account(account)}
 
 
 @router.get("/me")

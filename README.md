@@ -42,6 +42,7 @@ docker run -p 8000:8000 -e HAFIZTECH_DB=/app/data/hafiztech.db -v hafiztech-data
 | `OWNER_EMAIL` | Email yang selalu dianggap owner |
 | `REGISTRATION_CONTACT` | Kontak registrasi untuk email tak terdaftar (default: `ashabulymn@gmail.com atau wa.me/6289655455661`) |
 | `ALLOW_DEV_CODE` | `true` = response request-code ikut mengembalikan kode (hanya untuk testing lokal — jangan aktif di deployment publik) |
+| `TEMP_DIRECT_LOGIN` | **SEMENTARA** — `1` = owner (OWNER_EMAIL) bisa login langsung tanpa kode email (tombol "Masuk langsung" di halaman login). Nonaktifkan (hapus variabel) begitu SMTP sudah jalan. |
 
 ## Tes
 

@@ -237,6 +237,7 @@ function renderLogin(app) {
       '<div id="login-msg"></div>' +
       '<button class="btn btn-block" id="login-btn">Request Code</button>' +
       '<div id="login-oauth" class="mt16"></div>' +
+      '<div id="login-direct" class="mt16"></div>' +
       (cfg && cfg.registration_contact ? '<p class="muted small mt16">Belum terdaftar? Hubungi: ' + esc(cfg.registration_contact) + '</p>' : "") +
     '</div></div></div>';
   const emailEl = $("#login-email"), codeEl = $("#login-code"), btn = $("#login-btn"), msg = $("#login-msg");
@@ -256,9 +257,27 @@ function renderLogin(app) {
         '<p class="muted small mt8" style="text-align:center">Login Google belum tersedia — OAuth belum dikonfigurasi di server.</p>';
     }
   };
+  const renderDirectLogin = () => {
+    const wrap = $("#login-direct"); if (!wrap) return;
+    const c = state.authConfig;
+    if (!c || !c.direct_login_available) { wrap.innerHTML = ""; return; }
+    wrap.innerHTML = '<div class="divider">atau</div><button class="btn btn-block ghost" id="direct-login-btn">Masuk langsung (sementara)</button>' +
+      '<p class="muted small mt8" style="text-align:center">Sementara — tanpa kode email, hanya untuk owner, sampai SMTP aktif.</p>';
+    $("#direct-login-btn").onclick = async () => {
+      const email = emailEl.value.trim();
+      if (!email) { setMsg("Masukkan alamat email Anda.", "amber"); return; }
+      setMsg("Masuk langsung...", "blue");
+      try {
+        const d = await apiPost("/api/auth/direct-login", { email });
+        state.token = d.token; localStorage.setItem("hafiztech_token", d.token);
+        state.user = d.account || null;
+        render();
+      } catch (e) { setMsg("Gagal: " + esc(e.message), "red"); }
+    };
+  };
   if (!cfg) {
-    apiGet("/api/auth/config").then(c => { state.authConfig = c; renderOAuth(); }).catch(() => { state.authConfig = { smtp_configured: false, oauth_configured: false }; renderOAuth(); });
-  } else renderOAuth();
+    apiGet("/api/auth/config").then(c => { state.authConfig = c; renderOAuth(); renderDirectLogin(); }).catch(() => { state.authConfig = { smtp_configured: false, oauth_configured: false }; renderOAuth(); renderDirectLogin(); });
+  } else { renderOAuth(); renderDirectLogin(); }
   // OAuth callback: ?code= in URL
   const params = new URLSearchParams(location.search);
   const oauthCode = params.get("code");
