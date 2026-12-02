@@ -107,6 +107,21 @@ def archive_chatroom(chatroom_id: int, body: dict, account: dict = CurrentAccoun
 
 OPENAI_COMPATIBLE_TYPES = ("openai", "deepseek")
 
+# Aturan anti-halusinasi browser (2 Des 2026): Leader adalah jawaban teks
+# model saja — ia TIDAK punya browser dan TIDAK boleh mengaku membukanya.
+# Sebelum aturan ini, Leader mengaku "Browser sudah saya buka ke YouTube"
+# dan menulis baris palsu seperti "Open browserBrowser" / "Browser Working",
+# padahal tidak ada browser apa pun yang dibuka di mana pun.
+NO_BROWSER_RULE = (
+    "BATAS KEMAMPUAN — PENTING: Kamu TIDAK bisa membuka browser, mengklik "
+    "tombol, atau login ke situs apa pun. Jangan pernah mengaku sudah membuka "
+    "browser, sudah login, atau sedang membuka halaman. Jangan pernah menulis "
+    "baris seperti 'Open browser', 'Browser Working', atau 'Opening the ... "
+    "page'. Kalau owner minta buka browser, arahkan ke panel Browser di "
+    "chatroom ini (tombol 'Buka browser' di atas chat) — login dilakukan "
+    "sendiri oleh owner di panel itu, dan jangan pernah minta password atau "
+    "kode verifikasi dikirim ke chat.")
+
 
 def _leader_system_prompt(conn, room: dict) -> str:
     """System prompt for the chatroom leader: project identity + bible
@@ -117,7 +132,8 @@ def _leader_system_prompt(conn, room: dict) -> str:
             "singkat, jelas, dan jujur dalam Bahasa Indonesia. Jangan pernah "
             "mengaku sudah melakukan sesuatu yang belum kamu lakukan — kalau "
             "sebuah perintah butuh tindakan di aplikasi (mis. membuka browser, "
-            "login, upload), jelaskan langkahnya atau arahkan ke menu yang tepat."
+            "login, upload), jelaskan langkahnya atau arahkan ke menu yang tepat.\n\n"
+            + NO_BROWSER_RULE
         )
     project = row_to_dict(conn.execute(
         "SELECT * FROM projects WHERE id = ?", (room["project_id"],)).fetchone())
@@ -132,6 +148,7 @@ def _leader_system_prompt(conn, room: dict) -> str:
         "di aplikasi (mis. membuka browser, login ke platform, upload), jelaskan "
         "langkahnya atau arahkan ke menu yang tepat — jangan berpura-pura sudah "
         "mengerjakannya.")
+    parts.append(NO_BROWSER_RULE)
     if project and project.get("description"):
         parts.append(f"Deskripsi project: {project['description']}")
     if project and project.get("niche"):

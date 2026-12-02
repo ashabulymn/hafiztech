@@ -818,9 +818,19 @@ async function pageChatroom(page, id) {
     }
     return html;
   }).join("") : '<p class="empty">Belum ada pesan. Mulai percakapan di bawah.</p>';
+  const browserUrl = (typeof localStorage !== "undefined" && localStorage.getItem("hafiztech_browser_url")) || "https://firefox.masyamin.biz.id";
   page.innerHTML =
     pageHead(room.name || "Chatroom", "Kind: " + (room.kind || "general") + (room.project_id ? " · Project: " + room.project_id : ""), '<button class="btn secondary" onclick="go(\'prompts\')">← Back to Prompts</button>') +
     (room.kind === "root" ? '<div class="notice mb16">Root chatroom (owner only). Perintah <span class="mono">/change &lt;teks&gt;</span> akan dicatat sebagai system change.</div>' : "") +
+    // Panel Browser (2 Des 2026): browser Firefox asli di server, tampil di
+    // dalam chatroom — dipakai owner untuk login sendiri (mis. YouTube).
+    // Leader TIDAK bisa membuka browser; ia hanya mengarahkan ke panel ini.
+    '<div class="card mb16"><div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
+    '<b>Browser</b><div class="row" style="flex-wrap:wrap;gap:8px"><input id="browser-url" style="width:280px" value="' + esc(browserUrl) + '" autocomplete="off">' +
+    '<button class="btn secondary sm" id="browser-toggle">Buka browser</button>' +
+    '<a class="btn ghost sm" id="browser-external" href="' + esc(browserUrl) + '" target="_blank" rel="noopener">Buka di tab baru</a></div></div>' +
+    '<p class="muted small mt8">Browser Firefox asli di server — tampil di dalam chatroom ini. Login (mis. YouTube) dilakukan sendiri oleh kamu di browser ini; bila diminta password VNC, masukkan password VNC Firefox. Jangan kirim password atau kode ke chat.</p>' +
+    '<div id="browser-panel" style="display:none" class="mt12"><iframe id="browser-frame" style="width:100%;height:60vh;border:1px solid var(--border);border-radius:8px" title="Browser"></iframe></div></div>' +
     '<div class="card"><div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
     '<div class="row mt16"><input id="chat-input" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off">' +
     '<button class="btn" id="chat-send">Send</button></div>' +
@@ -828,6 +838,32 @@ async function pageChatroom(page, id) {
 
   const box = $("#chat-box", page);
   box.scrollTop = box.scrollHeight;
+  // Panel Browser: iframe dimuat hanya saat dibuka (hemat resource + tidak
+  // memuat halaman VNC di setiap buka chatroom).
+  const browserPanel = $("#browser-panel", page);
+  const browserFrame = $("#browser-frame", page);
+  const browserToggle = $("#browser-toggle", page);
+  const browserUrlInput = $("#browser-url", page);
+  const browserExternal = $("#browser-external", page);
+  const saveBrowserUrl = () => {
+    const u = (browserUrlInput.value || "").trim() || "https://firefox.masyamin.biz.id";
+    try { localStorage.setItem("hafiztech_browser_url", u); } catch (e) {}
+    browserExternal.href = u;
+    if (browserPanel.style.display !== "none") browserFrame.src = u;
+  };
+  browserUrlInput.addEventListener("change", saveBrowserUrl);
+  browserToggle.onclick = () => {
+    const open = browserPanel.style.display === "none";
+    if (open) {
+      saveBrowserUrl();
+      browserFrame.src = (browserUrlInput.value || "").trim() || "https://firefox.masyamin.biz.id";
+      browserPanel.style.display = "block";
+      browserToggle.textContent = "Tutup browser";
+    } else {
+      browserPanel.style.display = "none";
+      browserToggle.textContent = "Buka browser";
+    }
+  };
   const send = async () => {
     const input = $("#chat-input", page);
     const body = input.value.trim();

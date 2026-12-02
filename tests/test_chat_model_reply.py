@@ -103,6 +103,29 @@ def test_provider_http_error_falls_back(client, owner, monkeypatch):
     assert "HTTP 500" in r.json()["reply"]
 
 
+def test_system_prompt_forbids_browser_claims(client, owner, monkeypatch):
+    """Regresi 2 Des 2026: Leader pernah mengaku 'Browser sudah saya buka'
+    + menulis baris palsu 'Open browserBrowser' — system prompt harus
+    melarangnya, di room project maupun umum."""
+    _provider_with_model(client, owner)
+    pid, rid = _project_room(client, owner)
+    seen = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        seen["system"] = json["messages"][0]["content"]
+        return _completion("Baik.")
+
+    monkeypatch.setattr(pr.httpx, "post", fake_post)
+    _send(client, owner, rid, "Buka browser disini")
+    assert "TIDAK bisa membuka browser" in seen["system"]
+    assert "panel Browser" in seen["system"]
+
+    r = client.post("/api/chatrooms", json={"name": "Umum2", "kind": "general"},
+                    headers=owner)
+    _send(client, owner, r.json()["id"], "Buka browser disini")
+    assert "TIDAK bisa membuka browser" in seen["system"]
+
+
 def test_generic_room_gets_model_reply(client, owner, monkeypatch):
     _provider_with_model(client, owner)
     r = client.post("/api/chatrooms", json={"name": "Umum", "kind": "general"},
