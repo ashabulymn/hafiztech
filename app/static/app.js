@@ -876,6 +876,19 @@ async function pageProvider(page) {
     '<button class="btn ghost sm" data-edit-prov="' + esc(p.id) + '" data-pname="' + esc(p.name) + '" data-ptype="' + esc(p.type) + '" data-purl="' + esc(p.base_url || "") + '" data-pauth="' + esc(p.auth_type || "") + '">Edit</button>' +
     '<button class="btn ghost sm" style="color:var(--red)" data-del-prov="' + esc(p.id) + '">Delete</button></td></tr>').join("");
   const typeOptions = (types.types || []).map(t => '<option value="' + esc(t.type) + '">' + esc(t.label || t.type) + "</option>").join("");
+  const allModels = [];
+  list.forEach(p => (p.models || []).forEach(m => {
+    if (m && typeof m === "object") allModels.push({ id: m.id, model: m.model, modality: m.modality || "chat", provider: p.name });
+  }));
+  function modelOptions(modality, selectedId) {
+    const opts = allModels.filter(m => m.modality === modality);
+    let html = '<option value="">— Otomatis —</option>';
+    opts.forEach(m => { html += '<option value="' + esc(m.id) + '"' + (String(m.id) === String(selectedId) ? " selected" : "") + '>' + esc(m.model) + ' (' + esc(m.provider) + ')</option>'; });
+    if (selectedId != null && selectedId !== "" && !opts.some(m => String(m.id) === String(selectedId))) {
+      html += '<option value="' + esc(selectedId) + '" selected>' + esc(selectedId) + ' (tidak ditemukan)</option>';
+    }
+    return html;
+  }
   page.innerHTML =
     pageHead("Provider", "Kelola provider AI dan router model") +
     '<div class="grid grid4">' + (typeCards || '<p class="empty">Tidak ada tipe provider.</p>') + "</div>" +
@@ -892,9 +905,9 @@ async function pageProvider(page) {
     '<button class="btn" id="pv-add">Add Provider</button><div id="pv-msg" class="mt8"></div></div>' +
     '<div class="card mt16"><h3>Router Settings</h3><p class="muted small">Pilih model default per modality, atau biarkan router memilih otomatis.</p>' +
     '<div class="form-grid mt12"><div class="field"><label>Auto Router</label><div class="row"><button class="toggle' + (router.auto ? " on" : "") + '" id="rt-auto"></button><span><b>' + (router.auto ? "ON" : "OFF") + "</b></span></div></div>" +
-    '<div class="field"><label>Chat Model ID</label><input id="rt-chat" value="' + esc(router.chat_model_id || "") + '" placeholder="model id"></div>' +
-    '<div class="field"><label>Image Model ID</label><input id="rt-image" value="' + esc(router.image_model_id || "") + '" placeholder="model id"></div>' +
-    '<div class="field"><label>Video Model ID</label><input id="rt-video" value="' + esc(router.video_model_id || "") + '" placeholder="model id"></div></div>' +
+    '<div class="field"><label>Chat Model</label><select id="rt-chat">' + modelOptions("chat", router.chat_model_id) + '</select></div>' +
+    '<div class="field"><label>Image Model</label><select id="rt-image">' + modelOptions("image", router.image_model_id) + '</select></div>' +
+    '<div class="field"><label>Video Model</label><select id="rt-video">' + modelOptions("video", router.video_model_id) + '</select></div></div>' +
     '<button class="btn" id="rt-save">Save Router Settings</button></div>' +
     '<div id="prov-models" class="mt16"></div>';
 
