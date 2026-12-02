@@ -203,13 +203,10 @@ def add_provider(body: ProviderIn, account: dict = CurrentAccount):
             (account["id"], body.type, body.name, base_url, body.api_key, body.auth_type, now_iso()),
         )
         pid = cur.lastrowid
-        existing = {r[0] for r in conn.execute(
-            "SELECT model FROM provider_models WHERE provider_id = ?", (pid,)).fetchall()}
-        for model, modality in PROVIDER_TYPES[body.type]["models"]:
-            conn.execute(
-                "INSERT INTO provider_models (provider_id, model, modality) VALUES (?, ?, ?)",
-                (pid, model, modality))
-            existing.add(model)
+        # NO automatic models (blueprint §9 amendment 2 Des 2026): a new
+        # provider starts with zero models — only the models the user typed
+        # in the Models field (comma-separated) are registered.
+        existing: set[str] = set()
         added = 0
         for model in extra_models:
             if model in existing:
@@ -284,41 +281,74 @@ def add_provider_model(provider_id: int, body: ModelIn, account: dict = CurrentA
     return {"id": cur.lastrowid, "model": body.model, "modality": body.modality}
 
 
+def _extract_model_ids(payload) -> list[str]:
+    """Collect model ids from a provider /models response.
+
+    OpenAI-style: {"data": [{"id": "..."}]}. Gemini-style:
+    {"models": [{"name": "models/..."}]}. Anything else: best effort.
+    """
+    ids: list[str] = []
+    if not isinstance(payload, dict):
+        return ids
+    for key in ("data", "models"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    v = item.get("id") or item.get("name")
+                    if isinstance(v, str) and v:
+                        ids.append(v.split("/")[-1])
+                elif isinstance(item, str) and item:
+                    ids.append(item.split("/")[-1])
+    return ids
+
+
 @router.post("/providers/{provider_id}/test-model")
 def test_provider_model(provider_id: int, body: ModelIn, account: dict = CurrentAccount):
-    """Test whether a model can be used. Real HTTP probe when a key exists;
-    honest 'not_configured' when there is no key."""
+    """Really test a model: probe the provider's /models list with the
+    stored key and check THIS model is in it. No key -> honest
+    'not_configured'. A model name that is not registered is still
+    testable (no 404) — registration only controls last_test_* recording."""
     with connect() as conn:
         prov = row_to_dict(conn.execute(
             "SELECT * FROM providers WHERE id = ? AND account_id = ?",
             (provider_id, account["id"])).fetchone())
         if not prov:
             raise HTTPException(status_code=404, detail="Provider tidak ditemukan")
+        if not prov.get("api_key"):
+            return {"model": body.model, "usable": False, "reason": "not_configured",
+                    "message": "API key belum diisi — isi API Key provider dulu, lalu Test."}
         model_row = row_to_dict(conn.execute(
             "SELECT * FROM provider_models WHERE provider_id = ? AND model = ?",
             (provider_id, body.model)).fetchone())
-        if not model_row:
-            raise HTTPException(status_code=404, detail="Model tidak ditemukan")
-        if not prov.get("api_key"):
-            return {"model": body.model, "usable": False, "reason": "not_configured",
-                    "message": "API key belum diisi."}
         url = prov["base_url"].rstrip("/") + "/models"
-        ok, detail = False, ""
+        headers = {"Authorization": f"Bearer {prov['api_key']}"}
+        if prov["type"] == "gemini":
+            url = prov["base_url"].rstrip("/") + "/models?key=" + prov["api_key"]
+            headers = {}
+        ok, reason, detail = False, "probe_failed", ""
         try:
-            headers = {"Authorization": f"Bearer {prov['api_key']}"}
-            if prov["type"] == "gemini":
-                url = prov["base_url"].rstrip("/") + "/models?key=" + prov["api_key"]
-                headers = {}
             resp = httpx.get(url, headers=headers, timeout=10)
-            ok = resp.status_code == 200
-            detail = f"HTTP {resp.status_code}"
+            if resp.status_code != 200:
+                detail = f"HTTP {resp.status_code}"
+            else:
+                try:
+                    listed = _extract_model_ids(resp.json())
+                except Exception:
+                    listed = []
+                detail = f"HTTP 200, {len(listed)} model di provider"
+                if body.model in listed:
+                    ok, reason = True, "ok"
+                else:
+                    reason = "model_not_found"
+                    detail += f" — {body.model} tidak ada di daftar"
         except Exception as e:
-            detail = str(e)
-        conn.execute(
-            "UPDATE provider_models SET last_test_at = ?, last_test_ok = ? WHERE id = ?",
-            (now_iso(), 1 if ok else 0, model_row["id"]))
-    return {"model": body.model, "usable": ok,
-            "reason": "ok" if ok else "probe_failed", "detail": detail}
+            detail = str(e)[:200]
+        if model_row:
+            conn.execute(
+                "UPDATE provider_models SET last_test_at = ?, last_test_ok = ? WHERE id = ?",
+                (now_iso(), 1 if ok else 0, model_row["id"]))
+    return {"model": body.model, "usable": ok, "reason": reason, "detail": detail}
 
 
 @router.get("/providers/router/settings")

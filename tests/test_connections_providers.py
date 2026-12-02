@@ -66,13 +66,16 @@ def test_add_openai_provider_with_muse2api_url(client, owner):
     r = client.post("/api/providers", json={
         "type": "openai", "name": "muse2api",
         "base_url": "https://muse2api.masyamin.biz.id/v1",
-        "api_key": "muse-key-123"}, headers=owner)
+        "api_key": "muse-key-123",
+        "models": "gpt-4o, gpt-4o-mini"}, headers=owner)
     assert r.status_code == 200
     pid = r.json()["id"]
     assert r.json()["api_key_masked"] == "muse****-123"
     r = client.get(f"/api/providers/{pid}/models", headers=owner)
     models = [m["model"] for m in r.json()["models"]]
-    assert "gpt-4o" in models and "dall-e-3" in models and "sora" in models
+    # Only the typed models — no automatic defaults (blueprint §9, 2 Des 2026).
+    assert models == ["gpt-4o", "gpt-4o-mini"]
+    assert "dall-e-3" not in models and "sora" not in models
     return pid
 
 

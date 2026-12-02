@@ -933,7 +933,7 @@ async function pageProvider(page) {
       $$("[data-test-model]", box).forEach(tb => tb.onclick = async () => {
         try {
           const r = await apiPost("/api/providers/" + encodeURIComponent(tb.dataset.testModel) + "/test-model", { model: tb.dataset.model, modality: tb.dataset.modality });
-          toast("Model " + r.model + ": " + (r.usable ? "usable" : "not usable") + (r.reason ? " — " + r.reason : ""), r.usable ? "ok" : "error");
+          toast("Model " + r.model + ": " + (r.usable ? "usable" : "not usable") + (r.reason ? " — " + r.reason : "") + (r.detail ? " (" + r.detail + ")" : "") + (r.message ? ". " + r.message : ""), r.usable ? "ok" : "error");
         } catch (e) { apiErrorToast(e); }
       });
       $("#nm-add", box).onclick = async () => {
