@@ -286,6 +286,24 @@ def add_provider_model(provider_id: int, body: ModelIn, account: dict = CurrentA
     return {"id": cur.lastrowid, "model": body.model, "modality": body.modality}
 
 
+@router.delete("/providers/{provider_id}/models/{model_id}")
+def delete_provider_model(provider_id: int, model_id: int, account: dict = CurrentAccount):
+    """Delete one model from a provider (2 Des 2026: model tidak bisa
+    dihapus sama sekali — baris tes gpt-4o nyangkut di provider akhi)."""
+    with connect() as conn:
+        prov = conn.execute(
+            "SELECT id FROM providers WHERE id = ? AND account_id = ?",
+            (provider_id, account["id"])).fetchone()
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider tidak ditemukan")
+        cur = conn.execute(
+            "DELETE FROM provider_models WHERE id = ? AND provider_id = ?",
+            (model_id, provider_id))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Model tidak ditemukan")
+    return {"deleted": model_id}
+
+
 def _extract_model_ids(payload) -> list[str]:
     """Collect model ids from a provider /models response.
 

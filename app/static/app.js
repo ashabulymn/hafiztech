@@ -945,8 +945,9 @@ async function pageProvider(page) {
       const d = await apiGet("/api/providers/" + encodeURIComponent(b.dataset.models) + "/models");
       const models = d.models || [];
       box.innerHTML = '<div class="card"><h3>Models — ' + esc(b.dataset.pname) + '</h3>' +
-        (models.length ? models.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.model) + '</b> <span class="kbd-tag">' + esc(m.modality || "?") + "</span></div>" +
-          '<button class="btn sm" data-test-model="' + esc(b.dataset.models) + '" data-model="' + esc(m.model) + '" data-modality="' + esc(m.modality || "chat") + '">Test</button></div></div>').join("") : '<p class="empty">Belum ada model.</p>') +
+        (models.length ? models.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.model) + '</b> <span class="kbd-tag">' + esc(m.modality || "?") + "</span></div><div class=\"row\">" +
+          '<button class="btn sm" data-test-model="' + esc(b.dataset.models) + '" data-model="' + esc(m.model) + '" data-modality="' + esc(m.modality || "chat") + '">Test</button>' +
+          '<button class="btn ghost sm" style="color:var(--red)" data-del-model="' + esc(m.id) + '" data-model-name="' + esc(m.model) + '">Delete</button></div></div></div>').join("") : '<p class="empty">Belum ada model.</p>') +
         '<div class="form-grid mt12"><div class="field"><label>Model</label><input id="nm-model" placeholder="nama model"></div>' +
         '<div class="field"><label>Modality</label><select id="nm-mod"><option value="chat">chat</option><option value="image">image</option><option value="video">video</option></select></div></div>' +
         '<button class="btn" id="nm-add">Add Model</button><div id="nm-msg" class="mt8"></div></div>';
@@ -955,6 +956,11 @@ async function pageProvider(page) {
           const r = await apiPost("/api/providers/" + encodeURIComponent(tb.dataset.testModel) + "/test-model", { model: tb.dataset.model, modality: tb.dataset.modality });
           toast("Model " + r.model + ": " + (r.usable ? "usable" : "not usable") + (r.reason ? " — " + r.reason : "") + (r.detail ? " (" + r.detail + ")" : "") + (r.message ? ". " + r.message : ""), r.usable ? "ok" : "error");
         } catch (e) { apiErrorToast(e); }
+      });
+      $$("[data-del-model]", box).forEach(db => db.onclick = async () => {
+        if (!await confirmDialog("Delete Model", "Hapus model " + db.dataset.modelName + "?", "Yes, delete")) return;
+        try { await apiDel("/api/providers/" + encodeURIComponent(b.dataset.models) + "/models/" + encodeURIComponent(db.dataset.delModel)); toast("Model dihapus.", "ok"); b.click(); }
+        catch (e) { apiErrorToast(e); }
       });
       $("#nm-add", box).onclick = async () => {
         const model = $("#nm-model", box).value.trim();
