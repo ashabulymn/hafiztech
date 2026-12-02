@@ -19,15 +19,18 @@ def test_add_connection_api_requires_key(client, owner):
 
 
 def test_add_connection_and_masked_key(client, owner):
+    # 2 Des 2026: status palsu dihapus — koneksi baru SELALU 'unverified'
+    # sampai verifikasi nyata; tidak ada lagi tanggal kedaluwarsa karangan.
     r = client.post("/api/connections", json={
         "platform": "tiktok", "account_name": "comfyhomeid_",
         "api_key": "secret-key-123456", "auth_method": "api"}, headers=owner)
     assert r.status_code == 200
     data = r.json()
-    assert data["status"] == "connected"
+    assert data["status"] == "unverified"
+    assert data["health"] == "unverified"
+    assert data["days_left"] is None
     assert data["api_key_masked"] == "secr****3456"
     assert "secret-key" not in str(data)
-    assert data["days_left"] is not None and data["days_left"] > 80
     return data["id"]
 
 
@@ -43,16 +46,49 @@ def test_delete_connection_needs_double_confirm(client, owner):
     assert all(c["id"] != cid for c in r.json()["connections"])
 
 
-def test_reauth_and_open(client, owner):
+def test_reauth_and_open(client, owner, monkeypatch):
+    import app.routers.resources as res
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise res.httpx.HTTPStatusError("err", request=None,
+                                                response=self)
+
+    # Probe YouTube API key: video publik ditemukan -> terverifikasi.
+    monkeypatch.setattr(res.httpx, "get",
+                        lambda url, params=None, headers=None, timeout=None:
+                        _FakeResp(200, {"items": [{"id": "dQw4w9WgXcQ"}]}))
     r = client.post("/api/connections", json={
         "platform": "youtube", "account_name": "DomangWorld",
         "api_key": "yt-key", "auth_method": "api"}, headers=owner)
     cid = r.json()["id"]
+    assert r.json()["status"] == "unverified"
     r = client.post(f"/api/connections/{cid}/reauth", headers=owner)
     assert r.json()["status"] == "connected"
+    assert r.json()["verified"] is True
     r = client.get(f"/api/connections/{cid}/open", headers=owner)
     assert "youtube.com" in r.json()["open_url"]
     assert r.json()["browser"] == "internal"
+
+
+def test_reauth_no_probe_stays_unverified(client, owner):
+    # Platform tanpa probe otomatis: reauth TIDAK BOLEH menandai connected.
+    r = client.post("/api/connections", json={
+        "platform": "tiktok", "account_name": "akun2",
+        "api_key": "k", "auth_method": "api"}, headers=owner)
+    cid = r.json()["id"]
+    r = client.post(f"/api/connections/{cid}/reauth", headers=owner)
+    assert r.json()["status"] == "unverified"
+    assert r.json()["verified"] is False
+    assert "Belum ada verifikasi otomatis" in r.json()["detail"]
 
 
 def test_provider_types_include_four(client, owner):

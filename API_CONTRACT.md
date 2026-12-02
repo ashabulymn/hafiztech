@@ -36,12 +36,19 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/owner/system-changes` → `{system_changes}` (root chatroom log)
 
 ## Connections — `/api/connections`
-- `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar)
-- `GET /api/connections` → `{connections:[{id,platform,account_name,api_key_masked,auth_method,status,expires_at,days_left,health}]}`
-- `POST /api/connections` `{platform,account_name,api_key?,auth_method:api|browser}` → connection (api_key required when auth_method=api)
-- `POST /api/connections/{id}/reauth` → connection (status connected, expiry +90d)
-- `DELETE /api/connections/{id}?confirm=true` → `{deleted}` (confirm=false → `{requires_double_confirm:true}`)
+- `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar). `connected` = HANYA yang statusnya `connected` terverifikasi (2 Des 2026).
+- `GET /api/connections` → `{connections:[{id,platform,account_name,api_key_masked,auth_method,status,expires_at,days_left,health}]}` (token OAuth tidak pernah dikirim)
+- `POST /api/connections` `{platform,account_name,api_key?,auth_method:api|browser}` → connection, status awal SELALU `unverified`, `expires_at` NULL (2 Des 2026: tidak ada lagi `connected` + 90 hari karangan)
+- `POST /api/connections/{id}/verify` → `{verified,detail,...connection}` — probe nyata (YouTube OAuth: channel; YouTube API key: video publik; GitHub: /user). `connected` hanya bila probe berhasil; gagal auth → status `error`; tanpa probe → tetap `unverified` + penjelasan jujur
+- `POST /api/connections/{id}/reauth` → verifikasi ulang nyata (YouTube OAuth: refresh token + cek channel). TIDAK PERNAH menandai `connected` tanpa bukti.
+- `DELETE /api/connections/{id}?confirm=true` → `{deleted}` (confirm=false → `{requires_double_confirm:true}`; koneksi OAuth ikut dicabut tokennya di Google, best-effort)
 - `GET /api/connections/{id}/open` → `{platform,account_name,open_url,browser:"internal"}`
+- YouTube OAuth (2 Des 2026, client Google yang sama dengan login — `GOOGLE_CLIENT_ID/SECRET`):
+  - `GET /api/connections/youtube/oauth/start` → `{auth_url}` (scope: openid email profile + youtube.readonly + youtube.upload; 503 bila OAuth belum dikonfigurasi)
+  - `GET /api/connections/youtube/oauth/callback?code&state` → tukar code → token, ambil channel, simpan koneksi `connected`; redirect ke `/?youtube=connected` (gagal → `/?youtube=error&reason=...`)
+  - `POST /api/connections/{id}/youtube/refresh` → `{refreshed,verified,channel,expires_at}` (refresh + cek channel)
+  - `GET /api/connections/{id}/youtube/channel` → `{channel_id,title,subscribers,videos}`
+  - `GET /api/connections/youtube/check-video?video=<id|url>` → `{found,title,channel_title,privacy_status,published_at,upload_status}`
 
 ## Providers — `/api/providers`
 - `GET /api/providers/types` → `{types:[{type,label,base_url,models:[{model,modality}]}]}` (openai, gemini, claude, deepseek)

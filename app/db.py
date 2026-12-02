@@ -125,6 +125,18 @@ CREATE TABLE IF NOT EXISTS connections (
     auth_method TEXT NOT NULL DEFAULT 'api',
     status TEXT NOT NULL DEFAULT 'connected',
     expires_at TEXT,
+    created_at TEXT NOT NULL,
+    access_token TEXT,
+    refresh_token TEXT,
+    external_id TEXT,
+    external_name TEXT,
+    scopes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    platform TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -609,6 +621,16 @@ def init_db(db_path: str = None):
     """Create schema + seed built-in templates (idempotent)."""
     with connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        # Migrasi ringan: kolom OAuth ditambahkan 2 Des 2026 — DB lama yang
+        # dibuat sebelum itu belum punya kolom ini.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(connections)").fetchall()}
+        for col in ("access_token", "refresh_token", "external_id", "external_name", "scopes"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE connections ADD COLUMN {col} TEXT")
+        # 2 Des 2026: status 'connected' palsu dihapus — koneksi API yang
+        # belum pernah diverifikasi menjadi 'unverified' tanpa tanggal palsu.
+        conn.execute("UPDATE connections SET status = 'unverified', expires_at = NULL "
+                     "WHERE auth_method = 'api' AND status = 'connected'")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)

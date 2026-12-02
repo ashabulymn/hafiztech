@@ -118,6 +118,16 @@ async function render() {
   const app = $("#app");
   if (!state.token) { renderLogin(app); return; }
   if (!state.user) { await loadMe(); if (!state.user) { renderLogin(app); return; } }
+  // YouTube OAuth callback: ?youtube=connected / ?youtube=error (redirect dari Google)
+  const ytParams = new URLSearchParams(location.search);
+  const yt = ytParams.get("youtube");
+  if (yt && !state._ytDone) {
+    state._ytDone = true;
+    history.replaceState({}, "", location.pathname);
+    if (yt === "connected") toast("YouTube terhubung.", "ok");
+    else toast("Gagal menghubungkan YouTube: " + (ytParams.get("reason") || "unknown") + ".", "error");
+    state.route = { page: "connection", id: null };
+  }
   await Promise.all([loadProjects(), loadUnread()]);
   renderShell(app);
   await renderPage();
@@ -524,20 +534,46 @@ async function pageConnection(page) {
     '<p class="muted small mt8">Platform: ' + esc(p.key) + '</p>' +
     (p.open_url ? '<a class="small" href="' + esc(p.open_url) + '" target="_blank" rel="noopener">Open ' + esc(p.label) + ' →</a>' : "") + "</div>").join("");
   const rows = list.map(c => {
-    const healthCls = c.health === "ok" || c.health === "healthy" ? "green" : c.health === "warning" ? "amber" : "red";
-    const stCls = c.status === "connected" ? "green" : c.status === "expired" ? "red" : "amber";
+    const healthCls = (c.health === "ok" || c.health === "healthy") ? "green" : (c.health === "unverified" || c.health === "expiring" || c.health === "warning") ? "amber" : "red";
+    const stCls = c.status === "connected" ? "green" : c.status === "expired" || c.status === "error" ? "red" : "amber";
+    const stLabel = c.status === "unverified" ? "belum terverifikasi" : esc(c.status || "—");
     return "<tr><td><b>" + esc(c.platform) + "</b></td><td>" + esc(c.account_name) + "</td><td class=\"mono\">" + esc(c.api_key_masked || "—") + "</td>" +
-      "<td>" + esc(c.auth_method || "—") + "</td><td><span class=\"pill " + stCls + "\">" + esc(c.status || "—") + "</span></td>" +
+      "<td>" + esc(c.auth_method || "—") + "</td><td><span class=\"pill " + stCls + "\">" + stLabel + "</span></td>" +
       "<td>" + (c.days_left == null ? "—" : esc(c.days_left) + " hari") + "</td>" +
       "<td><span class=\"pill " + healthCls + "\">" + esc(c.health || "—") + "</span></td>" +
       "<td>" + fmtDate(c.expires_at) + "</td><td class=\"row\">" +
+      '<button class="btn ghost sm" data-verify-conn="' + esc(c.id) + '">Verify</button>' +
       '<button class="btn ghost sm" data-reauth="' + esc(c.id) + '">Reauth</button>' +
       '<button class="btn ghost sm" data-open-conn="' + esc(c.id) + '">Open Account</button>' +
       '<button class="btn ghost sm" style="color:var(--red)" data-del-conn="' + esc(c.id) + '">Delete</button></td></tr>';
   }).join("");
   const platOptions = (plats.platforms || []).map(p => '<option value="' + esc(p.key) + '">' + esc(p.label) + "</option>").join("");
+  // Kartu YouTube OAuth (2 Des 2026): hubungkan sekali, token tersimpan —
+  // nanti tinggal klik Reauth bila kedaluwarsa.
+  const yt = list.find(c => c.platform === "youtube" && c.auth_method === "oauth");
+  const ytPill = yt && yt.status === "connected"
+    ? '<span class="pill green">connected</span>'
+    : yt ? '<span class="pill ' + (yt.status === "error" ? "red" : "amber") + '">' + esc(yt.status === "unverified" ? "belum terverifikasi" : yt.status || "—") + '</span>'
+    : '<span class="pill gray">belum terhubung</span>';
+  const ytCard = yt ?
+    '<div class="card mb16"><div class="space-between"><h2>YouTube</h2>' + ytPill + '</div>' +
+    '<p class="mt8"><b>' + esc(yt.external_name || yt.account_name) + '</b>' +
+    ' · <span class="muted small">token berlaku s.d. ' + esc(fmtDate(yt.expires_at)) + '</span></p>' +
+    '<div class="row mt12" style="flex-wrap:wrap;gap:8px">' +
+    '<button class="btn sm" id="yt-channel">Cek channel</button>' +
+    '<button class="btn secondary sm" id="yt-refresh">Reauth</button>' +
+    '<button class="btn ghost sm" style="color:var(--red)" id="yt-delete">Hapus</button></div>' +
+    '<div class="row mt12" style="flex-wrap:wrap;gap:8px"><input id="yt-video" placeholder="ID atau URL video YouTube (mis. S1E1)" style="flex:1;min-width:220px" autocomplete="off">' +
+    '<button class="btn sm" id="yt-check-video">Cek video</button></div>' +
+    '<div id="yt-result" class="mt8"></div></div>'
+    :
+    '<div class="card mb16"><div class="space-between"><h2>YouTube</h2><span class="pill gray">belum terhubung</span></div>' +
+    '<p class="muted small mt8">Hubungkan sekali — token tersimpan di akun ini, nanti tinggal klik Reauth bila kedaluwarsa. Login dengan akun Google pemilik channel (mis. Domang\'s World). Scope: baca channel + upload.</p>' +
+    '<div class="row mt12"><button class="btn" id="yt-connect">Hubungkan YouTube</button></div>' +
+    '<div id="yt-result" class="mt8"></div></div>';
   page.innerHTML =
     pageHead("Connection", "Kelola semua koneksi platform Anda di satu tempat") +
+    ytCard +
     '<div class="grid grid4">' + (grid || '<p class="empty">Tidak ada platform.</p>') + "</div>" +
     '<div class="card mt16"><div class="space-between"><h2>Connections</h2></div>' +
     '<div style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Account</th><th>API Key</th><th>Auth Method</th><th>Status</th><th>Days Left</th><th>Health</th><th>Expires</th><th>Actions</th></tr></thead><tbody>' +
@@ -557,6 +593,13 @@ async function pageConnection(page) {
     try { await apiPost("/api/connections", { platform, account_name, api_key: api_key || undefined, auth_method }); toast("Koneksi ditambahkan.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
   };
+  $$("[data-verify-conn]", page).forEach(b => b.onclick = async () => {
+    try {
+      const d = await apiPost("/api/connections/" + encodeURIComponent(b.dataset.verifyConn) + "/verify", {});
+      toast(d.detail || (d.verified ? "Terverifikasi — connected." : "Belum terverifikasi."), d.verified ? "ok" : "amber");
+      renderPage();
+    } catch (e) { apiErrorToast(e); }
+  });
   $$("[data-reauth]", page).forEach(b => b.onclick = async () => {
     try { const d = await apiPost("/api/connections/" + encodeURIComponent(b.dataset.reauth) + "/reauth", {}); toast("Reauth berhasil — status: " + (d.status || "connected") + ".", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
@@ -577,6 +620,42 @@ async function pageConnection(page) {
       toast("Koneksi dihapus.", "ok"); renderPage();
     } catch (e) { apiErrorToast(e); }
   });
+  // YouTube OAuth handlers.
+  const ytConnect = $("#yt-connect", page);
+  if (ytConnect) ytConnect.onclick = async () => {
+    try { const d = await apiGet("/api/connections/youtube/oauth/start"); if (d.auth_url) window.location.href = d.auth_url; }
+    catch (e) { apiErrorToast(e); }
+  };
+  const ytRefresh = $("#yt-refresh", page);
+  if (ytRefresh) ytRefresh.onclick = async () => {
+    try { await apiPost("/api/connections/" + encodeURIComponent(yt.id) + "/youtube/refresh", {}); toast("Token YouTube diperbarui.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  const ytChannel = $("#yt-channel", page);
+  if (ytChannel) ytChannel.onclick = async () => {
+    try {
+      const d = await apiGet("/api/connections/" + encodeURIComponent(yt.id) + "/youtube/channel");
+      $("#yt-result", page).innerHTML = '<div class="alert blue">Channel: <b>' + esc(d.title || "—") + '</b> · Subscriber: ' + esc(d.subscribers || "—") + ' · Video: ' + esc(d.videos || "—") + '</div>';
+    } catch (e) { apiErrorToast(e); }
+  };
+  const ytDelete = $("#yt-delete", page);
+  if (ytDelete) ytDelete.onclick = async () => {
+    const ok = await confirmDialog("Delete Connection", "Hapus koneksi YouTube ini? Token dicabut di Google. Aksi ini tidak bisa dibatalkan.", "Yes, delete");
+    if (!ok) return;
+    try { await apiDel("/api/connections/" + encodeURIComponent(yt.id) + "?confirm=true"); toast("Koneksi YouTube dihapus.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  const ytCheck = $("#yt-check-video", page);
+  if (ytCheck) ytCheck.onclick = async () => {
+    const v = $("#yt-video", page).value.trim();
+    if (!v) { toast("Isi ID atau URL video.", "error"); return; }
+    try {
+      const d = await apiGet("/api/connections/youtube/check-video?video=" + encodeURIComponent(v));
+      if (!d.found) { $("#yt-result", page).innerHTML = '<div class="alert amber">Video tidak ditemukan (ID: ' + esc(d.video_id) + ').</div>'; return; }
+      const priv = d.privacy_status === "public" ? "Publik" : d.privacy_status === "unlisted" ? "Tidak publik" : d.privacy_status === "private" ? "Pribadi" : (d.privacy_status || "—");
+      $("#yt-result", page).innerHTML = '<div class="alert blue">Video: <b>' + esc(d.title || "—") + '</b><br>Status: <b>' + esc(priv) + '</b> · Channel: ' + esc(d.channel_title || "—") + ' · Publish: ' + esc(d.published_at || "—") + '</div>';
+    } catch (e) { apiErrorToast(e); }
+  };
 }
 
 /* ================= PROJECT TEMPLATES ================= */

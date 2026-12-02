@@ -3,13 +3,35 @@ Other sub-menu (backup/snapshot/rollback/archive), gallery/stats/calendar/AB/hol
 from conftest import make_project
 
 
-def _ready_project(client, owner, name="Ready Proj"):
-    """A project with connection + provider + bible + schedule (checklist ~full)."""
+class _FakeResp:
+    def __init__(self, status_code, payload=None):
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise Exception(f"HTTP {self.status_code}")
+
+
+def _ready_project(client, owner, name="Ready Proj", monkeypatch=None):
+    """A project with connection + provider + bible + schedule (checklist ~full).
+    Bila monkeypatch diberikan, koneksi YouTube ikut DIVERIFIKASI (probe
+    di-mock) supaya statusnya 'connected' yang jujur — 2 Des 2026."""
     p = make_project(client, owner, name=name, niche="global kids")
     pid = p["id"]
-    client.post("/api/connections", json={
+    r = client.post("/api/connections", json={
         "platform": "youtube", "account_name": "ch", "api_key": "k",
         "auth_method": "api"}, headers=owner)
+    cid = r.json()["id"]
+    if monkeypatch is not None:
+        import app.routers.resources as res
+        monkeypatch.setattr(res.httpx, "get",
+                            lambda url, params=None, headers=None, timeout=None:
+                            _FakeResp(200, {"items": [{"id": "dQw4w9WgXcQ"}]}))
+        client.post(f"/api/connections/{cid}/verify", headers=owner)
     client.post("/api/providers", json={
         "type": "openai", "name": "P", "api_key": "k"}, headers=owner)
     r = client.post("/api/bibles", json={"name": f"B-{name}", "kind": "character"}, headers=owner)
@@ -116,8 +138,8 @@ def test_tasks_and_revision_limit(client, owner):
     assert any("3x revisi" in m["body"] for m in r.json()["messages"])
 
 
-def test_scheduler_dry_run_run_retry_and_wib(client, owner):
-    pid = _ready_project(client, owner, "Sched Proj")
+def test_scheduler_dry_run_run_retry_and_wib(client, owner, monkeypatch):
+    pid = _ready_project(client, owner, "Sched Proj", monkeypatch)
     r = client.get(f"/api/projects/{pid}/schedules", headers=owner)
     sched = r.json()["schedules"][0]
     assert sched["wib"] == sched["time"]  # Asia/Jakarta == WIB

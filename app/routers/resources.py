@@ -1,12 +1,17 @@
 """Connections, Providers (+Router), Bibles, Templates, Skills & Tools."""
 import json
+import re
+import secrets
+import urllib.parse
 from datetime import datetime, timedelta
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from ..auth import CurrentAccount, mask_secret
+from ..config import settings
 from ..db import PLATFORMS, PROVIDER_TYPES, connect, now_iso, row_to_dict, utcnow
 from ..services import build_prompt, learn_rule, qc_check, router_pick
 
@@ -35,20 +40,34 @@ def _days_left(expires_at):
 def _conn_view(row: dict) -> dict:
     row = dict(row)
     row["api_key_masked"] = mask_secret(row.pop("api_key", None))
+    # Token OAuth tidak pernah dikirim ke frontend.
+    row.pop("access_token", None)
+    row.pop("refresh_token", None)
     row["days_left"] = _days_left(row.get("expires_at"))
-    row["health"] = (
-        "expiring" if row["days_left"] is not None and row["days_left"] <= 3
-        else ("expired" if row["days_left"] is not None and row["days_left"] < 0 else "ok")
-    )
+    # Health jujur (2 Des 2026): 'ok' hanya untuk status 'connected' yang
+    # terverifikasi; 'unverified' bukan rusak — hanya belum terbukti bisa dipakai.
+    status = row.get("status")
+    if status == "connected":
+        dl = row["days_left"]
+        row["health"] = ("expiring" if dl is not None and 0 <= dl <= 3
+                         else ("expired" if dl is not None and dl < 0 else "ok"))
+    elif status == "unverified":
+        row["health"] = "unverified"
+    elif status in ("error", "expired"):
+        row["health"] = "expired"
+    else:
+        row["health"] = "unknown"
     return row
 
 
 # ---------------------------------------------------------------- connections
 @router.get("/connections/platforms")
 def list_platforms(account: dict = CurrentAccount):
+    # Hitung HANYA yang statusnya 'connected' terverifikasi (2 Des 2026:
+    # angka palsu dari koneksi yang belum terverifikasi dihapus).
     with connect() as conn:
         counts = {r["platform"]: r["n"] for r in conn.execute(
-            "SELECT platform, COUNT(*) n FROM connections WHERE account_id = ? GROUP BY platform",
+            "SELECT platform, COUNT(*) n FROM connections WHERE account_id = ? AND status = 'connected' GROUP BY platform",
             (account["id"],)).fetchall()}
     return {"platforms": [
         {"key": key, "label": label, "connected": counts.get(key, 0),
@@ -75,39 +94,110 @@ class ConnectionIn(BaseModel):
 @router.post("/connections")
 def add_connection(body: ConnectionIn, account: dict = CurrentAccount):
     """Add account: (1) login in internal browser, or (2) write + submit API
-    (fields: account name + API)."""
+    (fields: account name + API). Status awal SELALU 'unverified' — 'connected'
+    hanya diberikan setelah verifikasi nyata (2 Des 2026: status palsu dihapus).
+    Tidak ada lagi tanggal kedaluwarsa 90 hari karangan."""
     if body.platform not in [p[0] for p in PLATFORMS]:
         raise HTTPException(status_code=400, detail="Platform tidak dikenal")
     if body.auth_method == "api" and not body.api_key:
         raise HTTPException(status_code=400, detail="API key wajib diisi untuk cara submit API")
-    expires = (utcnow() + timedelta(days=90)).isoformat()
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO connections (account_id, platform, account_name, api_key, auth_method, status, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 'connected', ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, 'unverified', NULL, ?)",
             (account["id"], body.platform, body.account_name, body.api_key,
-             body.auth_method, expires, now_iso()),
+             body.auth_method, now_iso()),
         )
         row = row_to_dict(conn.execute(
             "SELECT * FROM connections WHERE id = ?", (cur.lastrowid,)).fetchone())
     return _conn_view(row)
 
 
+YOUTUBE_PROBE_VIDEO_ID = "dQw4w9WgXcQ"  # video publik — hanya untuk cek validitas API key
+
+
+def _verify_connection(row: dict):
+    """Uji nyata apakah koneksi bisa dipakai.
+    Kembalikan (ok, detail, auth_failed). Platform tanpa probe otomatis
+    -> (False, penjelasan jujur, False) dan status TIDAK diubah."""
+    platform, method = row.get("platform"), row.get("auth_method")
+    try:
+        if platform == "youtube" and method == "oauth":
+            data = _youtube_get(row, "/channels", {"part": "snippet", "mine": "true"})
+            items = data.get("items") or []
+            if items:
+                title = (items[0].get("snippet") or {}).get("title") or ""
+                return True, f"Channel {title} terjangkau.", False
+            return False, "Channel tidak ditemukan.", True
+        if platform == "youtube" and method == "api" and row.get("api_key"):
+            resp = httpx.get(YOUTUBE_API_BASE + "/videos",
+                             params={"part": "id", "id": YOUTUBE_PROBE_VIDEO_ID,
+                                     "key": row["api_key"]},
+                             timeout=20)
+            if resp.status_code in (400, 401, 403):
+                return False, f"YouTube API menolak key (HTTP {resp.status_code}).", True
+            resp.raise_for_status()
+            return True, "API key YouTube valid.", False
+        if platform == "github" and method == "api" and row.get("api_key"):
+            resp = httpx.get("https://api.github.com/user",
+                             headers={"Authorization": f"Bearer {row['api_key']}",
+                                      "Accept": "application/vnd.github+json"},
+                             timeout=20)
+            if resp.status_code in (401, 403):
+                return False, f"GitHub menolak token (HTTP {resp.status_code}).", True
+            resp.raise_for_status()
+            login = resp.json().get("login") or ""
+            return True, f"Token GitHub valid (akun {login}).", False
+    except httpx.HTTPStatusError as e:
+        return False, f"Platform menjawab HTTP {e.response.status_code}.", \
+            e.response.status_code in (401, 403)
+    except Exception as e:
+        return False, f"Gagal menghubungi platform: {e}", False
+    return False, (f"Belum ada verifikasi otomatis untuk {platform} ({method}) — "
+                   "status tetap belum terverifikasi."), False
+
+
+@router.post("/connections/{conn_id}/verify")
+def verify_connection(conn_id: int, account: dict = CurrentAccount):
+    """Uji nyata koneksi; 'connected' hanya bila probe berhasil."""
+    row = _get_conn(conn_id, account)
+    ok, detail, auth_failed = _verify_connection(row)
+    with connect() as conn:
+        if ok:
+            conn.execute("UPDATE connections SET status = 'connected' WHERE id = ?", (conn_id,))
+            row["status"] = "connected"
+        elif auth_failed:
+            conn.execute("UPDATE connections SET status = 'error' WHERE id = ?", (conn_id,))
+            row["status"] = "error"
+    return {**_conn_view(row), "verified": ok, "detail": detail}
+
+
 @router.post("/connections/{conn_id}/reauth")
 def reauth_connection(conn_id: int, account: dict = CurrentAccount):
+    """Reauth: perbarui token (OAuth) lalu verifikasi nyata. TIDAK PERNAH
+    menandai 'connected' tanpa bukti (2 Des 2026)."""
+    row = _get_conn(conn_id, account)
+    if row.get("platform") == "youtube" and row.get("auth_method") == "oauth":
+        new = _youtube_refresh_tokens(row)
+        data = _youtube_get(new, "/channels", {"part": "snippet", "mine": "true"})
+        items = data.get("items") or []
+        if not items:
+            with connect() as conn:
+                conn.execute("UPDATE connections SET status = 'error' WHERE id = ?", (conn_id,))
+            raise HTTPException(status_code=400, detail="Channel tidak ditemukan setelah refresh.")
+        with connect() as conn:
+            conn.execute("UPDATE connections SET status = 'connected' WHERE id = ?", (conn_id,))
+        return {**_conn_view({**new, "status": "connected"}), "verified": True,
+                "detail": "Token diperbarui dan channel terjangkau."}
+    ok, detail, auth_failed = _verify_connection(row)
     with connect() as conn:
-        row = row_to_dict(conn.execute(
-            "SELECT * FROM connections WHERE id = ? AND account_id = ?",
-            (conn_id, account["id"])).fetchone())
-        if not row:
-            raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
-        expires = (utcnow() + timedelta(days=90)).isoformat()
-        conn.execute(
-            "UPDATE connections SET status = 'connected', expires_at = ? WHERE id = ?",
-            (expires, conn_id))
-        row["status"] = "connected"
-        row["expires_at"] = expires
-    return _conn_view(row)
+        if ok:
+            conn.execute("UPDATE connections SET status = 'connected' WHERE id = ?", (conn_id,))
+            row["status"] = "connected"
+        elif auth_failed:
+            conn.execute("UPDATE connections SET status = 'error' WHERE id = ?", (conn_id,))
+            row["status"] = "error"
+    return {**_conn_view(row), "verified": ok, "detail": detail}
 
 
 @router.delete("/connections/{conn_id}")
@@ -117,13 +207,296 @@ def delete_connection(conn_id: int, confirm: bool = False, account: dict = Curre
         return {"requires_double_confirm": True,
                 "message": "Hapus akun memerlukan konfirmasi ganda. Kirim lagi dengan confirm=true."}
     with connect() as conn:
-        row = conn.execute(
-            "SELECT id FROM connections WHERE id = ? AND account_id = ?",
-            (conn_id, account["id"])).fetchone()
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM connections WHERE id = ? AND account_id = ?",
+            (conn_id, account["id"])).fetchone())
         if not row:
             raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+        # Koneksi OAuth: cabut token di Google (best-effort, kegagalan diabaikan).
+        if row.get("auth_method") == "oauth" and row.get("refresh_token"):
+            try:
+                httpx.post("https://oauth2.googleapis.com/revoke",
+                           data={"token": row["refresh_token"]}, timeout=10)
+            except Exception:
+                pass
         conn.execute("DELETE FROM connections WHERE id = ?", (conn_id,))
     return {"deleted": conn_id}
+
+
+@router.get("/connections/{conn_id}/open")
+def open_connection(conn_id: int, account: dict = CurrentAccount):
+    """'Open account' button: open the platform in the internal browser."""
+    with connect() as conn:
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM connections WHERE id = ? AND account_id = ?",
+            (conn_id, account["id"])).fetchone())
+    if not row:
+        raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+    return {"platform": row["platform"], "account_name": row["account_name"],
+            "open_url": PLATFORM_URLS.get(row["platform"], ""),
+            "browser": "internal"}
+
+
+# ---------------------------------------------------------------- YouTube OAuth
+# Koneksi YouTube via Google OAuth (2 Des 2026, perintah akhi): hubungkan
+# sekali di menu Connection, token tersimpan per akun — nanti tinggal klik
+# Reauth bila kedaluwarsa. Memakai OAuth client Google yang sama dengan login
+# (GOOGLE_CLIENT_ID/SECRET), tapi redirect URI + scope berbeda.
+YOUTUBE_SCOPES = (
+    "openid email profile "
+    "https://www.googleapis.com/auth/youtube.readonly "
+    "https://www.googleapis.com/auth/youtube.upload"
+)
+YOUTUBE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
+
+
+def _youtube_redirect_uri() -> str:
+    return settings.app_url.rstrip("/") + "/api/connections/youtube/oauth/callback"
+
+
+def _get_conn(conn_id: int, account: dict) -> dict:
+    with connect() as conn:
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM connections WHERE id = ? AND account_id = ?",
+            (conn_id, account["id"])).fetchone())
+    if not row:
+        raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+    return row
+
+
+def _youtube_oauth_conn(row: dict) -> dict:
+    if row.get("platform") != "youtube" or row.get("auth_method") != "oauth":
+        raise HTTPException(status_code=400, detail="Koneksi ini bukan YouTube OAuth.")
+    return row
+
+
+def _youtube_refresh_tokens(row: dict) -> dict:
+    """Tukar refresh_token -> access_token baru; simpan ke DB."""
+    if not row.get("refresh_token"):
+        raise HTTPException(
+            status_code=400,
+            detail="Koneksi YouTube ini tidak punya refresh token — hubungkan ulang lewat tombol Hubungkan YouTube.")
+    try:
+        resp = httpx.post(YOUTUBE_TOKEN_URL, data={
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "refresh_token": row["refresh_token"],
+            "grant_type": "refresh_token",
+        }, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Refresh token YouTube gagal: {e}")
+    access = data.get("access_token")
+    if not access:
+        raise HTTPException(status_code=400, detail="Google tidak mengembalikan access token baru.")
+    expires_at = (utcnow() + timedelta(seconds=int(data.get("expires_in") or 3600))).isoformat()
+    with connect() as conn:
+        conn.execute("UPDATE connections SET access_token = ?, expires_at = ? WHERE id = ?",
+                     (access, expires_at, row["id"]))
+    return {**row, "access_token": access, "expires_at": expires_at}
+
+
+def _youtube_valid_row(row: dict) -> dict:
+    """Access token masih berlaku? Bila tinggal <5 menit, refresh dulu."""
+    exp = row.get("expires_at")
+    try:
+        left = (datetime.fromisoformat(exp) - utcnow()).total_seconds() if exp else 0
+    except Exception:
+        left = 0
+    if left < 300:
+        return _youtube_refresh_tokens(row)
+    return row
+
+
+def _youtube_get(row: dict, path: str, params: dict) -> dict:
+    """GET ke YouTube Data API v3 dengan token yang masih berlaku."""
+    row = _youtube_valid_row(row)
+    try:
+        resp = httpx.get(YOUTUBE_API_BASE + path, params=params,
+                         headers={"Authorization": f"Bearer {row['access_token']}"},
+                         timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=400, detail=f"YouTube API menjawab HTTP {e.response.status_code}")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Gagal menghubungi YouTube API: {e}")
+
+
+def _extract_video_id(text: str):
+    """Terima ID mentah, URL watch, youtu.be, atau /shorts/."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    for pat in (r"[?&]v=([A-Za-z0-9_-]{11})", r"youtu\.be/([A-Za-z0-9_-]{11})",
+                r"/shorts/([A-Za-z0-9_-]{11})"):
+        m = re.search(pat, text)
+        if m:
+            return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
+        return text
+    return None
+
+
+@router.get("/connections/youtube/oauth/start")
+def youtube_oauth_start(account: dict = CurrentAccount):
+    """Langkah 1: kembalikan URL persetujuan Google (state terikat ke akun)."""
+    if not settings.oauth_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Google OAuth belum dikonfigurasi — atur GOOGLE_CLIENT_ID dan GOOGLE_CLIENT_SECRET di server.")
+    state = secrets.token_urlsafe(32)
+    with connect() as conn:
+        conn.execute("DELETE FROM oauth_states WHERE account_id = ? AND platform = 'youtube'",
+                     (account["id"],))
+        conn.execute(
+            "INSERT INTO oauth_states (state, account_id, platform, created_at) VALUES (?, ?, 'youtube', ?)",
+            (state, account["id"], now_iso()))
+    params = {
+        "client_id": settings.google_client_id,
+        "redirect_uri": _youtube_redirect_uri(),
+        "response_type": "code",
+        "scope": YOUTUBE_SCOPES,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+    }
+    return {"auth_url": "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)}
+
+
+@router.get("/connections/youtube/oauth/callback")
+def youtube_oauth_callback(code: str = None, state: str = None, error: str = None):
+    """Langkah 2 (tanpa auth — Google yang me-redirect browser): tukar code
+    -> token, ambil info channel, simpan koneksi, redirect ke aplikasi."""
+    base = settings.app_url.rstrip("/")
+
+    def fail(reason: str):
+        return RedirectResponse(base + "/?youtube=error&reason=" + urllib.parse.quote(reason),
+                                status_code=302)
+
+    if error:
+        return fail("akses_ditolak")
+    if not code or not state:
+        return fail("parameter_tidak_lengkap")
+    with connect() as conn:
+        st = row_to_dict(conn.execute(
+            "SELECT * FROM oauth_states WHERE state = ? AND platform = 'youtube'",
+            (state,)).fetchone())
+        if not st:
+            return fail("state_tidak_valid")
+        conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+    try:
+        age = (utcnow() - datetime.fromisoformat(st["created_at"])).total_seconds()
+    except Exception:
+        age = 99999
+    if age > 900:
+        return fail("state_kedaluwarsa")
+    try:
+        resp = httpx.post(YOUTUBE_TOKEN_URL, data={
+            "code": code,
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "redirect_uri": _youtube_redirect_uri(),
+            "grant_type": "authorization_code",
+        }, timeout=20)
+        resp.raise_for_status()
+        tok = resp.json()
+        access, refresh = tok.get("access_token"), tok.get("refresh_token")
+        if not access:
+            return fail("token_kosong")
+        ch = httpx.get(YOUTUBE_API_BASE + "/channels",
+                       params={"part": "snippet", "mine": "true"},
+                       headers={"Authorization": f"Bearer {access}"}, timeout=20)
+        ch.raise_for_status()
+        items = ch.json().get("items") or []
+        if not items:
+            return fail("channel_tidak_ditemukan")
+        channel = items[0]
+        channel_id = channel["id"]
+        channel_title = (channel.get("snippet") or {}).get("title") or channel_id
+    except Exception:
+        return fail("oauth_gagal")
+    expires_at = (utcnow() + timedelta(seconds=int(tok.get("expires_in") or 3600))).isoformat()
+    with connect() as conn:
+        existing = row_to_dict(conn.execute(
+            "SELECT id, refresh_token FROM connections WHERE account_id = ? AND platform = 'youtube' "
+            "AND auth_method = 'oauth'", (st["account_id"],)).fetchone())
+        refresh = refresh or (existing or {}).get("refresh_token")
+        if existing:
+            conn.execute(
+                "UPDATE connections SET account_name = ?, access_token = ?, refresh_token = ?, "
+                "external_id = ?, external_name = ?, scopes = ?, status = 'connected', expires_at = ? WHERE id = ?",
+                (channel_title, access, refresh, channel_id, channel_title,
+                 YOUTUBE_SCOPES, expires_at, existing["id"]))
+        else:
+            conn.execute(
+                "INSERT INTO connections (account_id, platform, account_name, api_key, auth_method, status, "
+                "expires_at, created_at, access_token, refresh_token, external_id, external_name, scopes) "
+                "VALUES (?, 'youtube', ?, NULL, 'oauth', 'connected', ?, ?, ?, ?, ?, ?, ?)",
+                (st["account_id"], channel_title, expires_at, now_iso(), access, refresh,
+                 channel_id, channel_title, YOUTUBE_SCOPES))
+    return RedirectResponse(base + "/?youtube=connected", status_code=302)
+
+
+@router.post("/connections/{conn_id}/youtube/refresh")
+def youtube_refresh(conn_id: int, account: dict = CurrentAccount):
+    """Reauth YouTube: perbarui access token + pastikan channel terjangkau.
+    'connected' hanya bila keduanya berhasil."""
+    row = _youtube_oauth_conn(_get_conn(conn_id, account))
+    new = _youtube_refresh_tokens(row)
+    data = _youtube_get(new, "/channels", {"part": "snippet", "mine": "true"})
+    items = data.get("items") or []
+    if not items:
+        with connect() as conn:
+            conn.execute("UPDATE connections SET status = 'error' WHERE id = ?", (conn_id,))
+        raise HTTPException(status_code=400, detail="Channel tidak ditemukan setelah refresh.")
+    with connect() as conn:
+        conn.execute("UPDATE connections SET status = 'connected' WHERE id = ?", (conn_id,))
+    title = (items[0].get("snippet") or {}).get("title")
+    return {"refreshed": True, "verified": True, "channel": title, "expires_at": new["expires_at"]}
+
+
+@router.get("/connections/{conn_id}/youtube/channel")
+def youtube_channel(conn_id: int, account: dict = CurrentAccount):
+    """Info channel YouTube yang terhubung (judul, subscriber, jumlah video)."""
+    row = _youtube_oauth_conn(_get_conn(conn_id, account))
+    data = _youtube_get(row, "/channels", {"part": "snippet,statistics", "mine": "true"})
+    items = data.get("items") or []
+    if not items:
+        raise HTTPException(status_code=400, detail="Channel tidak ditemukan.")
+    ch = items[0]
+    sn, st = ch.get("snippet") or {}, ch.get("statistics") or {}
+    return {"channel_id": ch["id"], "title": sn.get("title"),
+            "subscribers": st.get("subscriberCount"), "videos": st.get("videoCount")}
+
+
+@router.get("/connections/youtube/check-video")
+def youtube_check_video(video: str, account: dict = CurrentAccount):
+    """Cek status publish sebuah video (ID atau URL): judul + publik/tidak publik/pribadi."""
+    vid = _extract_video_id(video)
+    if not vid:
+        raise HTTPException(status_code=400, detail="ID atau URL video YouTube tidak dikenali.")
+    with connect() as conn:
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM connections WHERE account_id = ? AND platform = 'youtube' "
+            "AND auth_method = 'oauth' AND status = 'connected' ORDER BY id DESC LIMIT 1",
+            (account["id"],)).fetchone())
+    if not row:
+        raise HTTPException(status_code=404, detail="Belum ada koneksi YouTube OAuth yang terhubung.")
+    data = _youtube_get(row, "/videos", {"part": "snippet,status", "id": vid})
+    items = data.get("items") or []
+    if not items:
+        return {"video_id": vid, "found": False}
+    v = items[0]
+    sn, st = v.get("snippet") or {}, v.get("status") or {}
+    return {"video_id": vid, "found": True, "title": sn.get("title"),
+            "channel_title": sn.get("channelTitle"),
+            "privacy_status": st.get("privacyStatus"),
+            "published_at": sn.get("publishedAt"),
+            "upload_status": st.get("uploadStatus")}
 
 
 @router.get("/connections/{conn_id}/open")
