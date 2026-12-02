@@ -873,6 +873,7 @@ async function pageProvider(page) {
     "<td class=\"mono\">" + esc(p.api_key_masked || "—") + "</td><td>" + esc(p.auth_type || "—") + "</td>" +
     "<td>" + esc((p.models || []).map(m => typeof m === "string" ? m : m.model).join(", ") || "—") + "</td>" +
     '<td class="row"><button class="btn ghost sm" data-models="' + esc(p.id) + '" data-pname="' + esc(p.name) + '">Models</button>' +
+    '<button class="btn ghost sm" data-edit-prov="' + esc(p.id) + '" data-pname="' + esc(p.name) + '" data-ptype="' + esc(p.type) + '" data-purl="' + esc(p.base_url || "") + '" data-pauth="' + esc(p.auth_type || "") + '">Edit</button>' +
     '<button class="btn ghost sm" style="color:var(--red)" data-del-prov="' + esc(p.id) + '">Delete</button></td></tr>').join("");
   const typeOptions = (types.types || []).map(t => '<option value="' + esc(t.type) + '">' + esc(t.label || t.type) + "</option>").join("");
   page.innerHTML =
@@ -912,6 +913,25 @@ async function pageProvider(page) {
     } catch (e) { apiErrorToast(e); }
   };
   $("#rt-auto", page).onclick = (e) => e.currentTarget.classList.toggle("on");
+  $$("[data-edit-prov]", page).forEach(b => b.onclick = () => {
+    const box = $("#prov-models", page);
+    box.innerHTML = '<h3>Edit Provider — ' + esc(b.dataset.pname) + '</h3>' +
+      '<div class="form-grid"><div class="field"><label>Name</label><input id="ep-name" value="' + esc(b.dataset.pname) + '"></div>' +
+      '<div class="field"><label>Base URL</label><input id="ep-url" value="' + esc(b.dataset.purl) + '"></div></div>' +
+      '<div class="form-grid"><div class="field"><label>API Key</label><input id="ep-key" type="password" placeholder="kosongkan bila tidak berubah"></div>' +
+      '<div class="field"><label>Auth Type</label><input id="ep-auth" value="' + esc(b.dataset.pauth || "api_key") + '"></div></div>' +
+      '<div class="row mt12"><button class="btn" id="ep-save">Save</button><button class="btn ghost" id="ep-cancel">Cancel</button></div><div id="ep-msg" class="mt8"></div>';
+    $("#ep-cancel", box).onclick = () => { box.innerHTML = ""; };
+    $("#ep-save", box).onclick = async () => {
+      const name = $("#ep-name", box).value.trim();
+      if (!name) { $("#ep-msg", box).textContent = "Isi nama provider."; return; }
+      const body = { type: b.dataset.ptype, name: name, base_url: $("#ep-url", box).value.trim(), auth_type: $("#ep-auth", box).value.trim() || "api_key" };
+      const key = $("#ep-key", box).value.trim();
+      if (key) body.api_key = key;
+      try { await apiPut("/api/providers/" + encodeURIComponent(b.dataset.editProv), body); toast("Provider diperbarui.", "ok"); renderPage(); }
+      catch (e) { $("#ep-msg", box).textContent = e.message; }
+    };
+  });
   $$("[data-del-prov]", page).forEach(b => b.onclick = async () => {
     const ok = await confirmDialog("Delete Provider", "Hapus provider ini?", "Yes, delete");
     if (!ok) return;

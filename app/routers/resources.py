@@ -224,16 +224,21 @@ def add_provider(body: ProviderIn, account: dict = CurrentAccount):
 
 @router.put("/providers/{provider_id}")
 def update_provider(provider_id: int, body: ProviderIn, account: dict = CurrentAccount):
+    """Edit provider. Blank api_key keeps the stored key; blank base_url
+    keeps the stored URL (it is NOT reset to the type default)."""
     with connect() as conn:
-        row = conn.execute(
-            "SELECT id FROM providers WHERE id = ? AND account_id = ?",
-            (provider_id, account["id"])).fetchone()
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM providers WHERE id = ? AND account_id = ?",
+            (provider_id, account["id"])).fetchone())
         if not row:
             raise HTTPException(status_code=404, detail="Provider tidak ditemukan")
+        base_url = (body.base_url or row["base_url"]
+                    or PROVIDER_TYPES[body.type]["base_url"]).rstrip("/")
+        api_key = body.api_key if body.api_key else row["api_key"]
         conn.execute(
             "UPDATE providers SET name = ?, base_url = ?, api_key = ?, auth_type = ? WHERE id = ?",
-            (body.name, (body.base_url or PROVIDER_TYPES[body.type]["base_url"]).rstrip("/"),
-             body.api_key, body.auth_type, provider_id))
+            (body.name or row["name"], base_url, api_key,
+             body.auth_type or row["auth_type"], provider_id))
     return {"updated": provider_id}
 
 
