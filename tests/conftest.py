@@ -9,6 +9,9 @@ os.environ["HAFIZTECH_DB"] = os.path.join(
     os.path.dirname(__file__), "test-hafiztech.db")
 os.environ["ALLOW_DEV_CODE"] = "true"
 os.environ["OWNER_EMAIL"] = ""
+# Loop leader latar dimatikan di tes — putaran loop diuji langsung lewat
+# tick_all_automation(), bukan lewat loop tak berujung.
+os.environ["HAFIZTECH_LEADER_LOOP"] = "0"
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 

@@ -12,7 +12,14 @@ from pydantic import BaseModel
 
 from ..auth import CurrentAccount
 from ..db import connect, now_iso, row_to_dict
-from ..services import active_rules, assigned_bibles, project_memory, router_pick
+from ..services import (
+    active_rules,
+    assigned_bibles,
+    leader_knowledge_snapshot,
+    merged_leader_rules,
+    project_memory,
+    router_pick,
+)
 
 router = APIRouter(prefix="/api", tags=["prompts"])
 
@@ -45,7 +52,21 @@ def list_chatrooms(account: dict = CurrentAccount, include_archived: bool = Fals
             q += " AND archived = 0"
         q += " ORDER BY pinned DESC, id DESC"
         rows = [dict(r) for r in conn.execute(q, (account["id"],)).fetchall()]
-    return {"chatrooms": [_chatroom_view(r) for r in rows]}
+        # unread_leader: pesan leader (role 'assistant') yang belum dibaca
+        # di room itu. Room yang di-archive TIDAK dihitung — total hanya
+        # dari room yang tidak di-archive.
+        unread_total = 0
+        for r in rows:
+            n = 0
+            if not r["archived"]:
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM chat_messages WHERE chatroom_id = ? "
+                    "AND role = 'assistant' AND read_at IS NULL",
+                    (r["id"],)).fetchone()[0]
+                unread_total += n
+            r["unread_leader"] = n
+    return {"chatrooms": [_chatroom_view(r) for r in rows],
+            "unread_total": unread_total}
 
 
 class ChatroomIn(BaseModel):
@@ -149,6 +170,21 @@ def _leader_system_prompt(conn, room: dict) -> str:
         "langkahnya atau arahkan ke menu yang tepat — jangan berpura-pura sudah "
         "mengerjakannya.")
     parts.append(NO_BROWSER_RULE)
+    # JANGAN mengarang nama owner: accounts tidak punya kolom nama tampilan,
+    # dan aplikasi ini multiuser — jadi leader tidak boleh memanggil owner
+    # dengan nama orang apa pun (pernah muncul halusinasi "Seti").
+    # Aturan kejujuran laporan: hanya nyatakan fakta yang ada di
+    # 'KEADAAN PROJECT SAAT INI' / data di atas. Bila datanya tidak ada,
+    # katakan "tidak ada data" / "belum tercatat" — jangan menebak, jangan
+    # mengarang status. Jangan mengaku koneksi terhubung bila datanya bilang
+    # belum terverifikasi; jangan mengaku video sudah jadi bila hanya
+    # prompt-nya yang siap.
+    parts.append(
+        "Jangan pernah memanggil owner dengan nama orang — kamu tidak tahu "
+        "nama owner. Sapa secukupnya tanpa nama. HANYA nyatakan fakta yang "
+        "ada di 'KEADAAN PROJECT SAAT INI' di bawah / data project. Bila "
+        "datanya tidak ada, katakan 'tidak ada data' atau 'belum tercatat' — "
+        "jangan menebak, jangan mengarang status.")
     if project and project.get("description"):
         parts.append(f"Deskripsi project: {project['description']}")
     if project and project.get("niche"):
@@ -163,10 +199,57 @@ def _leader_system_prompt(conn, room: dict) -> str:
             break
     if rules:
         parts.append("ATURAN PROJECT (bible — harus dipatuhi saat generate):\n" + "\n".join(rules))
+    lrules = merged_leader_rules(conn, room["account_id"], room["project_id"])
+    if lrules:
+        parts.append("ATURAN LEADER (berlaku setiap saat):\n" + "\n".join(f"- {r}" for r in lrules))
+    parts.append("KEADAAN PROJECT SAAT INI (data live — jangan mengarang):\n"
+                 + leader_knowledge_snapshot(conn, room["project_id"], room["account_id"]))
     memories = [f"- {m['content']}" for m in project_memory(conn, room["project_id"], limit=20)]
     if memories:
         parts.append("MEMORY PROJECT (fakta/contoh dari owner):\n" + "\n".join(memories))
     return "\n\n".join(parts)
+
+
+def _dedupe_reply(content: str):
+    """Buang pengulangan degenerate dari balasan model (loop kalimat).
+
+    (a) Paragraf (dipisah baris kosong) yang sudah muncul dibuang — hanya
+    kemunculan pertama dipertahankan. (b) Baris (normalisasi strip+lowercase,
+    panjang > 20 karakter) yang muncul lebih dari 2x: kemunculan berikutnya
+    dibuang. (c) Sisa kosong, atau sisa < 20 karakter SETELAH ada pengulangan
+    yang dibuang, dianggap degenerate -> None. Balasan pendek yang TIDAK
+    mengandung pengulangan (mis. "Baik, saya bantu.") BUKAN loop — ia lolos
+    apa adanya.
+    """
+    text = (content or "").strip()
+    if not text:
+        return None
+    dropped = False
+    seen_paras = set()
+    kept_paras = []
+    for p in text.split("\n\n"):
+        key = p.strip().lower()
+        if key and key in seen_paras:
+            dropped = True
+            continue
+        seen_paras.add(key)
+        kept_paras.append(p)
+    counts: dict = {}
+    out_lines = []
+    for line in "\n\n".join(kept_paras).split("\n"):
+        key = line.strip().lower()
+        if len(key) > 20:
+            counts[key] = counts.get(key, 0) + 1
+            if counts[key] > 2:
+                dropped = True
+                continue
+        out_lines.append(line)
+    text = "\n".join(out_lines).strip()
+    if not text:
+        return None
+    if len(text) < 20 and dropped:
+        return None
+    return text
 
 
 def _leader_model_reply(account_id: int, room: dict, text: str):
@@ -194,21 +277,34 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
     base_url = (prov.get("base_url") or model.get("base_url") or "").rstrip("/")
     messages = [{"role": "system", "content": system}]
     for h in history:
+        # Hygiene history: potong tiap body jadi maks 600 karakter supaya
+        # pesan loop yang sudah tersimpan di DB tidak mendominasi prompt
+        # balasan berikutnya (loop itu menular lewat history).
         messages.append({"role": "assistant" if h["role"] == "assistant" else "user",
-                         "content": h["body"]})
+                         "content": (h["body"] or "")[:600]})
+    payload = {"model": model["model"], "messages": messages, "temperature": 0.7,
+               "max_tokens": 800, "frequency_penalty": 0.6, "presence_penalty": 0.3}
+    headers = {"Authorization": f"Bearer {prov['api_key']}"}
     try:
-        resp = httpx.post(
-            base_url + "/chat/completions",
-            headers={"Authorization": f"Bearer {prov['api_key']}"},
-            json={"model": model["model"], "messages": messages, "temperature": 0.7},
-            timeout=90)
+        resp = httpx.post(base_url + "/chat/completions", headers=headers,
+                          json=payload, timeout=90)
+        if resp.status_code == 400:
+            # Sebagian gateway menolak penalty params — coba sekali lagi
+            # tanpa itu (tetap dengan max_tokens).
+            payload = {"model": model["model"], "messages": messages,
+                       "temperature": 0.7, "max_tokens": 800}
+            resp = httpx.post(base_url + "/chat/completions", headers=headers,
+                              json=payload, timeout=90)
         if resp.status_code != 200:
             return None, f"provider menjawab HTTP {resp.status_code}"
         content = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         content = content.strip()
         if not content:
             return None, "provider mengembalikan jawaban kosong"
-        return content[:4000], None
+        deduped = _dedupe_reply(content)
+        if deduped is None:
+            return None, "jawaban model berulang — dibuang"
+        return deduped[:4000], None
     except Exception as e:
         return None, f"gagal menghubungi provider: {str(e)[:120]}"
 
@@ -243,6 +339,14 @@ def send_chat_message(chatroom_id: int, body: MessageIn, account: dict = Current
             "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at) "
             "VALUES (?, ?, 'user', ?, ?)",
             (chatroom_id, account["id"], text, now_iso()))
+        # Jawaban owner menghapus badge lama: semua pesan assistant yang
+        # masih unread di room ini ditandai read — SEBELUM balasan leader
+        # dibuat (balasan baru itu sendiri tetap unread, read_at NULL).
+        # Yang menghapus badge adalah JAWABAN, bukan sekadar membuka room.
+        conn.execute(
+            "UPDATE chat_messages SET read_at = ? WHERE chatroom_id = ? "
+            "AND role = 'assistant' AND read_at IS NULL",
+            (now_iso(), chatroom_id))
     room = dict(room)
 
     def reply_with(reply: str, **extra):
@@ -298,7 +402,8 @@ def send_chat_message(chatroom_id: int, body: MessageIn, account: dict = Current
         project = create_project_record(account["id"], name)
         return reply_with(
             f"Project '{name}' dibuat (id {project['id']}). Leader otomatis aktif dan "
-            f"chatroom project '{name}' sudah dibuka — leader akan bertanya apa yang belum jelas.",
+            f"chatroom project '{name}' sudah dibuka — leader sudah menilai keadaan "
+            "project dan menulis apa yang kurang dan apa yang dikerjakan berikutnya.",
             project_id=project["id"])
 
     # Duplicate a bible via chatroom.
@@ -418,23 +523,82 @@ def inbox(account: dict = CurrentAccount):
 @router.post("/inbox/{message_id}/read")
 def inbox_read(message_id: int, account: dict = CurrentAccount):
     with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM inbox_messages WHERE id = ? AND account_id = ?",
+            (message_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
         conn.execute(
             "UPDATE inbox_messages SET read_at = ? WHERE id = ? AND account_id = ?",
             (now_iso(), message_id, account["id"]))
     return {"read": message_id}
 
 
+@router.post("/inbox/{message_id}/unread")
+def inbox_unread(message_id: int, account: dict = CurrentAccount):
+    """Tandai belum dibaca lagi (read_at kembali NULL)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM inbox_messages WHERE id = ? AND account_id = ?",
+            (message_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
+        conn.execute(
+            "UPDATE inbox_messages SET read_at = NULL WHERE id = ? AND account_id = ?",
+            (message_id, account["id"]))
+    return {"unread": message_id}
+
+
 @router.get("/inbox/owner-messages")
 def owner_messages_for_me(account: dict = CurrentAccount):
-    """Messages the owner sent to this user: highlight + popup until 'sudah'."""
+    """Messages the owner sent to this user: highlight + popup until 'sudah'.
+
+    Bentuk respons (diperbaiki 3 Des 2026, tambahan 9): tiap baris membawa
+    `acked` (boolean dari acked_at) dan `pending_popup` berisi daftar ID
+    (integer) pesan yang belum di-ack — BUKAN dict baris. Frontend memakai
+    pending_popup.includes(m.id) untuk popup, jadi bentuk ini wajib ID.
+    """
     with connect() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT om.*, a.email AS from_email FROM owner_messages om "
             "JOIN accounts a ON a.id = om.from_account_id "
             "WHERE om.to_account_id = ? ORDER BY om.id DESC LIMIT 20",
             (account["id"],)).fetchall()]
-        pending = [r for r in rows if not r["acked_at"]]
+        for r in rows:
+            r["acked"] = bool(r.get("acked_at"))
+        pending = [r["id"] for r in rows if not r["acked_at"]]
     return {"messages": rows, "pending_popup": pending}
+
+
+@router.post("/inbox/owner-messages/{message_id}/read")
+def owner_message_read(message_id: int, account: dict = CurrentAccount):
+    """Tandai owner message sudah dibaca. Terpisah dari ack: read TIDAK
+    meng-ack (popup tetap muncul sampai 'Sudah' ditekan)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM owner_messages WHERE id = ? AND to_account_id = ?",
+            (message_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
+        conn.execute(
+            "UPDATE owner_messages SET read_at = ? WHERE id = ? AND to_account_id = ?",
+            (now_iso(), message_id, account["id"]))
+    return {"read": message_id}
+
+
+@router.post("/inbox/owner-messages/{message_id}/unread")
+def owner_message_unread(message_id: int, account: dict = CurrentAccount):
+    """Tandai owner message belum dibaca lagi (read_at kembali NULL)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM owner_messages WHERE id = ? AND to_account_id = ?",
+            (message_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
+        conn.execute(
+            "UPDATE owner_messages SET read_at = NULL WHERE id = ? AND to_account_id = ?",
+            (message_id, account["id"]))
+    return {"unread": message_id}
 
 
 @router.post("/inbox/owner-messages/{message_id}/ack")

@@ -16,11 +16,14 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/auth/oauth/google/callback?code=` → `{token, account}`
 
 ## Owner Space — `/api/owner` (owner only)
-- `GET /api/owner/overview` → `{total_projects, active_agents, tasks_completed, scheduled_jobs, unread_messages, total_views, total_likes, total_posts, projects:[{id,name,status,automation_enabled,progress,missing,updated_at}], recent_posts}`
-- `GET /api/owner/action-center` → `{items:[{id,title,why,project_id,risk,steps,deadline,verify_method,status,source}]}` (computed + stored)
-- `POST /api/owner/action-center` `{title,why?,project_id?,risk?,steps?,deadline?,verify_method?}` → `{id,status}`
-- `POST /api/owner/action-center/{id}/complete` → `{id,status: verified|needs_attention,message}` (auto-retest)
-- `POST /api/owner/action-center/{id}/resolve` (computed items, id like `conn-3`) → `{id,verified,status}`
+- `GET /api/owner/overview` → `{total_projects, active_agents, tasks_completed, scheduled_jobs, unread_messages, total_views, total_likes, total_posts, projects:[{id,name,status,automation_enabled,progress,missing,updated_at,readiness_score,ready}], recent_posts}`
+- `GET /api/owner/action-center` → `{items:[{id,title,why,project_id,risk,steps,deadline,verify_method,status,source}], verified:[...]}` (items = hanya open/needs_attention; stored yang sudah verified ada di key `verified`)
+- `POST /api/owner/action-center` `{title,why?,project_id?,risk?,steps?,deadline?,verify_method?,verify_ref?}` → `{id,status}` (verify_ref = ID koneksi/jadwal/bible/provider untuk verifikasi; wajib bila method butuh ref)
+- `POST /api/owner/action-center/{id}/complete` → `{id,status: verified|needs_attention,message}` (auto-retest; memakai verify_ref — ref salah/kosong → needs_attention; verifikasi koneksi memeriksa connected DAN tidak kedaluwarsa)
+- `POST /api/owner/action-center/{id}/resolve` (computed items, id like `conn-3`) → `{id,verified,status}` (SEMUA id terhitung conn-/sched-/conflict-/prov- ke sini; conn- OAuth kedaluwarsa dicoba refresh dulu)
+- `DELETE /api/owner/action-center/{id}` (stored saja) → `{id,status:cancelled}` (computed tidak bisa dihapus — perbaiki kondisi penyebabnya)
+- `GET /api/owner/leader-rules` → `{rules}` (aturan leader akun; default bila belum disimpan)
+- `POST /api/owner/leader-rules` `{rules:[...]}` → `{rules}`
 - `GET /api/owner/onboarding` → `{steps:[{step,label,hint,done,manual}],done,total}`
 - `POST /api/owner/onboarding/{step}/done` → `{step,done,manual}`
 - `GET /api/owner/global-toggle` → `{automation_global}`
@@ -36,9 +39,9 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/owner/system-changes` → `{system_changes}` (root chatroom log)
 
 ## Connections — `/api/connections`
-- `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar). `connected` = HANYA yang statusnya `connected` terverifikasi (2 Des 2026).
+- `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url,methods}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar). `connected` = HANYA yang statusnya `connected` terverifikasi (2 Des 2026). `methods` = metode koneksi terverifikasi: youtube `["cookie","oauth","api"]`, github `["api"]`, lainnya `[]` (belum ada probe verifikasi yang bekerja — 3 Des 2026).
 - `GET /api/connections` → `{connections:[{id,platform,account_name,api_key_masked,auth_method,status,expires_at,days_left,health}]}` (token OAuth tidak pernah dikirim)
-- `POST /api/connections` `{platform,account_name,api_key?,cookie?,auth_method:api|browser|cookie}` → connection, status awal SELALU `unverified`, `expires_at` NULL (2 Des 2026: tidak ada lagi `connected` + 90 hari karangan)
+- `POST /api/connections` `{platform,account_name,api_key?,cookie?,auth_method:api|browser|cookie}` → connection, status awal SELALU `unverified`, `expires_at` NULL (2 Des 2026: tidak ada lagi `connected` + 90 hari karangan). 400 `"Metode X belum tersedia untuk platform Y"` bila auth_method tidak ada di `methods` platform itu (3 Des 2026).
 - `POST /api/connections/{id}/verify` → `{verified,detail,...connection}` — probe nyata (YouTube OAuth: channel; YouTube API key: video publik; YouTube Cookie: halaman utama, `isLoggedIn`; GitHub: /user). `connected` hanya bila probe berhasil; gagal auth → status `error`; tanpa probe → tetap `unverified` + penjelasan jujur
 - `POST /api/connections/{id}/reauth` → verifikasi ulang nyata (YouTube OAuth: refresh token + cek channel). TIDAK PERNAH menandai `connected` tanpa bukti.
 - `DELETE /api/connections/{id}?confirm=true` → `{deleted}` (confirm=false → `{requires_double_confirm:true}`; koneksi OAuth ikut dicabut tokennya di Google, best-effort)
@@ -116,6 +119,13 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/projects/{id}/agents` → `{agents:[{id,name,role,jobdesk,status,last_worked_at}]}`
 - `PUT /api/projects/{id}/agents/{agent_id}` `{jobdesk}` → `{updated}`
 - `GET /api/projects/{id}/leader` → leader agent (+`working`)
+- `POST /api/projects/{id}/leader/tick` → `{project_id,checked,tasks_created,tasks_assigned,tasks_executed,failed_executions,schedules_run,schedules_skipped,escalated,needs_attention,summary}` atau `{skipped:"tick already running"}` (lease 10 mnt). Boleh dipanggil manual walau otomatisasi OFF — tick menghormati toggle untuk menjalankan jadwal. Hitungan berasal dari eksekusi nyata di tick itu (3 Des 2026, tambahan 10).
+- `GET /api/projects/{id}/leader/rules` → `{rules}` (aturan leader project)
+- `POST /api/projects/{id}/leader/rules` `{rules:[...]}` → `{rules}`
+- `GET /api/projects/{id}/readiness` → `{project_id,score,ready,open_actions,stuck_tasks,checklist_gaps,checked_at}` (dihitung LIVE dari state nyata)
+- `GET /api/projects/{id}/connections` → `{connections:[{..._conn_view,linked}]}` (koneksi akun + flag tertaut ke project ini)
+- `POST /api/projects/{id}/connections/{conn_id}` → `{linked}` (idempotent)
+- `DELETE /api/projects/{id}/connections/{conn_id}` → `{unlinked}` (lepas tautan saja)
 - `POST /api/projects/{id}/leader/decide-agents` → `{agents_created}`
 - `POST /api/projects/{id}/leader/check` → `{project_id,findings,proposals}`
 - `POST /api/projects/{id}/leader/working` `{working,task?}` → `{working,task}`
@@ -125,12 +135,12 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/projects/{id}/leader/proposals` → `{proposals}`
 - `POST /api/projects/{id}/leader/proposals/{id}/decide` `{approve}` → `{id,status}`
 - `POST /api/projects/{id}/leader/execute` `{action,detail?}` → `{executed}` or `{needs_approval,approval_id}` for forbidden/limited actions
-- `GET /api/projects/{id}/tasks` → `{tasks}`
-- `POST /api/projects/{id}/tasks` `{title,kind?}` → `{id,title,status}`
-- `PUT /api/projects/{id}/tasks/{id}` `{status:pending|running|done|failed|needs_owner}` → `{updated,status}`
-- `POST /api/projects/{id}/tasks/{id}/revise` → `{task_id,revision,status}` (≥3 → needs_owner + urgent inbox)
-- `GET /api/projects/{id}/schedules` → `{schedules:[{id,name,time,timezone,task,enabled,dry_run_done,retry_count,last_run_at,last_status,wib,wib_label}]}`
-- `POST /api/projects/{id}/schedules` `{name,time:HH:MM,timezone?,task?}` → schedule + WIB
+- `GET /api/projects/{id}/tasks` → `{tasks}` (tiap task membawa `agent_name` bila ter-assign)
+- `POST /api/projects/{id}/tasks` `{title,kind?,agent_id?}` → `{id,title,status}` (tanpa agent_id: auto-assign menurut kind)
+- `PUT /api/projects/{id}/tasks/{id}` `{status:pending|running|done|failed|needs_owner}` → `{updated,status}` (running → agen working; done/failed → agen idle + last_worked_at)
+- `POST /api/projects/{id}/tasks/{id}/revise` → `{task_id,revision,status}` (≥3 → needs_owner + urgent inbox menyebut nama task, alasan gagal terakhir, dan jumlah revisi)
+- `GET /api/projects/{id}/schedules` → `{schedules:[{id,name,time,timezone,days,task,enabled,dry_run_done,retry_count,last_run_at,last_status,wib,wib_label}]}` (`days` = mis. `"Tue,Thu,Sat"`; kosong = setiap hari)
+- `POST /api/projects/{id}/schedules` `{name,time:HH:MM,timezone?,days?,task?}` → schedule + WIB (days hanya Mon/Tue/Wed/Thu/Fri/Sat/Sun)
 - `PUT /api/projects/{id}/schedules/{id}` → `{updated,...wib}`
 - `DELETE /api/projects/{id}/schedules/{id}` → `{deleted}`
 - `POST /api/projects/{id}/schedules/{id}/toggle` `{enabled}` → `{schedule_id,enabled}`
@@ -153,6 +163,9 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/projects/{id}/calendar` → `{calendar}`
 - `POST /api/projects/{id}/calendar` `{date,title,kind?,status?}` → `{id}`
 - `DELETE /api/projects/{id}/calendar/{id}` → `{deleted}`
+- `GET /api/projects/{id}/calendar-view?from=YYYY-MM-DD&to=YYYY-MM-DD` → `{from,to,marks:[{date,kind,title,note,source,id?}],summary:{kind:jumlah}}` (default: awal bulan ini s.d. akhir bulan 12 bulan ke depan; seed tanggal nyata dijalankan dulu, idempotent). Kind: `holiday` (merah, libur — tidak ada aktivitas), `priority` (hijau), `low` (abu-abu), `event` (gold), `schedule` (biru, dihitung dari schedules + days + timezone; TIDAK ada mark di tanggal libur), `content` (ungu).
+- `POST /api/projects/{id}/calendar-events` `{date,kind:event|priority|low,title,note?}` → `{id}` (source='owner'; kind lain → 400)
+- `DELETE /api/projects/{id}/calendar-events/{id}` → `{deleted}`
 - `GET /api/projects/{id}/ab-tests` → `{ab_tests}`
 - `POST /api/projects/{id}/ab-tests` `{name,variant_a,variant_b}` → `{id,name}`
 - `POST /api/projects/{id}/ab-tests/{id}/metric` `{variant:a|b,value}` → `{recorded}`
@@ -162,18 +175,21 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `DELETE /api/projects/{id}/holidays/{id}` → `{deleted}`
 
 ## Prompts / Chatrooms / Inbox / Search — `/api`
-- `GET /api/chatrooms?include_archived=` → `{chatrooms:[{id,name,kind,project_id,pinned,archived}]}`
+- `GET /api/chatrooms?include_archived=` → `{chatrooms:[{id,name,kind,project_id,pinned,archived,unread_leader}],unread_total}` (`unread_leader` = pesan leader/assistant belum dibaca di room itu; room terarsip tidak dihitung)
 - `POST /api/chatrooms` `{name,kind:general|project|root,project_id?}` → `{id,name,kind}` (root = owner only, one only)
 - `GET /api/chatrooms/{id}` → chatroom + `messages`
 - `POST /api/chatrooms/{id}/pin` `{pinned}` → `{pinned}`
 - `POST /api/chatrooms/{id}/archive` `{archived}` → `{archived}`
-- `POST /api/chatrooms/{id}/messages` `{body}` → `{reply,auto_accept?,approval?,project_id?,risk_note?,reachable?}` — understands: keyword "semua accept dan otomatis"; "buatkan project <nama>"; "buatkan bible baru, salin <nama>..."; install links; risky words → approval request; project chatrooms store answers as project memory; root: `/change <teks>` logs a system change
+- `POST /api/chatrooms/{id}/messages` `{body}` → `{reply,auto_accept?,approval?,project_id?,risk_note?,reachable?}` — understands: keyword "semua accept dan otomatis"; "buatkan project <nama>"; "buatkan bible baru, salin <nama>..."; install links; risky words → approval request; project chatrooms store answers as project memory; root: `/change <teks>` logs a system change. Jawaban owner menandai pesan leader lama sebagai dibaca SEBELUM balasan baru dibuat (badge Prompts hilang lalu muncul lagi untuk balasan baru). Balasan model: max_tokens=800 + frequency/presence penalty; bila model mengulang (loop), balasan dibuang dan balasan baku yang jujur yang disimpan.
 - `GET /api/approvals?status=pending` → `{approvals}`
 - `POST /api/approvals/{id}/decide` `{approve}` → `{id,status}`
 - `GET /api/inbox` → `{messages,unread_count,unread_by_project}` (Menu Pesan)
-- `POST /api/inbox/{id}/read` → `{read}`
-- `GET /api/inbox/owner-messages` → `{messages,pending_popup}` (owner→user messages; popup until ack)
-- `POST /api/inbox/owner-messages/{id}/ack` → `{acked}` ("sudah")
+- `POST /api/inbox/{id}/read` → `{read}` (404 bila tidak ada/bukan milik akun)
+- `POST /api/inbox/{id}/unread` → `{unread}` (read_at kembali NULL)
+- `GET /api/inbox/owner-messages` → `{messages:[{...,acked}],pending_popup:[id,...]}` (owner→user messages; tiap baris membawa `acked` boolean; `pending_popup` berisi daftar ID integer pesan yang belum di-ack — BUKAN dict baris; popup sampai "Sudah")
+- `POST /api/inbox/owner-messages/{id}/read` → `{read}` (read TIDAK meng-ack)
+- `POST /api/inbox/owner-messages/{id}/unread` → `{unread}`
+- `POST /api/inbox/owner-messages/{id}/ack` → `{acked}` ("sudah"; ack TIDAK menandai read)
 - `GET /api/search?q=` → `{query,results:[{id,name,type}]}` (project/bible/chatroom/log)
 - `GET /api/browser/fetch?url=` → `{url,status,title,snippet}` (SSRF-guarded; 400 for private/local hosts)
 

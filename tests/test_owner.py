@@ -80,13 +80,17 @@ def test_user_invite_message_and_ack(client, owner):
     assert r.status_code == 200
     mid = r.json()["id"]
     # The user sees it as pending popup until 'sudah'.
+    # Bentuk respons (diperbaiki tambahan 9): pending_popup berisi daftar ID
+    # integer — BUKAN dict baris (bentuk lama membuat .includes(id) selalu
+    # false sehingga popup tidak pernah muncul).
     r = client.get("/api/inbox/owner-messages", headers=headers2)
     assert len(r.json()["pending_popup"]) >= 1
-    assert any(m["id"] == mid for m in r.json()["pending_popup"])
+    assert mid in r.json()["pending_popup"]
+    assert all(isinstance(x, int) for x in r.json()["pending_popup"])
     r = client.post(f"/api/inbox/owner-messages/{mid}/ack", headers=headers2)
     assert r.json()["acked"] == mid
     r = client.get("/api/inbox/owner-messages", headers=headers2)
-    assert all(m["id"] != mid for m in r.json()["pending_popup"])
+    assert mid not in r.json()["pending_popup"]
 
 
 def test_login_and_activity_logs(client, owner):

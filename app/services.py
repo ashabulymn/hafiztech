@@ -5,12 +5,60 @@ gets the project's bible rules + relevant project memory injected, so the
 model does not guess on anything already determined.
 """
 import json
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .db import AGENT_CATALOG, LEADER_FORBIDDEN, connect, now_iso, row_to_dict
+import httpx
+
+from .db import AGENT_CATALOG, LEADER_FORBIDDEN, connect, now_iso, row_to_dict, utcnow
 
 MAX_REVISIONS = 3  # blueprint §15.27
+
+# Aturan tetap leader (perintah owner 3 Des 2026): leader aktif memeriksa
+# dan mengatur semua konfigurasi project, menugaskan agen, dan memastikan
+# otomatisasi berjalan. Berlaku setiap saat; owner bisa mengubahnya lewat
+# GET/POST /api/owner/leader-rules (aturan akun) + /leader/rules (project).
+DEFAULT_LEADER_RULES = [
+    "Leader aktif memeriksa project setiap saat: konfigurasi (koneksi, provider/model, niche, bible), waktu/timezone, dan jadwal.",
+    "Leader memeriksa masalah konten (tugas gagal, revisi QC, jadwal gagal) dan menanganinya sampai selesai atau melapor ke owner.",
+    "Setiap pekerjaan leader tugaskan ke agen yang tepat berdasarkan jobdesk; agen mengerjakan otomatis sesuai tugasnya.",
+    "Agen menandai tugas selesai/gagal dengan jujur; tugas gagal di-retry maksimal 3x, setelah itu leader melapor ke owner.",
+    "Leader tidak pernah melakukan aksi terlarang (hapus project, cabut koneksi, ubah kunci provider, kirim pesan ke user lain) tanpa persetujuan owner.",
+    "Semua keputusan dan alasan leader dicatat di Log project dan disampaikan ke owner lewat Menu Pesan bila penting.",
+]
+
+# Kode hari (Inggris, 3 huruf) untuk jadwal mingguan.
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+# Task kind -> agen yang mengerjakannya (berdasarkan jobdesk katalog).
+KIND_TO_AGENT = {
+    "research": "Researcher",
+    "product": "Product Researcher",
+    "plan": "Planner",
+    "script": "Script Writer",
+    "content": "Script Writer",
+    "video": "Video Creator",
+    "voice": "Voice Agent",
+    "qc": "QC Agent",
+    "publish": "Publisher",
+    "trend": "Trend Watcher",
+    "analyse": "Analyst",
+    "analyze": "Analyst",
+    "engage": "Engagement Agent",
+    "quran": "Quran Researcher",
+    "karaoke": "Karaoke Editor",
+    "cover": "Cover Designer",
+    "curate": "Curator",
+    "newsletter": "Writer",
+    "send": "Sender",
+    "lead": "Lead Capturer",
+    "followup": "Follow-up Agent",
+    "price": "Price Watcher",
+    "competitor": "Competitor Analyst",
+    "report": "Reporter",
+    "design": "Product Designer",
+    "marketing": "Marketer",
+}
 
 
 # ---------------------------------------------------------------- wrapper
@@ -201,7 +249,11 @@ def leader_decide_agents(conn, project_id: int) -> list:
         if tpl:
             names = json.loads(tpl["structure"]).get("agents", [])
     if not names:
-        names = ["Researcher", "Script Writer", "Video Creator", "QC Agent", "Publisher"]
+        # Planner wajib ada di set default: gap task kind "plan" (tentukan
+        # niche/template, buat jadwal) ditugaskan ke Planner — tanpa ini
+        # task plan selalu tak-terassign dan tidak pernah dieksekusi tick.
+        names = ["Researcher", "Script Writer", "Video Creator", "QC Agent",
+                 "Publisher", "Planner"]
     created = []
     for name in names:
         if name not in AGENT_CATALOG:
@@ -220,40 +272,66 @@ def leader_decide_agents(conn, project_id: int) -> list:
     return created
 
 
+def _compute_findings(conn, project: dict, account_id: int) -> tuple:
+    """Temuan + usulan + checklist yang belum lengkap — tanpa efek samping
+    (tidak mengirim inbox, tidak menulis log). Dipakai leader_check dan
+    leader_tick. Koneksi yang diperiksa adalah koneksi EFEKTIF project
+    (tertaut, atau tak-tertaut bila project belum punya tautan)."""
+    from .routers.projects import compute_checklist  # local import: avoid cycle
+    findings, proposals = [], []
+    checklist = compute_checklist(conn, project)
+    missing = [c["key"] for c in checklist if not c["done"]]
+    if missing:
+        findings.append({"kind": "checklist", "detail": f"Checklist belum lengkap: {', '.join(missing)}"})
+    effective = project_connections_for(conn, project["id"], account_id)
+    today = utcnow().date()
+    for e in effective:
+        exp = e.get("expires_at")
+        if exp:
+            try:
+                left = (datetime.fromisoformat(exp).date() - today).days
+            except Exception:
+                left = None
+            if left is not None and left <= 3:
+                findings.append({"kind": "connection_expiring",
+                                 "detail": f"Koneksi {e['platform']} ({e['account_name']}) akan habis {exp}"})
+        if e.get("status") == "error":
+            findings.append({"kind": "connection_error",
+                             "detail": f"Koneksi {e['platform']} ({e['account_name']}) berstatus error"})
+    # Platform yang sudah ditautkan tapi tidak ada koneksi efektifnya yang
+    # terhubung — project itu tidak bisa posting ke platform tersebut.
+    linked_platforms = {r["platform"] for r in conn.execute(
+        "SELECT DISTINCT c.platform FROM project_connections pc "
+        "JOIN connections c ON c.id = pc.connection_id WHERE pc.project_id = ?",
+        (project["id"],)).fetchall()}
+    for plat in sorted(linked_platforms):
+        if not any(c["platform"] == plat and c.get("status") == "connected" for c in effective):
+            findings.append({"kind": "connection_effective",
+                             "detail": f"Platform {plat} sudah ditautkan ke project ini tapi tidak ada koneksi {plat} yang terhubung — posting ke {plat} tidak bisa jalan"})
+    failed = conn.execute(
+        "SELECT name, last_status FROM schedules WHERE project_id = ? AND last_status = 'failed'",
+        (project["id"],)).fetchall()
+    for f in failed:
+        findings.append({"kind": "schedule_failed", "detail": f"Jadwal '{f['name']}' gagal terakhir kali"})
+        proposals.append({"action": "retry_schedule", "detail": f"Coba lagi jadwal '{f['name']}'"})
+    if not checklist[4]["done"]:
+        proposals.append({"action": "create_leader", "detail": "Leader belum ada — buat leader otomatis"})
+    return findings, proposals, missing
+
+
 def leader_check(project_id: int, account_id: int) -> dict:
     """Leader proactively checks the project: checklist, expiring
     connections, schedules, failures. Findings become inbox messages and
     proposals; nothing is hidden from the owner."""
-    from .routers.projects import compute_checklist  # local import: avoid cycle
-    findings, proposals = [], []
     with connect() as conn:
         project = row_to_dict(conn.execute(
             "SELECT * FROM projects WHERE id = ? AND account_id = ?",
             (project_id, account_id)).fetchone())
         if not project:
             raise ValueError("project not found")
-        checklist = compute_checklist(conn, project)
-        missing = [c["key"] for c in checklist if not c["done"]]
-        if missing:
-            findings.append({"kind": "checklist", "detail": f"Checklist belum lengkap: {', '.join(missing)}"})
-        expiring = conn.execute(
-            "SELECT platform, account_name, expires_at FROM connections "
-            "WHERE account_id = ? AND expires_at IS NOT NULL "
-            "AND date(expires_at) <= date('now', '+3 days')",
-            (account_id,)).fetchall()
-        for e in expiring:
-            findings.append({"kind": "connection_expiring",
-                             "detail": f"Koneksi {e['platform']} ({e['account_name']}) akan habis {e['expires_at']}"})
-        failed = conn.execute(
-            "SELECT name, last_status FROM schedules WHERE project_id = ? AND last_status = 'failed'",
-            (project_id,)).fetchall()
-        for f in failed:
-            findings.append({"kind": "schedule_failed", "detail": f"Jadwal '{f['name']}' gagal terakhir kali"})
-            proposals.append({"action": "retry_schedule", "detail": f"Coba lagi jadwal '{f['name']}'"})
-        if not checklist[4]["done"]:
-            proposals.append({"action": "create_leader", "detail": "Leader belum ada — buat leader otomatis"})
+        findings, proposals, _missing = _compute_findings(conn, project, account_id)
     for f in findings:
-        inbox_message(account_id, project_id, "urgent" if f["kind"] in ("connection_expiring", "schedule_failed") else "info",
+        inbox_message(account_id, project_id, "urgent" if f["kind"] in ("connection_expiring", "connection_error", "connection_effective", "schedule_failed") else "info",
                       f"[Leader — {project['name']}] {f['detail']}")
     with connect() as conn:
         conn.execute(
@@ -282,6 +360,21 @@ def inbox_message(account_id: int, project_id, level: str, body: str, link_url: 
         return cur.lastrowid
 
 
+def inbox_message_once(account_id: int, project_id, level: str, body: str,
+                       window_hours: int = 24, link_url: str = None):
+    """Kirim inbox hanya bila belum ada pesan yang sama dalam jendela waktu
+    — supaya tick yang jalan tiap 5 menit tidak membanjiri Menu Pesan
+    dengan pemberitahuan yang sama berulang-ulang."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM inbox_messages WHERE account_id = ? AND project_id IS ? "
+            "AND level = ? AND body = ? AND created_at >= datetime('now', ?)",
+            (account_id, project_id, level, body, f"-{window_hours} hours")).fetchone()
+        if row:
+            return None
+    return inbox_message(account_id, project_id, level, body, link_url)
+
+
 def leader_error_report(account_id: int, project_id: int, error: str):
     """Leader is active on errors: CAPTCHA etc. it cannot resolve alone
     becomes a message to the owner (blueprint §11)."""
@@ -296,6 +389,825 @@ def leader_error_report(account_id: int, project_id: int, error: str):
             "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
             (project_id, now_iso(), "error", f"Leader report: {error}"),
         )
+
+
+def assign_agent_for_kind(conn, project_id: int, kind: str):
+    """Cari agen project yang cocok untuk kind task. Mengembalikan baris
+    agen atau None bila project tidak punya agen yang cocok."""
+    if not kind:
+        return None
+    name = KIND_TO_AGENT.get(kind.strip().lower())
+    if not name:
+        lowered = kind.strip().lower()
+        for key in sorted(KIND_TO_AGENT, key=len, reverse=True):
+            if key in lowered:
+                name = KIND_TO_AGENT[key]
+                break
+    if not name:
+        return None
+    return row_to_dict(conn.execute(
+        "SELECT * FROM agents WHERE project_id = ? AND name = ? AND role = 'agent'",
+        (project_id, name)).fetchone())
+
+
+def task_revise(conn, account_id: int, project_id: int, task: dict, reason: str | None = None) -> dict:
+    """Semantik revisi task (dipakai endpoint /revise dan tick): revisi
+    +1; pada revisi ke-3 status jadi needs_owner + leader melapor urgent.
+    Bila reason diberikan (alasan gagal sebenarnya dari eksekusi terakhir),
+    alasan itu ikut ditulis di pesan eskalasi — bukan kalimat umum."""
+    revision = task["revision"] + 1
+    status = "needs_owner" if revision >= MAX_REVISIONS else task["status"]
+    conn.execute(
+        "UPDATE tasks SET revision = ?, status = ?, updated_at = ? WHERE id = ?",
+        (revision, status, now_iso(), task["id"]))
+    if revision >= MAX_REVISIONS:
+        detail = (f"[Leader] Task '{task['title']}' sudah 3x revisi dan masih gagal"
+                  + (f" — alasan terakhir: {reason}" if reason else "")
+                  + " — butuh tindakan owner.")
+        inbox_message(account_id, project_id, "urgent", detail, conn=conn)
+    return {"task_id": task["id"], "revision": revision, "status": status}
+
+
+def run_schedule_now(conn, project: dict, sched: dict, account_id: int) -> dict:
+    """Jalankan satu jadwal (dipakai endpoint /run dan leader tick).
+    `conn` adalah koneksi terbuka milik pemanggil. Pipeline internal jalan
+    nyata (task, log, statistik, notifikasi); posting eksternal hanya bila
+    ada koneksi platform target yang EFEKTIF untuk project ini dan
+    statusnya 'connected' — tidak pernah mengklaim ter-posting tanpa itu."""
+    target = (sched["task"] or "").lower()
+    platforms = [p for p in ("tiktok", "youtube", "instagram", "facebook", "shopee")
+                 if p in target]
+    connected = []
+    if platforms:
+        effective = project_connections_for(conn, project["id"], account_id)
+        connected = [c for c in effective if c.get("status") == "connected"]
+    posted = bool(platforms and any(c["platform"] in platforms for c in connected))
+    if posted:
+        note = "Ter-posting."
+    elif not platforms:
+        note = "Selesai internal — belum ter-posting (tugas tidak menyebut platform target)."
+    else:
+        missing = [p for p in platforms if not any(c["platform"] == p for c in connected)]
+        note = ("Selesai internal — belum ter-posting (tidak ada akun "
+                + ", ".join(missing) + " yang terhubung untuk project ini).")
+    today = utcnow().date().isoformat()
+    conn.execute(
+        "UPDATE schedules SET last_run_at = ?, last_status = ?, retry_count = 0 WHERE id = ?",
+        (now_iso(), "completed" if posted else "completed_no_post", sched["id"]))
+    conn.execute(
+        "INSERT INTO tasks (project_id, title, kind, status, result_url, created_at, updated_at) "
+        "VALUES (?, ?, 'scheduled', 'done', ?, ?, ?)",
+        (project["id"], sched["task"] or sched["name"],
+         f"posted:{posted}", now_iso(), now_iso()))
+    conn.execute(
+        "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+        (project["id"], now_iso(), "info",
+         f"Jadwal '{sched['name']}' dijalankan: "
+         + ("ter-posting ke platform yang terhubung." if posted else note)))
+    conn.execute(
+        "INSERT INTO content_stats (project_id, date, views, likes, followers, posts) "
+        "VALUES (?, ?, 0, 0, 0, ?) ON CONFLICT(project_id, date) DO UPDATE SET posts = posts + excluded.posts",
+        (project["id"], today, 1 if posted else 0))
+    if posted:
+        inbox_message(account_id, project["id"], "info",
+                      f"Konten '{sched['task'] or sched['name']}' ter-posting.",
+                      conn=conn)
+    return {"schedule_id": sched["id"], "status": "completed", "posted": posted, "note": note}
+
+
+def _leader_log(project_id: int, message: str, kind: str = "leader"):
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+            (project_id, now_iso(), kind, message))
+
+
+def _leader_log_once(project_id: int, message: str, kind: str = "leader",
+                     window_hours: int = 24):
+    """Tulis log hanya bila belum ada baris yang sama dalam jendela waktu
+    — supaya tick tiap 5 menit tidak mengulang baris yang sama."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM project_log WHERE project_id = ? AND kind = ? AND message = ? "
+            "AND at >= datetime('now', ?)",
+            (project_id, kind, message, f"-{window_hours} hours")).fetchone()
+        if row:
+            return
+        conn.execute(
+            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+            (project_id, now_iso(), kind, message))
+
+
+def _call_chat_model(account_id: int, system: str, user_text: str, timeout: int = 90):
+    """Panggil model chat yang dikonfigurasi (cerminan _leader_model_reply
+    di routers/prompts — ditulis di services agar tidak ada import cycle).
+    Mengembalikan (teks, catatan): teks None bila model tidak bisa menjawab,
+    catatan menjelaskan kenapa secara jujur. Bisa di-monkeypatch di tes."""
+    picked = router_pick(account_id, "chat")
+    model = picked.get("model")
+    if not model:
+        return None, "belum ada model chat yang terdaftar di Provider"
+    if model.get("provider_type") not in ("openai", "deepseek"):
+        return None, (f"provider '{model.get('provider_name')}' bertipe "
+                      f"{model.get('provider_type')} — belum didukung untuk chat")
+    with connect() as conn:
+        prov = row_to_dict(conn.execute(
+            "SELECT api_key, base_url FROM providers WHERE id = ? AND account_id = ?",
+            (model["provider_id"], account_id)).fetchone())
+    if not prov or not prov.get("api_key"):
+        return None, f"provider '{model.get('provider_name')}' belum punya API key"
+    base_url = (prov.get("base_url") or model.get("base_url") or "").rstrip("/")
+    try:
+        resp = httpx.post(
+            base_url + "/chat/completions",
+            headers={"Authorization": f"Bearer {prov['api_key']}"},
+            json={"model": model["model"],
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": user_text}],
+                  "temperature": 0.7},
+            timeout=timeout)
+        if resp.status_code != 200:
+            return None, f"provider menjawab HTTP {resp.status_code}"
+        content = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        content = content.strip()
+        if not content:
+            return None, "provider mengembalikan jawaban kosong"
+        return content[:4000], None
+    except Exception as e:
+        return None, f"gagal menghubungi provider: {str(e)[:120]}"
+
+
+def execute_agent_task(task: dict, account_id: int) -> dict:
+    """Agen mengerjakan satu task. Tidak pernah menandai selesai tanpa
+    hasil nyata. Mengembalikan {"executed": bool, "reason": str}."""
+    project_id = task["project_id"]
+    kind = (task.get("kind") or "").strip().lower()
+    if not leader_allowed(account_id, kind):
+        _leader_log(project_id,
+                    f"Task '{task['title']}' (kind {kind}) di luar batas leader — tidak dijalankan.")
+        return {"executed": False, "reason": "forbidden"}
+    with connect() as conn:
+        project = row_to_dict(conn.execute(
+            "SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        agent = None
+        if task.get("agent_id"):
+            agent = row_to_dict(conn.execute(
+                "SELECT * FROM agents WHERE id = ?", (task["agent_id"],)).fetchone())
+    if not project:
+        return {"executed": False, "reason": "project tidak ditemukan"}
+    agent_name = agent["name"] if agent else "agen"
+    jobdesk = agent.get("jobdesk") if agent else ""
+
+    def _set_status(conn, agent_id, status, worked):
+        if worked:
+            conn.execute("UPDATE agents SET status = ?, last_worked_at = ? WHERE id = ?",
+                         (status, now_iso(), agent_id))
+        else:
+            conn.execute("UPDATE agents SET status = ? WHERE id = ?", (status, agent_id))
+
+    def _finish(status, note="", worked=True):
+        with connect() as conn:
+            conn.execute("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                         (status, now_iso(), task["id"]))
+            if agent:
+                _set_status(conn, agent["id"], "idle", worked)
+        if note:
+            _leader_log(project_id, f"Task '{task['title']}' ({agent_name}): {note}")
+        return status
+
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?",
+                     (now_iso(), task["id"]))
+        if agent:
+            _set_status(conn, agent["id"], "working", False)
+
+    if kind in ("research", "plan", "script", "content"):
+        built = build_prompt(project_id, f"Kerjakan task: {task['title']}", task["title"])
+        system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
+                  "Kerjakan tugas berikut dengan mengikuti semua aturan bible yang tercantum. "
+                  "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang tidak kamu kerjakan.")
+        draft, note = _call_chat_model(account_id, system, built["prompt"])
+        if draft is None:
+            if "belum ada model chat" in (note or ""):
+                # Pesan level project (bukan per task) supaya dedupe
+                # menggabungkannya — satu project tanpa model cukup satu
+                # pemberitahuan, bukan satu per task.
+                inbox_message_once(account_id, project_id, "urgent",
+                    f"[Leader — {project['name']}] Tidak ada model chat — atur di Provider "
+                    "supaya agen bisa bekerja.")
+            _finish("pending", f"tidak bisa jalan: {note}", worked=False)
+            return {"executed": False, "reason": note or "model tidak tersedia"}
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                "VALUES (?, ?, 'agent_result', ?)",
+                (project_id, draft, now_iso()))
+        _finish("done", f"selesai — draft tersimpan di memory ({draft[:200]})")
+        return {"executed": True, "reason": "done"}
+
+    if kind == "qc":
+        with connect() as conn:
+            draft_row = conn.execute(
+                "SELECT * FROM project_memory WHERE project_id = ? AND kind = 'agent_result' "
+                "ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
+        if not draft_row:
+            _finish("pending", "tidak ada draft untuk QC — menunggu agen lain menghasilkan draft",
+                    worked=False)
+            return {"executed": False, "reason": "tidak ada draft"}
+        draft = draft_row["content"]
+        result = qc_check(project_id, draft, revision=task.get("revision", 0))
+        if result["passed"]:
+            _finish("done", "QC lolos — tidak ada pelanggaran")
+            return {"executed": True, "reason": "qc passed"}
+        if task.get("revision", 0) >= MAX_REVISIONS:
+            with connect() as conn:
+                conn.execute("UPDATE tasks SET status = 'needs_owner', updated_at = ? WHERE id = ?",
+                             (now_iso(), task["id"]))
+                if agent:
+                    _set_status(conn, agent["id"], "idle", True)
+            viol = "; ".join(v.get("problem", "") for v in result["violations"][:2])
+            inbox_message(account_id, project_id, "urgent",
+                          f"[Leader] Task '{task['title']}' gagal QC 3x — butuh tindakan owner."
+                          + (f" Pelanggaran: {viol}." if viol else ""))
+            _leader_log(project_id, f"Task '{task['title']}' gagal QC setelah 3x revisi — needs_owner")
+            return {"executed": False, "reason": "max revisions"}
+        firmer = (result.get("auto_fix") or {}).get("firmer_prompt", "")
+        system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
+                  "Perbaiki draft berikut sampai lolos semua aturan bible.")
+        fixed, note = _call_chat_model(account_id, system, firmer + "\n\nDRAFT:\n" + draft)
+        if fixed is None:
+            _finish("pending", f"auto-fix gagal: {note}", worked=False)
+            return {"executed": False, "reason": note or "model tidak tersedia"}
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                "VALUES (?, ?, 'agent_result', ?)",
+                (project_id, fixed, now_iso()))
+            conn.execute("UPDATE tasks SET revision = revision + 1 WHERE id = ?",
+                         (task["id"],))
+        result2 = qc_check(project_id, fixed, revision=task.get("revision", 0) + 1)
+        if result2["passed"]:
+            _finish("done", "QC lolos setelah auto-fix")
+            return {"executed": True, "reason": "qc passed after fix"}
+        _finish("pending",
+                f"QC masih gagal setelah auto-fix — {len(result2['violations'])} pelanggaran",
+                worked=False)
+        return {"executed": False, "reason": "qc masih gagal"}
+
+    if kind == "video":
+        built = build_prompt(project_id,
+                             "Buat prompt video untuk task ini (siap dipakai model video).",
+                             task["title"])
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                "VALUES (?, ?, 'video_prompt_ready', ?)",
+                (project_id, built["prompt"], now_iso()))
+        _finish("done", "prompt video siap — menunggu model video")
+        return {"executed": True, "reason": "video prompt ready"}
+
+    if kind == "publish":
+        with connect() as conn:
+            scheds = [dict(r) for r in conn.execute(
+                "SELECT * FROM schedules WHERE project_id = ? AND enabled = 1",
+                (project_id,)).fetchall()]
+            hols = {r["date"] for r in conn.execute(
+                "SELECT date FROM holidays WHERE project_id = ?",
+                (project_id,)).fetchall()}
+        # Jadwal tidak due di hari libur — publish tidak jalan di hari libur.
+        due = [s for s in scheds if schedule_is_due(s, holidays=hols)]
+        if due:
+            with connect() as conn:
+                result = run_schedule_now(conn, project, due[0], account_id)
+            _finish("done", f"jadwal '{due[0]['name']}' dijalankan — posted={result['posted']}")
+            return {"executed": True, "reason": "schedule run", "posted": result["posted"]}
+        with connect() as conn:
+            connected = [c for c in project_connections_for(conn, project_id, account_id)
+                         if c.get("status") == "connected"]
+        if not connected:
+            _finish("done", "tidak ter-posting — tidak ada akun platform terhubung untuk project ini (posted:false)")
+            return {"executed": True, "reason": "no connected account"}
+        _finish("done", "tidak ada jadwal yang due — publish menunggu jadwal berikutnya")
+        return {"executed": True, "reason": "no due schedule"}
+
+    _leader_log_once(project_id,
+                     f"Tidak ada eksekutor untuk kind '{kind or '-'}' (task '{task['title']}') — butuh owner.")
+    _finish("pending", f"tidak ada eksekutor untuk kind '{kind or '-'}' — butuh owner",
+            worked=False)
+    return {"executed": False, "reason": "unknown kind"}
+
+
+def leader_tick(project_id: int, account_id: int) -> dict:
+    """Satu putaran kerja leader: cek konfigurasi, waktu, jadwal, konten,
+    dan token YouTube. Idempotent; tidak pernah melakukan aksi terlarang.
+    Boleh dipanggil manual walau otomatisasi OFF — tick sendiri menghormati
+    toggle untuk menjalankan jadwal."""
+    with connect() as conn:
+        project = row_to_dict(conn.execute(
+            "SELECT * FROM projects WHERE id = ? AND account_id = ?",
+            (project_id, account_id)).fetchone())
+    if not project:
+        raise ValueError("project not found")
+    now = utcnow()
+    with connect() as conn:
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM leader_ticks WHERE project_id = ?", (project_id,)).fetchone())
+        if row and row["running"]:
+            started = None
+            try:
+                started = datetime.fromisoformat(row["started_at"]) if row.get("started_at") else None
+            except Exception:
+                started = None
+            if started:
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if (now - started).total_seconds() < 600:
+                    return {"project_id": project_id, "skipped": "tick already running"}
+        conn.execute(
+            "INSERT INTO leader_ticks (project_id, last_tick_at, running, started_at) "
+            "VALUES (?, ?, 1, ?) ON CONFLICT(project_id) DO UPDATE SET running = 1, started_at = excluded.started_at",
+            (project_id, now_iso(), now_iso()))
+    counts = {"checked": 0, "tasks_created": 0, "tasks_assigned": 0,
+              "tasks_executed": 0, "schedules_run": 0, "schedules_skipped": 0, "escalated": 0}
+    failed_executions = 0
+    result = None
+    try:
+        with connect() as conn:
+            leader = get_leader(conn, project_id)
+            if not leader:
+                create_leader(conn, project_id, project["name"])
+            conn.execute(
+                "UPDATE agents SET status = 'working', last_worked_at = ? "
+                "WHERE project_id = ? AND role = 'leader'",
+                (now_iso(), project_id))
+        _leader_log(project_id, "Leader tick dimulai.")
+
+        # (a) Config check — temuan yang bisa diperbaiki agen jadi task,
+        # yang butuh owner jadi inbox + usulan (bukan task pura-pura bisa).
+        with connect() as conn:
+            findings, proposals, missing = _compute_findings(conn, project, account_id)
+        counts["checked"] += len(findings)
+        GAP_TASK = {
+            "template": ("plan", "Tentukan niche/template project"),
+            "bible": ("research", "Riset bible yang cocok untuk project ini"),
+            "schedule": ("plan", "Buat jadwal otomatisasi project"),
+        }
+        GAP_OWNER = {
+            "connection": ("connect_platform", "Hubungkan akun platform agar konten bisa dikirim"),
+            "provider": ("set_provider_key", "Isi API key provider agar model bisa dipakai"),
+        }
+        for key in missing:
+            if key == "leader":
+                continue  # leader sudah dibuat di atas
+            if key in GAP_TASK:
+                kind, title = GAP_TASK[key]
+                no_agent = False
+                with connect() as conn:
+                    # Idempotent: jangan buat ulang task yang sama bila sudah
+                    # dicoba dalam 24 jam terakhir (apa pun hasilnya) —
+                    # kalau tidak, tick tiap 5 menit membanjiri task yang
+                    # sama sementara gap-nya (mis. bible belum di-assign)
+                    # memang belum tertutup.
+                    existing = conn.execute(
+                        "SELECT id FROM tasks WHERE project_id = ? AND title = ? "
+                        "AND created_at >= datetime('now', '-24 hours')",
+                        (project_id, title)).fetchone()
+                    if existing:
+                        continue
+                    agent = assign_agent_for_kind(conn, project_id, kind)
+                    conn.execute(
+                        "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (project_id, title, kind, agent["id"] if agent else None,
+                         now_iso(), now_iso()))
+                    counts["tasks_created"] += 1
+                    if agent:
+                        counts["tasks_assigned"] += 1
+                    else:
+                        no_agent = True
+                # Log DI LUAR transaksi tulis di atas: _leader_log membuka
+                # koneksi sendiri — memanggilnya di dalam blok `with`
+                # membuat dua penulis SQLite berebut kunci (deadlock 30 dtk
+                # lalu "database is locked"). Aturan tetap: jangan pernah
+                # memanggil helper yang membuka koneksi sendiri selagi
+                # transaksi tulis masih terbuka.
+                if no_agent:
+                    _leader_log(project_id,
+                                f"Task '{title}' dibuat tapi tidak ada agen "
+                                f"'{KIND_TO_AGENT.get(kind)}' di project ini.")
+            elif key in GAP_OWNER:
+                action, detail = GAP_OWNER[key]
+                sent = inbox_message_once(account_id, project_id, "info",
+                    f"[Leader — {project['name']}] Checklist belum lengkap: {detail}")
+                if sent:
+                    counts["escalated"] += 1
+                with connect() as conn:
+                    existing = conn.execute(
+                        "SELECT id FROM proposals WHERE project_id = ? AND action = ? AND status = 'pending'",
+                        (project_id, action)).fetchone()
+                    if not existing:
+                        conn.execute(
+                            "INSERT INTO proposals (project_id, account_id, action, detail, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (project_id, account_id, action, detail, now_iso()))
+        for f in findings:
+            if f["kind"] in ("connection_expiring", "connection_error", "connection_effective",
+                             "schedule_failed"):
+                sent = inbox_message_once(account_id, project_id, "urgent",
+                    f"[Leader — {project['name']}] {f['detail']}")
+                if sent:
+                    counts["escalated"] += 1
+        for prop in proposals:
+            if prop["action"] == "create_leader":
+                continue
+            with connect() as conn:
+                existing = conn.execute(
+                    "SELECT id FROM proposals WHERE project_id = ? AND action = ? AND detail = ? AND status = 'pending'",
+                    (project_id, prop["action"], prop["detail"])).fetchone()
+                if not existing:
+                    conn.execute(
+                        "INSERT INTO proposals (project_id, account_id, action, detail, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (project_id, account_id, prop["action"], prop["detail"], now_iso()))
+                    counts["escalated"] += 1
+
+        # (b) Time check — timezone project valid? jadwal yang zonanya
+        # beda dari project dicatat.
+        try:
+            ZoneInfo(project.get("timezone") or "Asia/Jakarta")
+        except Exception:
+            _leader_log(project_id,
+                        f"Timezone project '{project.get('timezone')}' tidak valid — dipakai Asia/Jakarta.",
+                        kind="warning")
+            counts["escalated"] += 1
+        with connect() as conn:
+            scheds = [dict(r) for r in conn.execute(
+                "SELECT * FROM schedules WHERE project_id = ?", (project_id,)).fetchall()]
+        counts["checked"] += len(scheds)
+        for s in scheds:
+            info = schedule_times(s["time"], s.get("timezone") or "Asia/Jakarta")
+            if s.get("timezone") and s["timezone"] != project.get("timezone"):
+                _leader_log_once(project_id,
+                    f"Jadwal '{s['name']}' memakai timezone {s['timezone']} "
+                    f"(project: {project.get('timezone')}) — WIB {info['wib']}.")
+
+        # (c) Scheduler check — hanya jadwal yang due; toggle OFF dan
+        # hari libur dilewati (dicatat, tidak dijalankan).
+        with connect() as conn:
+            holidays = {r["date"] for r in conn.execute(
+                "SELECT date FROM holidays WHERE project_id = ?", (project_id,)).fetchall()}
+        for s in scheds:
+            if not s.get("enabled"):
+                continue
+            if not schedule_is_due(s):
+                continue
+            try:
+                local_date = utcnow().astimezone(
+                    ZoneInfo(s.get("timezone") or "Asia/Jakarta")).date().isoformat()
+            except Exception:
+                local_date = utcnow().date().isoformat()
+            if local_date in holidays:
+                _leader_log_once(project_id,
+                    f"Jadwal '{s['name']}' due tapi hari ini libur ({local_date}) — dilewati.")
+                counts["schedules_skipped"] += 1
+                continue
+            if not project["automation_enabled"]:
+                _leader_log_once(project_id,
+                    f"Otomatisasi OFF — jadwal '{s['name']}' dilewati (due tapi tidak dijalankan).")
+                counts["schedules_skipped"] += 1
+                continue
+            with connect() as conn:
+                run_schedule_now(conn, project, s, account_id)
+            counts["schedules_run"] += 1
+
+        # (d) Content check — task pending bertugas ke agen; task gagal
+        # di-retry maks 3x; yang sudah needs_owner tidak disentuh.
+        with connect() as conn:
+            pending = [dict(r) for r in conn.execute(
+                "SELECT * FROM tasks WHERE project_id = ? AND status = 'pending' ORDER BY id",
+                (project_id,)).fetchall()]
+            failed = [dict(r) for r in conn.execute(
+                "SELECT * FROM tasks WHERE project_id = ? AND status = 'failed' ORDER BY id",
+                (project_id,)).fetchall()]
+        counts["checked"] += len(pending) + len(failed)
+        for t in pending:
+            if not t.get("agent_id"):
+                with connect() as conn:
+                    agent = assign_agent_for_kind(conn, project_id, t.get("kind") or "")
+                    if agent:
+                        conn.execute("UPDATE tasks SET agent_id = ? WHERE id = ?",
+                                     (agent["id"], t["id"]))
+                        t["agent_id"] = agent["id"]
+                        counts["tasks_assigned"] += 1
+            if not t.get("agent_id"):
+                continue
+            res = execute_agent_task(t, account_id)
+            if res.get("executed"):
+                counts["tasks_executed"] += 1
+            else:
+                failed_executions += 1
+        for t in failed:
+            # Eksekusi dulu, baru revisi — supaya bila revisi ke-3 ini yang
+            # membuat task jadi needs_owner, pesan eskalasinya membawa alasan
+            # gagal SEBENARNYA dari eksekusi barusan (bukan kalimat umum).
+            res = execute_agent_task(dict(t, status="pending"), account_id)
+            if res.get("executed"):
+                counts["tasks_executed"] += 1
+                continue
+            with connect() as conn:
+                cur = row_to_dict(conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (t["id"],)).fetchone())
+            if cur and cur["status"] == "needs_owner":
+                # Eksekusi sendiri sudah menaikkan ke needs_owner + melapor
+                # (jalur QC 3x) — jangan eskalasi dua kali untuk task yang sama.
+                counts["escalated"] += 1
+                continue
+            with connect() as conn:
+                rev = task_revise(conn, account_id, project_id, t,
+                                  reason=res.get("reason"))
+            if rev["status"] == "needs_owner":
+                counts["escalated"] += 1
+            else:
+                failed_executions += 1
+
+        # (e) YouTube token refresh — hanya koneksi YouTube EFEKTIF project
+        # yang hampir habis; gagal refresh = error + lapor urgent, dan
+        # koneksi TIDAK pernah ditandai sehat bila refresh gagal.
+        with connect() as conn:
+            yt = [c for c in project_connections_for(conn, project_id, account_id, platform="youtube")
+                  if c.get("auth_method") == "oauth" and c.get("status") == "connected"]
+        for row in yt:
+            exp = row.get("expires_at")
+            try:
+                left = (datetime.fromisoformat(exp) - utcnow()).total_seconds() if exp else 0
+            except Exception:
+                left = 0
+            if left > 600:
+                continue
+            try:
+                from .routers.resources import _youtube_refresh_tokens  # local import: avoid cycle
+                _youtube_refresh_tokens(row)
+                _leader_log(project_id,
+                            f"Token YouTube '{row.get('account_name')}' di-refresh (sisa {int(left)} dtk).")
+            except Exception as e:
+                detail = getattr(e, "detail", str(e))
+                with connect() as conn:
+                    conn.execute("UPDATE connections SET status = 'error' WHERE id = ?",
+                                 (row["id"],))
+                leader_error_report(account_id, project_id,
+                                    f"Refresh token YouTube gagal: {detail}")
+                counts["escalated"] += 1
+
+        # (g) Persiapan kalender — event 7 hari ke depan: satu task
+        # persiapan per event + mark priority hijau 3 hari sebelumnya.
+        # Idempotent: judul task sama tidak dibuat dua kali; event yang
+        # sudah lewat tidak disentuh. Seed tanggal nyata dijalankan dulu
+        # (best-effort) supaya persiapan jalan walau kalender belum dibuka.
+        try:
+            with connect() as conn:
+                seed_calendar_dates(conn, project_id)
+        except Exception:
+            pass
+        today = utcnow().date()
+        horizon = today + timedelta(days=7)
+        with connect() as conn:
+            upcoming = [dict(r) for r in conn.execute(
+                "SELECT * FROM calendar_events WHERE project_id = ? AND kind = 'event' "
+                "AND date >= ? AND date <= ? ORDER BY date",
+                (project_id, today.isoformat(), horizon.isoformat())).fetchall()]
+        for ev in upcoming:
+            title = f"Persiapan {ev['title']} ({ev['date']}): siapkan konten dan jadwal"
+            with connect() as conn:
+                exists = conn.execute(
+                    "SELECT id FROM tasks WHERE project_id = ? AND title = ?",
+                    (project_id, title)).fetchone()
+                if exists:
+                    continue
+                agent = assign_agent_for_kind(conn, project_id, "plan")
+                conn.execute(
+                    "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+                    "VALUES (?, ?, 'plan', ?, ?, ?)",
+                    (project_id, title, agent["id"] if agent else None,
+                     now_iso(), now_iso()))
+                counts["tasks_created"] += 1
+                if agent:
+                    counts["tasks_assigned"] += 1
+            _leader_log(project_id, f"Persiapan kalender: task '{title}' dibuat.")
+            ev_date = date.fromisoformat(ev["date"])
+            for delta in (3, 2, 1):
+                d = ev_date - timedelta(days=delta)
+                if d < today:
+                    continue
+                with connect() as conn:
+                    has = conn.execute(
+                        "SELECT id FROM calendar_events WHERE project_id = ? AND date = ? "
+                        "AND kind = 'priority' AND title = ?",
+                        (project_id, d.isoformat(), f"Persiapan {ev['title']}")).fetchone()
+                    if not has:
+                        conn.execute(
+                            "INSERT INTO calendar_events (project_id, date, kind, title, note, "
+                            "source, created_at) VALUES (?, ?, 'priority', ?, ?, 'leader', ?)",
+                            (project_id, d.isoformat(), f"Persiapan {ev['title']}",
+                             f"{delta} hari sebelum {ev['title']} ({ev['date']}) — "
+                             "prioritaskan eksekusi.",
+                             now_iso()))
+
+        # (f) Summary — satu baris log + SATU pesan inbox bila ada yang
+        # butuh perhatian owner.
+        needs_attention = (counts["escalated"] > 0 or failed_executions > 0
+                           or counts["schedules_skipped"] > 0)
+        summary = (f"Tick {project['name']}: {counts['checked']} diperiksa, "
+                   f"{counts['tasks_created']} task dibuat, {counts['tasks_executed']} task dijalankan, "
+                   f"{failed_executions} task gagal dijalankan, "
+                   f"{counts['schedules_run']} jadwal jalan, {counts['schedules_skipped']} jadwal dilewati, "
+                   f"{counts['escalated']} butuh owner.")
+        _leader_log(project_id, summary)
+        if needs_attention:
+            inbox_message(account_id, project_id,
+                          "urgent" if counts["escalated"] > 0 else "info",
+                          f"[Leader — {project['name']}] {summary}")
+        result = {"project_id": project_id, **counts,
+                  "failed_executions": failed_executions,
+                  "needs_attention": needs_attention, "summary": summary}
+    except Exception as e:
+        _leader_log(project_id, f"Leader tick gagal: {e}", kind="error")
+        if project:
+            leader_error_report(account_id, project_id, f"Leader tick gagal: {e}")
+        result = {"project_id": project_id, "error": str(e)[:200], **counts}
+    finally:
+        with connect() as conn:
+            conn.execute(
+                "UPDATE leader_ticks SET running = 0, last_tick_at = ? WHERE project_id = ?",
+                (now_iso(), project_id))
+            conn.execute(
+                "UPDATE agents SET status = 'active' WHERE project_id = ? AND role = 'leader'",
+                (project_id,))
+    return result
+
+
+def tick_all_automation() -> dict:
+    """Satu putaran loop latar: tick semua project yang otomatisasinya ON
+    (semua akun). Toggle global OFF menghentikan semuanya. Satu project
+    gagal tidak menghentikan yang lain."""
+    with connect() as conn:
+        projects = [dict(r) for r in conn.execute(
+            "SELECT * FROM projects WHERE automation_enabled = 1 AND status = 'active'").fetchall()]
+    results = []
+    for p in projects:
+        try:
+            with connect() as conn:
+                glob = conn.execute(
+                    "SELECT automation_global FROM global_settings WHERE account_id = ?",
+                    (p["account_id"],)).fetchone()
+            if glob and not glob["automation_global"]:
+                continue
+            results.append(leader_tick(p["id"], p["account_id"]))
+        except Exception as e:
+            results.append({"project_id": p["id"], "error": str(e)[:200]})
+    return {"ticked": len(results), "results": results}
+
+
+def project_readiness(conn, project: dict) -> dict:
+    """Readiness project, dihitung LIVE dari state nyata (gaya ASY §11,
+    disesuaikan ke HAFIZTECH — tanpa payout/budget): aksi owner terbuka
+    untuk project ini + tugas macet (failed/needs_owner) + gap checklist.
+    Skor: 100 dikurangi 20 per aksi terbuka, 15 per tugas macet, 5 per gap
+    checklist (batas bawah 0). ready = tidak ada aksi terbuka dan tidak ada
+    tugas macet (mengikuti definisi ASY)."""
+    from .routers.projects import compute_checklist  # local import: avoid cycle
+    pid = project["id"]
+    open_actions = [dict(r) for r in conn.execute(
+        "SELECT id, title FROM action_items WHERE project_id = ? "
+        "AND status IN ('open', 'needs_attention')", (pid,)).fetchall()]
+    failed_scheds = [dict(r) for r in conn.execute(
+        "SELECT id, name FROM schedules WHERE project_id = ? AND last_status = 'failed'",
+        (pid,)).fetchall()]
+    stuck = [dict(r) for r in conn.execute(
+        "SELECT id, title FROM tasks WHERE project_id = ? AND status IN ('failed', 'needs_owner')",
+        (pid,)).fetchall()]
+    checklist = compute_checklist(conn, project)
+    gaps = [c["label"] for c in checklist if not c["done"]]
+    action_titles = [a["title"] for a in open_actions] + [
+        f"Jadwal '{s['name']}' gagal" for s in failed_scheds]
+    score = max(0, 100 - 20 * len(action_titles) - 15 * len(stuck) - 5 * len(gaps))
+    return {"project_id": pid, "score": score,
+            "ready": not action_titles and not stuck,
+            "open_actions": action_titles,
+            "stuck_tasks": [t["title"] for t in stuck],
+            "checklist_gaps": gaps, "checked_at": now_iso()}
+
+
+def leader_knowledge_snapshot(conn, project_id: int, account_id: int) -> str:
+    """Ringkasan keadaan live project untuk system prompt leader — supaya
+    leader menjawab dari data nyata, bukan dari kira-kira. Ringkas (maks
+    10 item per daftar) supaya prompt tidak membengkak. Hanya dibaca saat
+    membangun prompt; tidak disimpan."""
+    from .routers.projects import compute_checklist  # local import: avoid cycle
+    project = row_to_dict(conn.execute(
+        "SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+    if not project:
+        return "Project tidak ditemukan."
+    lines = [
+        f"Project: {project['name']} (niche: {project.get('niche') or '-'}, "
+        f"timezone: {project.get('timezone') or '-'}, "
+        f"otomatisasi: {'ON' if project.get('automation_enabled') else 'OFF'}, "
+        f"status: {project.get('status')})",
+    ]
+    checklist = compute_checklist(conn, project)
+    done = [c["label"] for c in checklist if c["done"]]
+    missing = [c["label"] for c in checklist if not c["done"]]
+    lines.append(f"Checklist selesai: {', '.join(done) or '-'}")
+    lines.append(f"Checklist kurang: {', '.join(missing) or '-'}")
+    eff = project_connections_for(conn, project_id, account_id)
+    if eff:
+        parts = []
+        for c in eff[:10]:
+            dl = None
+            if c.get("expires_at"):
+                try:
+                    dl = (datetime.fromisoformat(c["expires_at"]).date()
+                          - utcnow().date()).days
+                except Exception:
+                    dl = None
+            parts.append(f"{c['platform']} ({c.get('account_name')}) — {c.get('status')}"
+                         + (f", sisa {dl} hari" if dl is not None else ""))
+        lines.append("Koneksi efektif: " + "; ".join(parts))
+    else:
+        lines.append("Koneksi efektif: tidak ada")
+    provs = [dict(r) for r in conn.execute(
+        "SELECT * FROM providers WHERE account_id = ?", (account_id,)).fetchall()]
+    if provs:
+        for p in provs[:10]:
+            models = [dict(m) for m in conn.execute(
+                "SELECT model, modality FROM provider_models WHERE provider_id = ?",
+                (p["id"],)).fetchall()]
+            lines.append(
+                f"Provider {p['name']} ({p['type']}): "
+                + (", ".join(f"{m['model']} [{m['modality']}]" for m in models)
+                   or "belum ada model")
+                + (" — TANPA API KEY" if not p.get("api_key") else ""))
+    else:
+        lines.append("Provider: belum ada")
+    for mod in ("chat", "image", "video"):
+        picked = router_pick(account_id, mod)
+        m = picked.get("model")
+        lines.append("Router " + mod + ": " + (
+            f"{m['model']} ({m.get('provider_name')})" if m
+            else "belum dipilih — " + (picked.get("notice") or "")))
+    scheds = [dict(r) for r in conn.execute(
+        "SELECT * FROM schedules WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()]
+    if scheds:
+        for s in scheds[:10]:
+            lines.append(
+                f"Jadwal '{s['name']}': {s['time']} {s.get('timezone')} "
+                f"hari {s.get('days') or 'setiap hari'} — "
+                f"{'aktif' if s.get('enabled') else 'nonaktif'}, "
+                f"terakhir: {s.get('last_status') or '-'}, "
+                f"jatuh tempo sekarang: {'YA' if schedule_is_due(s) else 'tidak'}")
+    else:
+        lines.append("Jadwal: belum ada")
+    # Kalender 14 hari ke depan (event/libur/prioritas/jadwal/konten) —
+    # supaya jawaban chat leader mengacu ke tanggal nyata, bukan kira-kira.
+    today = utcnow().date()
+    horizon = (today + timedelta(days=14)).isoformat()
+    cal = build_calendar_view(conn, project_id, today.isoformat(), horizon)
+    if cal["marks"]:
+        lines.append("Kalender 14 hari ke depan:")
+        by_date: dict = {}
+        for m in cal["marks"][:40]:
+            by_date.setdefault(m["date"], []).append(f"{m['kind']}: {m['title']}")
+        for d in sorted(by_date)[:14]:
+            lines.append(f"  {d}: " + "; ".join(by_date[d]))
+    else:
+        lines.append("Kalender 14 hari ke depan: tidak ada event/jadwal/libur")
+    counts = conn.execute(
+        "SELECT status, COUNT(*) n FROM tasks WHERE project_id = ? GROUP BY status",
+        (project_id,)).fetchall()
+    lines.append("Tugas: " + (", ".join(f"{r['status']}={r['n']}" for r in counts)
+                               if counts else "belum ada"))
+    failed = [dict(r) for r in conn.execute(
+        "SELECT title, kind, revision FROM tasks WHERE project_id = ? "
+        "AND status IN ('failed', 'needs_owner') ORDER BY id DESC LIMIT 10",
+        (project_id,)).fetchall()]
+    if failed:
+        lines.append("Tugas gagal: " + "; ".join(
+            f"'{t['title']}' ({t.get('kind') or '-'}, rev {t.get('revision', 0)})"
+            for t in failed))
+    agents = [dict(r) for r in conn.execute(
+        "SELECT name, role, status, last_worked_at FROM agents WHERE project_id = ? "
+        "ORDER BY role DESC, id", (project_id,)).fetchall()]
+    if agents:
+        lines.append("Agen: " + "; ".join(
+            f"{a['name']} ({a['role']}, {a['status']}, terakhir kerja {a.get('last_worked_at') or '-'})"
+            for a in agents[:10]))
+    logs = [dict(r) for r in conn.execute(
+        "SELECT at, kind, message FROM project_log WHERE project_id = ? "
+        "ORDER BY id DESC LIMIT 10", (project_id,)).fetchall()]
+    if logs:
+        lines.append("Log terakhir:")
+        for l in logs:
+            lines.append(f"  - [{l['at']}] ({l['kind']}) {l['message'][:200]}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- router
@@ -343,3 +1255,356 @@ def schedule_times(time_hhmm: str, tz_name: str) -> dict:
     wib = today.astimezone(ZoneInfo("Asia/Jakarta"))
     return {"time": time_hhmm, "timezone": tz_name,
             "wib": wib.strftime("%H:%M"), "wib_label": "WIB"}
+
+
+def parse_days(days) -> list:
+    """Validasi hari jadwal: 'Tue,Thu,Sat' -> ['Tue', 'Thu', 'Sat'].
+    Kosong/None = setiap hari ([]). Melempar ValueError bila ada kode
+    yang tidak dikenal."""
+    if not days:
+        return []
+    if isinstance(days, (list, tuple)):
+        parts = [str(p).strip() for p in days]
+    else:
+        parts = [p.strip() for p in str(days).split(",")]
+    out = []
+    for p in parts:
+        if not p:
+            continue
+        code = p[:1].upper() + p[1:3].lower()
+        if code not in WEEKDAYS:
+            raise ValueError(f"Hari tidak valid: '{p}' — pakai Mon, Tue, Wed, Thu, Fri, Sat, Sun")
+        if code not in out:
+            out.append(code)
+    return out
+
+
+def normalize_days(days) -> str:
+    """Hari jadwal dalam bentuk kanonik 'Tue,Thu,Sat' ('' = setiap hari)."""
+    return ",".join(parse_days(days))
+
+
+def schedule_is_due(sched: dict, now: datetime | None = None,
+                    holidays: set | None = None) -> bool:
+    """True bila jadwal harus jalan sekarang: enabled, hari cocok (bila
+    ada), waktu di timezone jadwal sudah lewat, dan belum pernah jalan
+    hari ini (di timezone jadwal) — mencegah jalan dua kali sehari.
+    Bila `holidays` diberikan (kumpulan tanggal YYYY-MM-DD), jadwal
+    TIDAK due di tanggal libur — klaim kalender "libur = tidak ada
+    aktivitas" ditegakkan di sini, bukan hanya di tick."""
+    if not sched.get("enabled"):
+        return False
+    tz_name = sched.get("timezone") or "Asia/Jakarta"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = ZoneInfo("Asia/Jakarta")
+    now = now or utcnow()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    local = now.astimezone(tz)
+    if holidays is not None and local.date().isoformat() in holidays:
+        return False
+    try:
+        days = parse_days(sched.get("days"))
+    except ValueError:
+        days = []
+    if days and local.strftime("%a") not in days:
+        return False
+    try:
+        h, m = (int(x) for x in sched["time"].split(":"))
+    except Exception:
+        return False
+    sched_dt = local.replace(hour=h, minute=m, second=0, microsecond=0)
+    if local < sched_dt:
+        return False
+    last = sched.get("last_run_at")
+    if last:
+        try:
+            last_dt = datetime.fromisoformat(last)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if last_dt.astimezone(tz).date() == local.date():
+                return False
+        except Exception:
+            pass
+    return True
+
+
+# ---------------------------------------------------------------- calendar
+# Tanggal seed kalender (tambahan 11, 3 Des 2026). HANYA tanggal yang
+# terverifikasi dari sumber resmi — tidak ada tanggal karangan.
+# Sumber libur nasional:
+# - 2026: SKB 3 Menteri No. 1497/2025 (Menag), No. 2/2025 (Menaker),
+#   No. 5/2025 (PANRB), 19 Sep 2025 (17 hari libur nasional).
+# - 2027: SKB 3 Menteri No. 1205/2026 (Menag), No. 3/2026 (Menaker),
+#   No. 2/2026 (PANRB), 15 Sep 2026 (18 hari libur nasional).
+# Catatan: Menag menyatakan tanggal Idul Fitri bisa bergeser (ditetapkan
+# dengan Keputusan Menteri Agama) — owner bisa memperbaiki lewat UI.
+# Cuti bersama SENGAJA tidak di-seed sebagai "libur tanpa aktivitas":
+# saat cuti bersama audiens justru online (momen belanja/liburan) — hari
+# itu tetap jalan; owner bisa menambahkannya manual bila mau.
+# Event belanja (tanggal kembar + Harbolnas) berulang tiap tahun pada
+# tanggal yang sama — tidak butuh verifikasi SKB.
+SEED_HOLIDAYS = [
+    ("2026-12-25", "Hari Raya Natal"),
+    ("2027-01-01", "Tahun Baru 2027 Masehi"),
+    ("2027-01-05", "Isra Mikraj Nabi Muhammad SAW 1448 H"),
+    ("2027-02-06", "Tahun Baru Imlek 2578 Kongzili"),
+    ("2027-03-08", "Hari Suci Nyepi (Tahun Baru Saka 1949)"),
+    ("2027-03-10", "Hari Raya Idul Fitri 1448 H"),
+    ("2027-03-11", "Hari Raya Idul Fitri 1448 H"),
+    ("2027-03-26", "Wafat Yesus Kristus"),
+    ("2027-03-28", "Hari Kebangkitan Yesus Kristus (Paskah)"),
+    ("2027-05-01", "Hari Buruh Internasional"),
+    ("2027-05-06", "Kenaikan Yesus Kristus"),
+    ("2027-05-17", "Hari Raya Idul Adha 1448 H"),
+    ("2027-05-20", "Hari Raya Waisak 2571 BE"),
+    ("2027-06-01", "Hari Lahir Pancasila"),
+    ("2027-06-06", "1 Muharam Tahun Baru Islam 1449 H"),
+    ("2027-08-15", "Maulid Nabi Muhammad SAW"),
+    ("2027-08-17", "Proklamasi Kemerdekaan"),
+    ("2027-12-25", "Hari Raya Natal"),
+    ("2027-12-26", "Isra Mikraj Nabi Muhammad SAW 1449 H"),
+]
+
+# (bulan, hari, judul, keterangan) — berulang tiap tahun.
+SEED_EVENTS = [
+    (12, 12, "Harbolnas — Hari Belanja Online Nasional",
+     "Hari Belanja Online Nasional (Harbolnas) — puncak promo e-commerce; "
+     "siapkan konten promo dan jadwal posting lebih padat."),
+    (11, 11, "Promo 11.11",
+     "Tanggal kembar 11.11 — promo besar e-commerce; siapkan konten promo "
+     "dan jadwal posting lebih padat."),
+    (10, 10, "Promo 10.10",
+     "Tanggal kembar 10.10 — promo e-commerce; siapkan konten promo."),
+    (9, 9, "Promo 9.9",
+     "Tanggal kembar 9.9 — promo e-commerce; siapkan konten promo."),
+    (8, 8, "Promo 8.8",
+     "Tanggal kembar 8.8 — promo e-commerce; siapkan konten promo."),
+    (7, 7, "Promo 7.7",
+     "Tanggal kembar 7.7 — promo e-commerce; siapkan konten promo."),
+    (6, 6, "Promo 6.6",
+     "Tanggal kembar 6.6 — promo e-commerce; siapkan konten promo."),
+    (5, 5, "Promo 5.5",
+     "Tanggal kembar 5.5 — promo e-commerce; siapkan konten promo."),
+    (4, 4, "Promo 4.4",
+     "Tanggal kembar 4.4 — promo e-commerce; siapkan konten promo."),
+    (3, 3, "Promo 3.3",
+     "Tanggal kembar 3.3 — promo e-commerce; siapkan konten promo."),
+    (2, 2, "Promo 2.2",
+     "Tanggal kembar 2.2 — promo e-commerce; siapkan konten promo."),
+    (1, 1, "Promo 1.1",
+     "Tanggal kembar 1.1 — promo e-commerce; siapkan konten promo. "
+     "Catatan: tanggal ini juga libur Tahun Baru — tidak ada aktivitas otomatis."),
+]
+
+CALENDAR_EVENT_KINDS = ("event", "priority", "low")
+
+
+def seed_calendar_dates(conn, project_id: int, today: date | None = None) -> dict:
+    """Seed tanggal nyata (libur nasional + event belanja) untuk project
+    ini, idempotent: baris yang sudah ada (tanggal+nama/judul sama) tidak
+    dibuat dua kali. Mencakup hari ini s.d. ~400 hari ke depan (12 bulan
+    tampilan kalender + cadangan). Mengembalikan jumlah yang ditambahkan."""
+    today = today or utcnow().date()
+    end = today + timedelta(days=400)
+    added = {"holidays": 0, "events": 0}
+    for d, name in SEED_HOLIDAYS:
+        if today.isoformat() <= d <= end.isoformat():
+            exists = conn.execute(
+                "SELECT id FROM holidays WHERE project_id = ? AND date = ?",
+                (project_id, d)).fetchone()
+            if not exists:
+                conn.execute(
+                    "INSERT INTO holidays (project_id, date, name) VALUES (?, ?, ?)",
+                    (project_id, d, name))
+                added["holidays"] += 1
+    for month, day, title, note in SEED_EVENTS:
+        for year in (today.year, today.year + 1, today.year + 2):
+            try:
+                d = date(year, month, day).isoformat()
+            except ValueError:
+                continue
+            if not (today.isoformat() <= d <= end.isoformat()):
+                continue
+            exists = conn.execute(
+                "SELECT id FROM calendar_events WHERE project_id = ? AND date = ? "
+                "AND title = ? AND source = 'seed'",
+                (project_id, d, title)).fetchone()
+            if not exists:
+                conn.execute(
+                    "INSERT INTO calendar_events (project_id, date, kind, title, note, "
+                    "source, created_at) VALUES (?, ?, 'event', ?, ?, 'seed', ?)",
+                    (project_id, d, title, note, now_iso()))
+                added["events"] += 1
+    return added
+
+
+def build_calendar_view(conn, project_id: int, date_from: str, date_to: str) -> dict:
+    """Gabungkan holidays + calendar_events + jadwal terhitung + konten
+    ke daftar mark per tanggal. Kind: holiday (merah), priority (hijau),
+    low (abu-abu), event (gold), schedule (biru), content (ungu).
+    Jadwal TIDAK diberi mark di tanggal libur — jadwal itu tidak jalan."""
+    marks = []
+    for h in conn.execute(
+            "SELECT * FROM holidays WHERE project_id = ? AND date >= ? AND date <= ? "
+            "ORDER BY date", (project_id, date_from, date_to)).fetchall():
+        marks.append({"date": h["date"], "kind": "holiday", "title": h["name"],
+                      "note": "Libur — tidak ada aktivitas otomatis.",
+                      "source": "holiday"})
+    holiday_dates = {m["date"] for m in marks}
+    for e in conn.execute(
+            "SELECT * FROM calendar_events WHERE project_id = ? AND date >= ? AND date <= ? "
+            "ORDER BY date", (project_id, date_from, date_to)).fetchall():
+        marks.append({"date": e["date"], "kind": e["kind"], "title": e["title"],
+                      "note": e["note"] or "", "source": e["source"], "id": e["id"]})
+    scheds = [dict(r) for r in conn.execute(
+        "SELECT * FROM schedules WHERE project_id = ? AND enabled = 1",
+        (project_id,)).fetchall()]
+    d0 = date.fromisoformat(date_from)
+    d1 = date.fromisoformat(date_to)
+    day = d0
+    while day <= d1:
+        ds = day.isoformat()
+        if ds not in holiday_dates:
+            for s in scheds:
+                try:
+                    days = parse_days(s.get("days"))
+                except ValueError:
+                    days = []
+                if days and day.strftime("%a") not in days:
+                    continue
+                marks.append({"date": ds, "kind": "schedule",
+                              "title": f"Jadwal: {s['name']}",
+                              "note": f"{s['time']} {s.get('timezone') or ''} — "
+                                      f"{s.get('task') or ''}".strip(" —"),
+                              "source": "schedule"})
+        day += timedelta(days=1)
+    for c in conn.execute(
+            "SELECT * FROM content_calendar WHERE project_id = ? AND date >= ? AND date <= ? "
+            "ORDER BY date", (project_id, date_from, date_to)).fetchall():
+        note = (c["kind"] or "") + (f" — {c['status']}" if c["status"] else "")
+        marks.append({"date": c["date"], "kind": "content", "title": c["title"],
+                      "note": note.strip(" —"), "source": "content", "id": c["id"]})
+    marks.sort(key=lambda m: (m["date"], m["kind"]))
+    summary = {}
+    for m in marks:
+        summary[m["kind"]] = summary.get(m["kind"], 0) + 1
+    return {"marks": marks, "summary": summary}
+
+
+# ---------------------------------------------------------------- leader rules
+def get_account_leader_rules(conn, account_id: int) -> list:
+    """Aturan leader akun: yang tersimpan, atau DEFAULT_LEADER_RULES bila
+    belum ada yang disimpan."""
+    row = conn.execute(
+        "SELECT leader_rules FROM global_settings WHERE account_id = ?",
+        (account_id,)).fetchone()
+    if row and row["leader_rules"]:
+        try:
+            stored = json.loads(row["leader_rules"])
+            if isinstance(stored, list):
+                return [str(r) for r in stored if str(r).strip()]
+        except Exception:
+            pass
+    return list(DEFAULT_LEADER_RULES)
+
+
+def get_project_leader_rules(conn, project_id: int) -> list:
+    """Aturan leader tambahan per project (boleh kosong)."""
+    row = conn.execute(
+        "SELECT leader_rules FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if row and row["leader_rules"]:
+        try:
+            stored = json.loads(row["leader_rules"])
+            if isinstance(stored, list):
+                return [str(r) for r in stored if str(r).strip()]
+        except Exception:
+            pass
+    return []
+
+
+def merged_leader_rules(conn, account_id: int, project_id: int | None = None) -> list:
+    """Aturan leader yang berlaku: aturan akun + tambahan project."""
+    rules = get_account_leader_rules(conn, account_id)
+    if project_id:
+        rules = rules + get_project_leader_rules(conn, project_id)
+    return rules
+
+
+def leader_allowed(account_id: int, action: str) -> bool:
+    """False bila aksi ada di daftar terlarang (blueprint §15.6) atau di
+    batas leader yang ditetapkan owner di Owner Space."""
+    if action in LEADER_FORBIDDEN:
+        return False
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT leader_limits FROM global_settings WHERE account_id = ?",
+            (account_id,)).fetchone()
+    if row and row["leader_limits"]:
+        try:
+            limits = json.loads(row["leader_limits"])
+            if action in limits:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+# ---------------------------------------------------------------- project connections
+def project_connections_for(conn, project_id: int, account_id: int,
+                            platform: str | None = None) -> list:
+    """Koneksi EFEKTIF sebuah project (3 Des 2026): koneksi tertaut ke
+    project itu, ATAU koneksi yang tidak tertaut ke project mana pun
+    (legacy/shared, perilaku lama). Tapi bila project sudah punya minimal
+    satu koneksi tertaut untuk satu platform, hanya koneksi tertaut platform
+    itu yang berlaku — koneksi tak-tertaut di platform yang sama diabaikan
+    untuk project itu."""
+    q = "SELECT c.* FROM connections c WHERE c.account_id = ?"
+    args = [account_id]
+    if platform:
+        q += " AND c.platform = ?"
+        args.append(platform)
+    rows = [dict(r) for r in conn.execute(q, args).fetchall()]
+    this_linked = {r["connection_id"] for r in conn.execute(
+        "SELECT connection_id FROM project_connections WHERE project_id = ?",
+        (project_id,)).fetchall()}
+    any_linked = {r["connection_id"] for r in conn.execute(
+        "SELECT connection_id FROM project_connections").fetchall()}
+    linked_platforms = set()
+    if this_linked:
+        ph = ",".join("?" * len(this_linked))
+        linked_platforms = {r["platform"] for r in conn.execute(
+            f"SELECT DISTINCT platform FROM connections WHERE id IN ({ph})",
+            list(this_linked)).fetchall()}
+    out = []
+    for c in rows:
+        if c["id"] in this_linked:
+            out.append(c)
+        elif c["id"] not in any_linked and c["platform"] not in linked_platforms:
+            out.append(c)
+    return out
+
+
+def connection_usable_for_project(conn, connection_id: int, project_id: int) -> bool:
+    """True bila koneksi boleh dipakai project ini (aturan efektif)."""
+    row = row_to_dict(conn.execute(
+        "SELECT * FROM connections WHERE id = ?", (connection_id,)).fetchone())
+    if not row:
+        return False
+    linked = conn.execute(
+        "SELECT 1 FROM project_connections WHERE project_id = ? AND connection_id = ?",
+        (project_id, connection_id)).fetchone()
+    if linked:
+        return True
+    any_link = conn.execute(
+        "SELECT 1 FROM project_connections WHERE connection_id = ?",
+        (connection_id,)).fetchone()
+    if any_link:
+        return False  # tertaut ke project lain saja
+    n = conn.execute(
+        "SELECT COUNT(*) FROM project_connections pc JOIN connections c ON c.id = pc.connection_id "
+        "WHERE pc.project_id = ? AND c.platform = ?",
+        (project_id, row["platform"])).fetchone()[0]
+    return n == 0

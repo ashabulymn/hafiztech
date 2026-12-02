@@ -16,6 +16,7 @@ const state = {
   route: { page: "owner", id: null },
   projects: [],
   unread: 0,
+  promptsUnread: 0,
   pendingPopup: [],
   authConfig: null,
 };
@@ -109,6 +110,36 @@ async function loadUnread() {
   try { const d = await apiGet("/api/inbox"); state.unread = d.unread_count || 0; }
   catch (e) { state.unread = 0; }
 }
+async function loadPromptsUnread() {
+  try { const d = await apiGet("/api/chatrooms"); state.promptsUnread = d.unread_total || 0; }
+  catch (e) { state.promptsUnread = 0; }
+}
+
+/* Perbarui badge nav (Prompts/Messages) + titik bell TANPA me-render
+   ulang halaman — dipakai setelah aksi baca/kirim supaya angka notif
+   langsung sesuai jumlah sebenarnya. */
+function refreshNavBadges() {
+  const setBadge = (page, n) => {
+    document.querySelectorAll(".nav-item").forEach(btn => {
+      if ((btn.getAttribute("onclick") || "") !== "go('" + page + "')") return;
+      let b = btn.querySelector(".badge");
+      if (n > 0) {
+        if (!b) { b = document.createElement("span"); b.className = "badge"; btn.appendChild(b); }
+        b.textContent = n;
+      } else if (b) b.remove();
+    });
+  };
+  setBadge("prompts", state.promptsUnread || 0);
+  setBadge("messages", state.unread || 0);
+  document.querySelectorAll(".icon-btn").forEach(btn => {
+    if ((btn.getAttribute("onclick") || "") !== "go('messages')") return;
+    let d = btn.querySelector(".dot");
+    if (state.unread > 0) {
+      if (!d) { d = document.createElement("span"); d.className = "dot"; btn.appendChild(d); }
+      d.textContent = state.unread;
+    } else if (d) d.remove();
+  });
+}
 
 /* ---------------- routing ---------------- */
 function go(page, id) { state.route = { page, id: id || null }; render(); window.scrollTo(0, 0); }
@@ -128,7 +159,7 @@ async function render() {
     else toast("Gagal menghubungkan YouTube: " + (ytParams.get("reason") || "unknown") + ".", "error");
     state.route = { page: "connection", id: null };
   }
-  await Promise.all([loadProjects(), loadUnread()]);
+  await Promise.all([loadProjects(), loadUnread(), loadPromptsUnread()]);
   renderShell(app);
   await renderPage();
   maybeShowOwnerPopup();
@@ -153,7 +184,7 @@ function renderShell(app) {
         navItem("connection", I.plug, "Connection") +
         navItem("templates", I.template, "Project Templates") +
         navItem("bible", I.book, "Bible") +
-        navItem("prompts", I.chat, "Prompts") +
+        navItem("prompts", I.chat, "Prompts", state.promptsUnread > 0 ? state.promptsUnread : null) +
         navItem("provider", I.cloud, "Provider") +
         navItem("skills", I.tool, "Skill and Tool") +
         '<div class="nav-sep">Projects</div>' + projItems +
@@ -385,17 +416,27 @@ async function pageOwner(page) {
     const cls = p.status === "active" ? "green" : p.status === "archived" ? "gray" : "amber";
     return "<tr><td><b>" + esc(p.name) + "</b></td><td><span class=\"pill " + cls + "\">" + esc(p.status || "—") + "</span></td>" +
       "<td>" + fmtDate(p.updated_at) + "</td><td><div class=\"row\"><div class=\"progress\"><i style=\"width:" + prog + "%\"></i></div><b>" + prog + "%</b></div></td>" +
+      "<td>" + (typeof p.readiness_score === "number" ? '<span class="pill ' + (p.ready ? "green" : "amber") + '">' + esc(p.readiness_score) + "</span>" : "—") + "</td>" +
       "<td class=\"muted\">" + (missing ? esc(missing) : "—") + "</td>" +
       "<td><button class=\"btn ghost sm\" onclick=\"go('project','" + esc(p.id) + "')\">Open</button></td></tr>";
   }).join("");
   const items = ac.items || [];
-  const actionHtml = items.length ? items.map(it =>
+  const verifiedItems = ac.verified || [];
+  const actionRow = (it, showComplete) =>
     '<div class="list-item"><div class="space-between"><div><b>' + esc(it.title) + '</b>' +
     (it.risk ? ' <span class="pill ' + (it.risk === "high" ? "red" : it.risk === "medium" ? "amber" : "blue") + '">' + esc(it.risk) + "</span>" : "") +
+    (it.source ? ' <span class="kbd-tag">' + esc(it.source) + "</span>" : "") +
     '<div class="muted small">' + esc(it.why || "") + (it.deadline ? " · Deadline: " + esc(it.deadline) : "") + '</div>' +
     (it.steps ? '<div class="small muted">' + esc(Array.isArray(it.steps) ? it.steps.join(" → ") : it.steps) + "</div>" : "") +
-    '</div><button class="btn sm" data-ac="' + esc(it.id) + '">Complete</button></div></div>').join("")
+    (it.status === "needs_attention" ? '<div class="small" style="color:var(--red)">Needs attention — verifikasi gagal, masih terbuka.</div>' : "") +
+    '</div><div class="row">' +
+    (showComplete ? '<button class="btn sm" data-ac="' + esc(it.id) + '">Complete</button>' : '<span class="pill green">VERIFIED</span>') +
+    (it.source === "stored" && showComplete ? '<button class="btn ghost sm" style="color:var(--red)" data-ac-cancel="' + esc(it.id) + '">Batalkan</button>' : "") +
+    "</div></div></div>";
+  const actionHtml = items.length ? items.map(it => actionRow(it, true)).join("")
     : '<p class="empty">Tidak ada aksi tertunda. Semua sistem berjalan baik.</p>';
+  const verifiedHtml = verifiedItems.length ? verifiedItems.map(it => actionRow(it, false)).join("") : "";
+  const projOptions = state.projects.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + "</option>").join("");
   const steps = onb.steps || [];
   const stepsHtml = steps.map(s =>
     '<div class="check"><span class="box ' + (s.done ? "done" : "todo") + '">' + (s.done ? "✓" : "") + "</span>" +
@@ -425,10 +466,22 @@ async function pageOwner(page) {
     statCard(I.plus, "Total Posts", ov.total_posts ?? "—", "") +
     "</div>" +
     '<div class="two-col mt16"><div class="card"><div class="space-between"><h2>Project Summary</h2></div>' +
-    '<div style="overflow-x:auto"><table><thead><tr><th>Project Name</th><th>Status</th><th>Last Updated</th><th>Progress</th><th>Missing</th><th></th></tr></thead><tbody>' +
-    (rows || '<tr><td colspan="6"><p class="empty">Belum ada project.</p></td></tr>') + "</tbody></table></div></div>" +
-    '<div><div class="card"><h3>Action Center</h3><p class="muted small mb8">Hal yang perlu perhatian Anda.</p>' + actionHtml + "</div>" +
+    '<div style="overflow-x:auto"><table><thead><tr><th>Project Name</th><th>Status</th><th>Last Updated</th><th>Progress</th><th>Readiness</th><th>Missing</th><th></th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="7"><p class="empty">Belum ada project.</p></td></tr>') + "</tbody></table></div></div>" +
+    '<div><div class="card"><h3>Action Center</h3><p class="muted small mb8">Hal yang perlu perhatian Anda.</p>' + actionHtml +
+    (verifiedHtml ? '<h3 class="mt16 mb8">Terverifikasi</h3>' + verifiedHtml : "") +
+    '<h3 class="mt16 mb8">Buat Aksi</h3>' +
+    '<div class="field"><label>Title</label><input id="ac-title" placeholder="Judul aksi"></div>' +
+    '<div class="field"><label>Why</label><input id="ac-why" placeholder="Kenapa perlu dilakukan"></div>' +
+    '<div class="form-grid"><div class="field"><label>Project</label><select id="ac-project"><option value="">— Tanpa project —</option>' + projOptions + '</select></div>' +
+    '<div class="field"><label>Risk</label><select id="ac-risk"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select></div></div>' +
+    '<div class="field"><label>Steps</label><textarea id="ac-steps" rows="2" placeholder="Langkah persis, satu per baris"></textarea></div>' +
+    '<div class="form-grid"><div class="field"><label>Deadline</label><input id="ac-deadline" placeholder="mis. 2026-12-10"></div>' +
+    '<div class="field"><label>Verify method</label><select id="ac-method"><option value="custom">custom</option><option value="connection_active">connection_active</option><option value="schedule_ok">schedule_ok</option><option value="bible_no_conflict">bible_no_conflict</option><option value="provider_key_set">provider_key_set</option></select></div></div>' +
+    '<div class="field" id="ac-ref-wrap" style="display:none"><label>Verify ref (ID koneksi / jadwal / bible / provider)</label><input id="ac-ref" placeholder="mis. 5"></div>' +
+    '<button class="btn" id="ac-create">Buat Aksi</button><div id="ac-msg" class="mt8"></div></div>' +
     '<div class="card mt16"><h3>Checklist — Onboarding Wizard Progress</h3><p class="muted small">' + (onb.done || 0) + " of " + (onb.total || steps.length) + ' selesai</p>' + stepsHtml +
+    '<h3 class="mt16 mb8">Project Checklists</h3><p class="muted small">Checklist tiap project (dihitung dari state nyata — klik project untuk melihat rinciannya).</p><div id="oc-projects"></div>' +
     '<button class="btn secondary btn-block mt12" onclick="go(\'add-project\')">Continue Setup →</button></div></div></div>' +
     '<div class="grid grid2 mt16">' +
     '<div class="card"><h3>Global Automation</h3><p class="muted small">Mengaktifkan atau menonaktifkan semua otomasi di semua project.</p>' +
@@ -451,23 +504,112 @@ async function pageOwner(page) {
     (logRows(loginLog.login_log, Object.keys((loginLog.login_log || [{}])[0] || {}).slice(0, 4)) || '<tr><td><p class="empty">Tidak ada login tercatat.</p></td></tr>') +
     "</tbody></table></div></div></div>";
 
-  // Action Center complete
+  // Action Center complete — SEMUA id terhitung (conn-, sched-,
+  // conflict-, prov-) ke /resolve; hanya id numerik (stored) ke /complete.
   $$("[data-ac]", page).forEach(b => b.onclick = async () => {
     const id = b.dataset.ac;
     b.disabled = true;
     try {
-      const d = String(id).startsWith("conn-")
+      const isComputed = /^(conn|sched|conflict|prov)-/.test(String(id));
+      const d = isComputed
         ? await apiPost("/api/owner/action-center/" + encodeURIComponent(id) + "/resolve", {})
         : await apiPost("/api/owner/action-center/" + encodeURIComponent(id) + "/complete", {});
       toast(d.message || ("Item " + (d.status || "selesai") + "."), "ok");
       renderPage();
     } catch (e) { apiErrorToast(e); b.disabled = false; }
   });
+  // Action Center cancel — hanya item stored; item terhitung tidak bisa
+  // dihapus (cara menghilangkannya: perbaiki kondisi penyebabnya).
+  $$("[data-ac-cancel]", page).forEach(b => b.onclick = async () => {
+    try { await apiDel("/api/owner/action-center/" + encodeURIComponent(b.dataset.acCancel)); toast("Aksi dibatalkan.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  const acMethod = $("#ac-method", page);
+  if (acMethod) acMethod.onchange = () => {
+    $("#ac-ref-wrap", page).style.display = acMethod.value === "custom" ? "none" : "";
+  };
+  const acCreate = $("#ac-create", page);
+  if (acCreate) acCreate.onclick = async () => {
+    const title = $("#ac-title", page).value.trim();
+    if (!title) { toast("Isi Title.", "error"); return; }
+    try {
+      await apiPost("/api/owner/action-center", {
+        title, why: $("#ac-why", page).value.trim(),
+        project_id: $("#ac-project", page).value || undefined,
+        risk: $("#ac-risk", page).value,
+        steps: $("#ac-steps", page).value.trim(),
+        deadline: $("#ac-deadline", page).value.trim() || undefined,
+        verify_method: acMethod.value,
+        verify_ref: acMethod.value === "custom" ? undefined : ($("#ac-ref", page).value.trim() || undefined),
+      });
+      toast("Aksi dibuat.", "ok"); renderPage();
+    } catch (e) { apiErrorToast(e); }
+  };
   // Onboarding mark done
   $$("[data-onb]", page).forEach(b => b.onclick = async () => {
     try { await apiPost("/api/owner/onboarding/" + encodeURIComponent(b.dataset.onb) + "/done", {}); toast("Step selesai.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
   });
+  // Project Checklists (tambahan 12): daftar project yang bisa di-expand.
+  // State expand + cache checklist disimpan di `state` (module-level)
+  // supaya tidak hilang saat renderPage() me-render ulang halaman.
+  // Checklist diambil LAZY saat expand (GET /api/projects/{id}/checklist
+  // yang sudah ada) dan di-cache selama halaman ini — expand kedua tidak
+  // fetch ulang. Tampilan read-only: item jadi done otomatis dari state
+  // nyata, tidak ada Mark done di sini.
+  if (!state.ownerChecklists) state.ownerChecklists = {};
+  if (!state.ownerExpanded) state.ownerExpanded = {};
+  const ocDetailHtml = (pid) => {
+    const cached = state.ownerChecklists[pid];
+    if (!cached) return '<p class="muted small">Memuat…</p>';
+    if (cached.error) return '<p class="small" style="color:var(--red)">Gagal memuat checklist: ' + esc(cached.error) + "</p>" +
+      '<div class="row"><button class="btn ghost sm" data-oc-less="' + esc(pid) + '">Show less</button></div>';
+    const items = (cached.checklist || []).map(c =>
+      '<div class="check"><span class="box ' + (c.done ? "done" : "todo") + '">' + (c.done ? "✓" : "") + "</span>" +
+      "<div><b>" + esc(c.label) + "</b></div></div>").join("");
+    return (items || '<p class="empty">Checklist kosong.</p>') +
+      '<p class="muted small">' + (cached.done || 0) + " of " + (cached.total || (cached.checklist || []).length) + " selesai</p>" +
+      '<div class="row"><button class="btn sm" onclick="go(\'project\',\'' + esc(pid) + '\')">Open project</button>' +
+      '<button class="btn ghost sm" data-oc-less="' + esc(pid) + '">Show less</button></div>';
+  };
+  const ocSectionHtml = () => {
+    if (!projects.length) return '<p class="empty">Belum ada project.</p>';
+    return projects.map(p => {
+      const prog = typeof p.progress === "number" ? (p.progress <= 1 ? Math.round(p.progress * 100) : Math.round(p.progress)) : 0;
+      const cached = state.ownerChecklists[p.id];
+      const txt = cached && !cached.error ? cached.done + " of " + cached.total + " selesai" : prog + "%";
+      const open = !!state.ownerExpanded[p.id];
+      return '<div class="list-item" data-oc-toggle="' + esc(p.id) + '" style="cursor:pointer"><div class="space-between"><div><b>' + esc(p.name) + "</b> " +
+        '<span class="muted small">' + txt + '</span><div class="row"><div class="progress"><i style="width:' + prog + '%"></i></div></div></div>' +
+        "<span>" + (open ? "▾" : "▸") + "</span></div></div>" +
+        (open ? '<div class="mt8">' + ocDetailHtml(p.id) + "</div>" : "");
+    }).join("");
+  };
+  const renderOcSection = () => {
+    const el = $("#oc-projects", page);
+    if (!el) return;
+    el.innerHTML = ocSectionHtml();
+    $$("[data-oc-toggle]", el).forEach(b => b.onclick = async () => {
+      const pid = Number(b.dataset.ocToggle);
+      const willOpen = !state.ownerExpanded[pid];
+      state.ownerExpanded[pid] = willOpen;
+      if (willOpen && !state.ownerChecklists[pid]) {
+        renderOcSection();
+        try {
+          const d = await apiGet("/api/projects/" + encodeURIComponent(pid) + "/checklist");
+          state.ownerChecklists[pid] = d;
+        } catch (e) {
+          state.ownerChecklists[pid] = { error: (e && e.detail) || "tidak bisa memuat" };
+        }
+      }
+      renderOcSection();
+    });
+    $$("[data-oc-less]", el).forEach(b => b.onclick = () => {
+      state.ownerExpanded[Number(b.dataset.ocLess)] = false;
+      renderOcSection();
+    });
+  };
+  renderOcSection();
   // Global toggle double-confirm
   let gtArmed = false, gtTimer = null;
   const gtBtn = $("#global-toggle", page);
@@ -525,14 +667,111 @@ async function pageOwner(page) {
 }
 
 /* ================= CONNECTION ================= */
+/* Panduan koneksi YouTube (3 Des 2026): dipakai modal + Add New
+   Connection (langkah Cookie), bukan lagi kartu YouTube. */
+const YT_GUIDE_HTML =
+  '<div class="mt12"><b>Cara mendapatkan API Key</b><ol class="small mt8" style="padding-left:20px">' +
+  '<li>Buka <b>console.cloud.google.com</b> → buat/pilih project.</li>' +
+  '<li>APIs &amp; Services → Library → cari <b>YouTube Data API v3</b> → Enable.</li>' +
+  '<li>Credentials → Create Credentials → <b>API key</b> → salin.</li>' +
+  '<li>(Disarankan) batasi key: API restrictions → YouTube Data API v3 saja.</li>' +
+  '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
+  '<p class="muted small">Key hanya melihat video <b>Publik/Tidak publik</b>; video <b>Pribadi</b> butuh Cookie. Kuota gratis 10.000 unit/hari.</p>' +
+  '<b>Cara mendapatkan Cookie</b><ol class="small mt8" style="padding-left:20px">' +
+  '<li>Di browser yang sudah login YouTube (akun pemilik channel), buka <b>youtube.com</b>.</li>' +
+  '<li>Pasang ekstensi <b>Get cookies.txt LOCALLY</b> → klik ekstensi → Export → salin seluruh isi file.<br>' +
+  '<span class="muted">— atau lewat DevTools: F12 → Network → refresh → klik request youtube.com → Headers → salin seluruh isi "Cookie".</span></li>' +
+  '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
+  '<p class="muted small">Cookie = kunci akun penuh, jangan dibagikan. Bila logout/ganti password, cookie mati — tempel ulang dan verifikasi lagi.</p></div>';
+
+/* Alur + Add New Connection (3 Des 2026): LANGKAH 1 pilih platform
+   (dari GET /api/connections/platforms, lengkap dengan methods),
+   LANGKAH 2 pilih metode yang berlaku untuk platform itu. Hanya metode
+   yang ada di `methods` yang ditampilkan — platform tanpa metode
+   mendapat catatan jujur, bukan metode yang tidak bekerja. */
+function openAddConnectionModal(plats) {
+  const list = (plats.platforms || []);
+  openModal('<h3>Add New Connection</h3><p class="muted small mt8">Pilih platform:</p>' +
+    '<div class="mt12">' + list.map(p =>
+      '<div class="list-item"><div class="space-between"><div><b>' + esc(p.label) + '</b> <span class="pill ' + (p.connected > 0 ? "green" : "gray") + '">' + (p.connected || 0) + ' connected</span>' +
+      '<div class="muted small">' + ((p.methods || []).length ? "Metode: " + esc(p.methods.join(", ")) : "Belum ada metode koneksi yang terverifikasi.") + '</div></div>' +
+      '<button class="btn sm" data-pick-platform="' + esc(p.key) + '">Pilih</button></div></div>').join("") + "</div>" +
+    '<div class="row mt16" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Batal</button></div>');
+  $$("[data-pick-platform]").forEach(b => b.onclick = () => {
+    const p = list.find(x => x.key === b.dataset.pickPlatform);
+    if (p) openAddConnectionStep2(p);
+  });
+}
+
+function openAddConnectionStep2(p) {
+  const methods = p.methods || [];
+  let body = '<h3>Add New Connection — ' + esc(p.label) + '</h3>';
+  if (!methods.length) {
+    body += '<p class="muted mt12">Belum ada metode koneksi yang terverifikasi untuk ' + esc(p.label) + '.</p>' +
+      '<div class="row mt16" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Tutup</button></div>';
+    openModal(body);
+    return;
+  }
+  body += '<p class="muted small mt8">Pilih metode koneksi:</p>';
+  if (methods.includes("cookie")) {
+    body += '<div class="card mt12"><h3>Cookie</h3>' +
+      '<div class="field mt8"><label>Nama akun</label><input id="ac2-name-cookie" placeholder="Nama akun"></div>' +
+      '<div class="field"><label>Cookie (cookies.txt / header Cookie)</label><textarea id="ac2-cookie" rows="3" placeholder="Tempel isi cookies.txt atau header Cookie"></textarea></div>' +
+      (p.key === "youtube" ? '<div class="mb8"><button class="btn ghost sm" id="ac2-guide-toggle">Panduan koneksi Cookie</button><div id="ac2-guide" style="display:none">' + YT_GUIDE_HTML + '</div></div>' : "") +
+      '<button class="btn" id="ac2-save-cookie">Simpan &amp; Verifikasi</button><div id="ac2-msg-cookie" class="mt8"></div></div>';
+  }
+  if (methods.includes("oauth")) {
+    body += '<div class="card mt12"><h3>OAuth</h3><p class="muted small">Login dengan Google — bisa baca channel + upload. Butuh client OAuth yang sudah dikonfigurasi di server.</p>' +
+      '<div class="row mt8"><button class="btn" id="ac2-oauth">Hubungkan dengan Google</button></div><div id="ac2-msg-oauth" class="mt8"></div></div>';
+  }
+  if (methods.includes("api")) {
+    body += '<div class="card mt12"><h3>API Key</h3>' +
+      '<div class="field mt8"><label>Nama akun</label><input id="ac2-name-api" placeholder="Nama akun"></div>' +
+      '<div class="field"><label>API Key</label><input id="ac2-key" type="password" placeholder="API key"></div>' +
+      '<button class="btn" id="ac2-save-api">Simpan &amp; Verifikasi</button><div id="ac2-msg-api" class="mt8"></div></div>';
+  }
+  body += '<div class="row mt16" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Batal</button></div>';
+  openModal(body);
+  const saveVerify = async (method, name, extra, msgEl) => {
+    if (!name) { toast("Isi Nama akun.", "error"); return; }
+    try {
+      const c = await apiPost("/api/connections", { platform: p.key, account_name: name, ...extra, auth_method: method });
+      const v = await apiPost("/api/connections/" + encodeURIComponent(c.id) + "/verify", {});
+      if (v.verified) { closeModal(); toast(v.detail || "Terhubung — terverifikasi.", "ok"); renderPage(); }
+      else msgEl.innerHTML = '<div class="alert amber">' + esc(v.detail || "Disimpan, belum terverifikasi.") + "</div>";
+    } catch (e) { msgEl.innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
+  };
+  const guideToggle = $("#ac2-guide-toggle");
+  if (guideToggle) guideToggle.onclick = () => {
+    const g = $("#ac2-guide");
+    g.style.display = g.style.display === "none" ? "block" : "none";
+  };
+  const saveCookie = $("#ac2-save-cookie");
+  if (saveCookie) saveCookie.onclick = async () => {
+    const cookie = $("#ac2-cookie").value.trim();
+    if (!cookie) { toast("Tempel cookie.", "error"); return; }
+    await saveVerify("cookie", $("#ac2-name-cookie").value.trim(), { cookie }, $("#ac2-msg-cookie"));
+  };
+  const oauthBtn = $("#ac2-oauth");
+  if (oauthBtn) oauthBtn.onclick = async () => {
+    try { const d = await apiGet("/api/connections/youtube/oauth/start"); if (d.auth_url) window.location.href = d.auth_url; }
+    catch (e) { const m = $("#ac2-msg-oauth"); if (m) m.innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
+  };
+  const saveApi = $("#ac2-save-api");
+  if (saveApi) saveApi.onclick = async () => {
+    const key = $("#ac2-key").value.trim();
+    if (!key) { toast("Isi API Key.", "error"); return; }
+    await saveVerify("api", $("#ac2-name-api").value.trim(), { api_key: key }, $("#ac2-msg-api"));
+  };
+}
+
 async function pageConnection(page) {
   const [plats, conns] = await Promise.all([apiGet("/api/connections/platforms"), apiGet("/api/connections")]);
   const list = conns.connections || [];
   const grid = (plats.platforms || []).map(p =>
     '<div class="stat-card"><div class="space-between"><b>' + esc(p.label) + '</b>' +
     '<span class="pill ' + (p.connected > 0 ? "green" : "gray") + '">' + (p.connected || 0) + ' connected</span></div>' +
-    '<p class="muted small mt8">Platform: ' + esc(p.key) + '</p>' +
-    (p.open_url ? '<a class="small" href="' + esc(p.open_url) + '" target="_blank" rel="noopener">Open ' + esc(p.label) + ' →</a>' : "") + "</div>").join("");
+    '<p class="muted small mt8">Platform: ' + esc(p.key) + (p.methods && p.methods.length ? ' · Metode: ' + esc(p.methods.join(", ")) : ' · Belum ada metode terverifikasi') + '</p></div>').join("");
   const rows = list.map(c => {
     const healthCls = (c.health === "ok" || c.health === "healthy") ? "green" : (c.health === "unverified" || c.health === "expiring" || c.health === "warning") ? "amber" : "red";
     const stCls = c.status === "connected" ? "green" : c.status === "expired" || c.status === "error" ? "red" : "amber";
@@ -547,29 +786,15 @@ async function pageConnection(page) {
       '<button class="btn ghost sm" data-open-conn="' + esc(c.id) + '">Open Account</button>' +
       '<button class="btn ghost sm" style="color:var(--red)" data-del-conn="' + esc(c.id) + '">Delete</button></td></tr>';
   }).join("");
-  const platOptions = (plats.platforms || []).map(p => '<option value="' + esc(p.key) + '">' + esc(p.label) + "</option>").join("");
-  // Kartu YouTube (2 Des 2026): metode login = API Key atau Cookie saja
-  // (OAuth diparkir atas perintah akhi — backend tetap ada, tidak tampil di UI).
+  // Kartu YouTube: hanya state terhubung yang dipertahankan (info channel,
+  // Cek channel, Cek video, Verify/Reauth, Hapus). State belum-terhubung
+  // dihapus 3 Des 2026 — penambahan kini lewat modal + Add New Connection.
   const yt = list.find(c => c.platform === "youtube");
   const ytMethodLabel = yt ? (yt.auth_method === "oauth" ? "OAuth" : yt.auth_method === "cookie" ? "Cookie" : "API Key") : "";
   const ytPill = yt && yt.status === "connected"
     ? '<span class="pill green">connected</span>'
     : yt ? '<span class="pill ' + (yt.status === "error" ? "red" : "amber") + '">' + esc(yt.status === "unverified" ? "belum terverifikasi" : yt.status || "—") + '</span>'
     : '<span class="pill gray">belum terhubung</span>';
-  const ytGuideHtml =
-    '<div class="mt12"><b>Cara mendapatkan API Key</b><ol class="small mt8" style="padding-left:20px">' +
-    '<li>Buka <b>console.cloud.google.com</b> → buat/pilih project.</li>' +
-    '<li>APIs &amp; Services → Library → cari <b>YouTube Data API v3</b> → Enable.</li>' +
-    '<li>Credentials → Create Credentials → <b>API key</b> → salin.</li>' +
-    '<li>(Disarankan) batasi key: API restrictions → YouTube Data API v3 saja.</li>' +
-    '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
-    '<p class="muted small">Key hanya melihat video <b>Publik/Tidak publik</b>; video <b>Pribadi</b> butuh Cookie. Kuota gratis 10.000 unit/hari.</p>' +
-    '<b>Cara mendapatkan Cookie</b><ol class="small mt8" style="padding-left:20px">' +
-    '<li>Di browser yang sudah login YouTube (akun pemilik channel), buka <b>youtube.com</b>.</li>' +
-    '<li>Pasang ekstensi <b>Get cookies.txt LOCALLY</b> → klik ekstensi → Export → salin seluruh isi file.<br>' +
-    '<span class="muted">— atau lewat DevTools: F12 → Network → refresh → klik request youtube.com → Headers → salin seluruh isi "Cookie".</span></li>' +
-    '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
-    '<p class="muted small">Cookie = kunci akun penuh, jangan dibagikan. Bila logout/ganti password, cookie mati — tempel ulang dan verifikasi lagi.</p></div>';
   const ytBtns = yt ? (
     (yt.auth_method === "oauth"
       ? '<button class="btn sm" id="yt-channel">Cek channel</button><button class="btn secondary sm" id="yt-refresh">Reauth</button>'
@@ -587,47 +812,18 @@ async function pageConnection(page) {
     '<div id="yt-result" class="mt8"></div></div>'
     :
     '<div class="card mb16"><div class="space-between"><h2>YouTube</h2><span class="pill gray">belum terhubung</span></div>' +
-    '<p class="muted small mt8">Tiga cara login: <b>API Key</b> (untuk video Publik/Tidak publik), <b>Cookie</b> (login penuh — bisa cek video Pribadi milik sendiri), atau <b>Google OAuth</b> (baca channel + upload).</p>' +
-    '<div class="form-grid mt12"><div class="field"><label>Metode</label><select id="yt-method"><option value="api">API Key</option><option value="cookie">Cookie</option></select></div>' +
-    '<div class="field"><label>Nama akun</label><input id="yt-name" placeholder="mis. Domang\'s World" autocomplete="off"></div>' +
-    '<div class="field" id="yt-key-wrap"><label>API Key</label><input id="yt-key" type="password" placeholder="API key YouTube Data API v3" autocomplete="off"></div>' +
-    '<div class="field" id="yt-cookie-wrap" style="display:none"><label>Cookie (cookies.txt / header Cookie)</label><textarea id="yt-cookie" rows="3" placeholder="Tempel isi cookies.txt atau header Cookie dari youtube.com"></textarea></div></div>' +
-    '<div class="row mt12" style="flex-wrap:wrap;gap:8px"><button class="btn" id="yt-save">Simpan &amp; Verifikasi</button>' +
-    '<button class="btn secondary sm" id="yt-guide-toggle">Panduan</button></div>' +
-    '<div class="mt12" style="border-top:1px solid var(--border);padding-top:12px"><p class="muted small">Atau login dengan Google (OAuth) — bisa baca channel + upload. Butuh client OAuth yang sudah dikonfigurasi di server.</p>' +
-    '<div class="row mt8"><button class="btn secondary" id="yt-connect">Hubungkan YouTube (Google)</button></div></div>' +
-    '<div id="yt-guide" style="display:none">' + ytGuideHtml + '</div>' +
-    '<div id="yt-result" class="mt8"></div></div>';
+    '<p class="muted small mt8">Belum ada koneksi YouTube. Tambahkan lewat tombol <b>+ Add New Connection</b> di bawah.</p></div>';
   page.innerHTML =
     pageHead("Connection", "Kelola semua koneksi platform Anda di satu tempat") +
+    '<div class="row mb16"><button class="btn" id="add-conn">+ Add New Connection</button></div>' +
     ytCard +
     '<div class="grid grid4">' + (grid || '<p class="empty">Tidak ada platform.</p>') + "</div>" +
     '<div class="card mt16"><div class="space-between"><h2>Connections</h2></div>' +
     '<div style="overflow-x:auto"><table><thead><tr><th>Platform</th><th>Account</th><th>API Key</th><th>Auth Method</th><th>Status</th><th>Days Left</th><th>Health</th><th>Expires</th><th>Actions</th></tr></thead><tbody>' +
-    (rows || '<tr><td colspan="9"><p class="empty">Belum ada koneksi. Tambahkan akun di bawah.</p></td></tr>') + "</tbody></table></div></div>" +
-    '<div class="card mt16"><h3>Add Account</h3><p class="muted small">Tambah koneksi baru ke platform.</p>' +
-    '<div class="form-grid mt12"><div class="field"><label>Platform</label><select id="nc-platform">' + platOptions + '</select></div>' +
-    '<div class="field"><label>Account Name</label><input id="nc-name" placeholder="Nama akun"></div>' +
-    '<div class="field"><label>Auth Method</label><select id="nc-method"><option value="api">API Key</option><option value="browser">Browser</option><option value="cookie">Cookie</option></select></div>' +
-    '<div class="field" id="nc-key-wrap"><label>API Key <span class="muted">(wajib bila Auth Method = API)</span></label><input id="nc-key" type="password" placeholder="API key"></div>' +
-    '<div class="field" id="nc-cookie-wrap" style="display:none"><label>Cookie <span class="muted">(wajib bila Auth Method = Cookie)</span></label><textarea id="nc-cookie" rows="2" placeholder="Tempel cookie sesi browser"></textarea></div></div>' +
-    '<button class="btn" id="nc-add">Add Account</button><div id="nc-msg" class="mt8"></div></div>';
+    (rows || '<tr><td colspan="9"><p class="empty">Belum ada koneksi. Tambahkan lewat tombol + Add New Connection.</p></td></tr>') + "</tbody></table></div></div>";
 
-  $("#nc-method", page).onchange = () => {
-    const m = $("#nc-method", page).value;
-    $("#nc-key-wrap", page).style.display = m === "api" ? "" : "none";
-    $("#nc-cookie-wrap", page).style.display = m === "cookie" ? "" : "none";
-  };
-  $("#nc-add", page).onclick = async () => {
-    const platform = $("#nc-platform", page).value, account_name = $("#nc-name", page).value.trim();
-    const auth_method = $("#nc-method", page).value, api_key = $("#nc-key", page).value.trim();
-    const cookie = $("#nc-cookie", page).value.trim();
-    if (!account_name) { toast("Isi Account Name.", "error"); return; }
-    if (auth_method === "api" && !api_key) { toast("API key wajib bila Auth Method = API.", "error"); return; }
-    if (auth_method === "cookie" && !cookie) { toast("Cookie wajib bila Auth Method = Cookie.", "error"); return; }
-    try { await apiPost("/api/connections", { platform, account_name, api_key: api_key || undefined, cookie: cookie || undefined, auth_method }); toast("Koneksi ditambahkan.", "ok"); renderPage(); }
-    catch (e) { apiErrorToast(e); }
-  };
+  $("#add-conn", page).onclick = () => openAddConnectionModal(plats);
+
   $$("[data-verify-conn]", page).forEach(b => b.onclick = async () => {
     try {
       const d = await apiPost("/api/connections/" + encodeURIComponent(b.dataset.verifyConn) + "/verify", {});
@@ -655,43 +851,9 @@ async function pageConnection(page) {
       toast("Koneksi dihapus.", "ok"); renderPage();
     } catch (e) { apiErrorToast(e); }
   });
-  // YouTube handlers — metode API Key / Cookie + OAuth (2 Des 2026).
-  const ytConnect = $("#yt-connect", page);
-  if (ytConnect) ytConnect.onclick = async () => {
-    try { const d = await apiGet("/api/connections/youtube/oauth/start"); if (d.auth_url) window.location.href = d.auth_url; }
-    catch (e) { apiErrorToast(e); }
-  };
-  const ytMethod = $("#yt-method", page);
-  if (ytMethod) {
-    const toggleYtFields = () => {
-      const m = ytMethod.value;
-      $("#yt-key-wrap", page).style.display = m === "api" ? "" : "none";
-      $("#yt-cookie-wrap", page).style.display = m === "cookie" ? "" : "none";
-    };
-    ytMethod.onchange = toggleYtFields;
-    toggleYtFields();
-  }
-  const ytSave = $("#yt-save", page);
-  if (ytSave) ytSave.onclick = async () => {
-    const method = $("#yt-method", page).value;
-    const name = $("#yt-name", page).value.trim();
-    const key = $("#yt-key", page).value.trim();
-    const cookie = $("#yt-cookie", page).value.trim();
-    if (!name) { toast("Isi Nama akun.", "error"); return; }
-    if (method === "api" && !key) { toast("Isi API Key.", "error"); return; }
-    if (method === "cookie" && !cookie) { toast("Tempel cookie.", "error"); return; }
-    try {
-      const c = await apiPost("/api/connections", { platform: "youtube", account_name: name, api_key: method === "api" ? key : undefined, cookie: method === "cookie" ? cookie : undefined, auth_method: method });
-      const v = await apiPost("/api/connections/" + encodeURIComponent(c.id) + "/verify", {});
-      toast(v.detail || (v.verified ? "YouTube terhubung — terverifikasi." : "Disimpan, belum terverifikasi."), v.verified ? "ok" : "amber");
-      renderPage();
-    } catch (e) { apiErrorToast(e); }
-  };
-  const ytGuideToggle = $("#yt-guide-toggle", page);
-  if (ytGuideToggle) ytGuideToggle.onclick = () => {
-    const g = $("#yt-guide", page);
-    g.style.display = g.style.display === "none" ? "block" : "none";
-  };
+  // YouTube handlers — hanya state terhubung (Verify/Reauth/Cek channel/
+  // Cek video/Hapus). Penambahan YouTube kini lewat modal + Add New
+  // Connection (openAddConnectionModal).
   const ytVerify = $("#yt-verify", page);
   if (ytVerify) ytVerify.onclick = async () => {
     try {
@@ -905,8 +1067,11 @@ async function pagePrompts(page, chatId) {
     apiGet("/api/approvals?status=pending").catch(() => ({ approvals: [] })),
   ]);
   const rooms = d.chatrooms || [];
+  state.promptsUnread = d.unread_total || 0;
+  refreshNavBadges();
   const listHtml = rooms.length ? rooms.map(r =>
     '<div class="list-item"><div class="space-between"><div><b>' + esc(r.name) + "</b> " +
+    (r.unread_leader > 0 ? '<span class="badge">' + esc(r.unread_leader) + '</span> ' : "") +
     '<span class="kbd-tag">' + esc(r.kind || "general") + "</span> " + (r.pinned ? '<span class="pill green">Pinned</span>' : "") + (r.archived ? '<span class="pill gray">Archived</span>' : "") +
     (r.project_id ? '<span class="muted small"> · project: ' + esc(r.project_id) + "</span>" : "") + "</div>" +
     '<div class="row"><button class="btn sm" onclick="go(\'prompts\',\'' + esc(r.id) + '\')">Open Chat</button>' +
@@ -1035,6 +1200,10 @@ async function pageChatroom(page, id) {
       }
       if (d.risk_note) box.innerHTML += '<div class="alert amber mt8">' + esc(d.risk_note) + "</div>";
       box.scrollTop = box.scrollHeight;
+      // Jawaban owner menghapus badge lama, balasan leader yang baru
+      // menjadi unread baru — refresh angka nav supaya langsung sesuai.
+      await loadPromptsUnread();
+      refreshNavBadges();
     } catch (e) { apiErrorToast(e); }
   };
   const bindApprovals = () => $$("[data-appr2]", page).forEach(b => b.onclick = async () => {
@@ -1274,18 +1443,32 @@ async function pageMessages(page) {
   page.innerHTML =
     pageHead("Messages", "Menu Pesan — " + (inbox.unread_count || 0) + " belum dibaca", "") +
     '<div class="card mb16"><h3>Owner Messages</h3><p class="muted small">Pesan dari owner — yang belum dibaca akan muncul sebagai popup saat login sampai Anda klik “Sudah”.</p>' +
-    (om.length ? om.map(m => '<div class="list-item" style="' + (m.acked ? "" : "background:#fffbeb;border-radius:8px") + '"><div class="space-between"><div><b>' + esc(m.body || "") + "</b>" +
+    (om.length ? om.map(m => '<div class="list-item" style="' + (m.read_at ? "" : "background:#fffbeb;border-radius:8px") + '"><div class="space-between"><div><b>' + esc(m.body || "") + "</b>" +
       '<div class="muted small">' + fmtDate(m.created_at) + (m.link_url ? ' · <a href="' + esc(m.link_url) + '" target="_blank" rel="noopener">' + esc(m.button_label || "Open link") + "</a>" : "") + "</div></div>" +
-      (m.acked ? '<span class="pill green">Sudah dibaca</span>' : '<button class="btn sm" data-ack-om="' + esc(m.id) + '">Sudah</button>') + "</div></div>").join("") : '<p class="empty">Tidak ada pesan owner.</p>') + "</div>" +
+      '<div style="display:flex;gap:6px;align-items:center">' +
+      (m.read_at ? '<span class="pill gray">Read</span><button class="btn ghost sm" data-unread-om="' + esc(m.id) + '">Mark as Unread</button>' : '<button class="btn sm" data-read-om="' + esc(m.id) + '">Mark as Read</button>') +
+      (m.acked ? '<span class="pill green">Sudah dibaca</span>' : '<button class="btn sm" data-ack-om="' + esc(m.id) + '">Sudah</button>') + "</div></div></div>").join("") : '<p class="empty">Tidak ada pesan owner.</p>') + "</div>" +
     '<div class="card"><h3>Inbox</h3><p class="muted small">Unread: ' + (inbox.unread_count || 0) + (inbox.unread_by_project ? " · " + esc(JSON.stringify(inbox.unread_by_project)) : "") + "</p>" +
-    (msgs.length ? msgs.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.title || m.body || m.id) + "</b> " + levelPill(m.level) +
+    (msgs.length ? msgs.map(m => '<div class="list-item"' + (m.read_at ? "" : ' style="background:#fffbeb;border-radius:8px"') + '><div class="space-between"><div><b>' + esc(m.title || m.body || m.id) + "</b> " + levelPill(m.level) +
       (m.project_id ? ' <span class="kbd-tag">' + esc(m.project_id) + "</span>" : "") +
       (m.body && m.title ? '<div class="muted small">' + esc(m.body) + "</div>" : "") +
       '<div class="muted small">' + fmtDate(m.created_at) + "</div></div>" +
-      (m.read ? '<span class="pill gray">Read</span>' : '<button class="btn sm" data-read-msg="' + esc(m.id) + '">Mark Read</button>') + "</div></div>").join("") : '<p class="empty">Inbox kosong.</p>') + "</div>";
+      (m.read_at ? '<span class="pill gray">Read</span><button class="btn ghost sm" data-unread-msg="' + esc(m.id) + '">Mark Unread</button>' : '<button class="btn sm" data-read-msg="' + esc(m.id) + '">Mark Read</button>') + "</div></div>").join("") : '<p class="empty">Inbox kosong.</p>') + "</div>";
 
   $$("[data-read-msg]", page).forEach(b => b.onclick = async () => {
-    try { await apiPost("/api/inbox/" + encodeURIComponent(b.dataset.readMsg) + "/read", {}); toast("Ditandai sudah dibaca.", "ok"); renderPage(); }
+    try { await apiPost("/api/inbox/" + encodeURIComponent(b.dataset.readMsg) + "/read", {}); toast("Ditandai sudah dibaca.", "ok"); await loadUnread(); refreshNavBadges(); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-unread-msg]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/inbox/" + encodeURIComponent(b.dataset.unreadMsg) + "/unread", {}); toast("Ditandai belum dibaca.", "ok"); await loadUnread(); refreshNavBadges(); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-read-om]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/inbox/owner-messages/" + encodeURIComponent(b.dataset.readOm) + "/read", {}); toast("Ditandai sudah dibaca.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  });
+  $$("[data-unread-om]", page).forEach(b => b.onclick = async () => {
+    try { await apiPost("/api/inbox/owner-messages/" + encodeURIComponent(b.dataset.unreadOm) + "/unread", {}); toast("Ditandai belum dibaca.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
   });
   $$("[data-ack-om]", page).forEach(b => b.onclick = async () => {
@@ -1322,21 +1505,24 @@ async function pageAddProject(page) {
 async function pageProject(page, id) {
   if (!id) { page.innerHTML = '<div class="alert amber">Project tidak ditemukan.</div>'; return; }
   const p = await apiGet("/api/projects/" + encodeURIComponent(id));
-  const [checklist, agents, leader, tasks, schedules, bibles] = await Promise.all([
+  const [checklist, agents, leader, tasks, schedules, bibles, leaderRules, projConns] = await Promise.all([
     apiGet("/api/projects/" + encodeURIComponent(id) + "/checklist").catch(() => ({ checklist: [], done: 0, total: 0 })),
     apiGet("/api/projects/" + encodeURIComponent(id) + "/agents").catch(() => ({ agents: [] })),
     apiGet("/api/projects/" + encodeURIComponent(id) + "/leader").catch(() => null),
     apiGet("/api/projects/" + encodeURIComponent(id) + "/tasks").catch(() => ({ tasks: [] })),
     apiGet("/api/projects/" + encodeURIComponent(id) + "/schedules").catch(() => ({ schedules: [] })),
     apiGet("/api/bibles").catch(() => ({ bibles: [] })),
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/leader/rules").catch(() => ({ rules: [] })),
+    apiGet("/api/projects/" + encodeURIComponent(id) + "/connections").catch(() => ({ connections: [] })),
   ]);
   const cl = checklist.checklist || [];
   const assignedBibles = (bibles.bibles || []).filter(b => Array.isArray(b.projects) && b.projects.includes(id));
-  const tab = state.projectTab || "overview";
+  // Tab 'holidays' dihapus (tambahan 11): isinya pindah ke dalam tab calendar.
+  const tab = (state.projectTab === "holidays" ? "calendar" : state.projectTab) || "overview";
   const tabBtn = (key, label) => '<button class="tab' + (tab === key ? " active" : "") + '" data-ptab="' + key + '">' + label + "</button>";
   page.innerHTML =
     pageHead(p.name || "Project", p.description || "Tidak ada deskripsi", '<span class="pill ' + (p.status === "active" ? "green" : "gray") + '">' + esc(p.status || "—") + "</span>") +
-    '<div class="tabs">' + tabBtn("overview", "Overview") + tabBtn("tasks", "Tasks") + tabBtn("scheduler", "Scheduler") + tabBtn("log", "Log") + tabBtn("other", "Other") + tabBtn("gallery", "Gallery") + tabBtn("stats", "Stats") + tabBtn("calendar", "Content Calendar") + tabBtn("ab", "A/B Tests") + tabBtn("holidays", "Holidays") + "</div>" +
+    '<div class="tabs">' + tabBtn("overview", "Overview") + tabBtn("tasks", "Tasks") + tabBtn("scheduler", "Scheduler") + tabBtn("log", "Log") + tabBtn("other", "Other") + tabBtn("gallery", "Gallery") + tabBtn("stats", "Stats") + tabBtn("calendar", "Content Calendar") + tabBtn("ab", "A/B Tests") + "</div>" +
     '<div id="proj-tab"></div>';
   $$("[data-ptab]", page).forEach(b => b.onclick = () => { state.projectTab = b.dataset.ptab; renderPage(); });
 
@@ -1350,10 +1536,8 @@ async function pageProject(page, id) {
     box.innerHTML =
       '<div class="grid grid2">' +
       '<div class="card"><h3>Description</h3><p class="muted small">' + esc(p.description || "Tidak ada deskripsi.") + '</p>' +
-      '<div class="field mt12"><label>Edit Description</label><textarea id="pd-desc" rows="3">' + esc(p.description || "") + '</textarea></div>' +
-      '<div class="form-grid"><div class="field"><label>Niche</label><input id="pd-niche" value="' + esc(p.niche || "") + '"></div>' +
-      '<div class="field"><label>Timezone</label><input id="pd-tz" value="' + esc(p.timezone || "") + '"></div></div>' +
-      '<button class="btn" id="pd-save">Save</button><div id="pd-msg" class="mt8"></div></div>' +
+      '<div class="row mt8"><span class="kbd-tag">Niche: ' + esc(p.niche || "—") + '</span><span class="kbd-tag">Timezone: ' + esc(p.timezone || "—") + '</span></div>' +
+      '<div class="row mt12"><button class="btn" id="pd-edit">Edit</button></div><div id="pd-msg" class="mt8"></div></div>' +
       '<div class="card"><h3>Checklist</h3><p class="muted small">' + (checklist.done || 0) + " of " + (checklist.total || cl.length) + ' selesai</p>' +
       cl.map(c => '<div class="check"><span class="box ' + (c.done ? "done" : "todo") + '">' + (c.done ? "✓" : "") + "</span><div><b>" + esc(c.label || c.key) + "</b></div></div>").join("") +
       '<h3 class="mt16 mb8">Automation</h3><div class="row"><button class="toggle' + (p.automation_enabled ? " on" : "") + '" id="pa-toggle"></button><span><b>' + (p.automation_enabled ? "ON" : "OFF") + "</b></span></div>" +
@@ -1367,17 +1551,40 @@ async function pageProject(page, id) {
           (leader.task ? '<div class="muted small">Task: ' + esc(leader.task) + "</div>" : "") +
           (leader.role ? '<div class="muted small">Role: ' + esc(leader.role) + "</div>" : "") + "</div>" +
           '<div class="row"><button class="btn sm" id="leader-check">Check</button><button class="btn secondary sm" id="leader-summary">Daily Summary</button></div></div>' +
-          '<div id="leader-result" class="mt12"></div>'
+          '<div id="leader-result" class="mt12"></div>' +
+          '<div class="field mt12"><label>Aturan Leader (satu per baris)</label><textarea id="leader-rules" rows="4" placeholder="Aturan leader project ini...">' + esc((leaderRules.rules || []).join("\n")) + '</textarea></div>' +
+          '<div class="row"><button class="btn sm" id="leader-rules-save">Save Aturan</button><button class="btn sm" id="leader-tick">Jalankan Leader Tick</button></div><div id="leader-rules-msg" class="mt8"></div>'
         : '<p class="muted small">Belum ada leader untuk project ini.</p>') + "</div>" +
       '<div class="card mt16"><h3>Agents</h3><div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Role</th><th>Jobdesk</th><th>Status</th><th>Last Worked</th><th></th></tr></thead><tbody>' +
       (agentRows || '<tr><td colspan="6"><p class="empty">Belum ada agent.</p></td></tr>') + "</tbody></table></div>" +
-      (leader ? '<button class="btn secondary mt12" id="decide-agents">Decide Agents (Leader)</button>' : "") + "</div>";
+      (leader ? '<button class="btn secondary mt12" id="decide-agents">Decide Agents (Leader)</button>' : "") + "</div>" +
+      '<div class="card mt16"><h3>Koneksi Platform</h3><p class="muted small">Koneksi tanpa project = bisa dipakai semua project; bila project ini sudah punya koneksi tertaut untuk satu platform, hanya koneksi tertaut itu yang dipakai.</p>' +
+      ((projConns.connections || []).length ? (projConns.connections || []).map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.platform) + '</b> — ' + esc(c.account_name || "—") + ' <span class="pill ' + (c.status === "connected" ? "green" : c.status === "error" ? "red" : "gray") + '">' + esc(c.status || "—") + "</span>" + (c.linked ? ' <span class="pill blue">Tertaut</span>' : "") + "</div>" +
+        '<button class="btn ghost sm" data-conn-link="' + esc(c.id) + '" data-linked="' + (c.linked ? "true" : "false") + '">' + (c.linked ? "Lepas" : "Hubungkan") + "</button></div></div>").join("") : '<p class="muted small">Belum ada koneksi di akun ini — tambah di menu Connection.</p>') + "</div>";
 
-    $("#pd-save", box).onclick = async () => {
-      try {
-        await apiPut("/api/projects/" + encodeURIComponent(id), { name: p.name, description: $("#pd-desc", box).value.trim(), niche: $("#pd-niche", box).value.trim() || undefined, timezone: $("#pd-tz", box).value.trim() || undefined });
-        $("#pd-msg", box).innerHTML = '<div class="alert green">Project disimpan.</div>'; refresh();
-      } catch (e) { apiErrorToast(e); }
+    // Edit project lewat modal (3 Des 2026): semua field (name,
+    // description, niche, timezone) diedit di sini; kartu hanya read-only.
+    // Field yang dikosongkan owner dikirim dengan nilai lamanya (kecuali
+    // description yang memang boleh kosong) — jangan sampai PUT menimpa
+    // data dengan string kosong diam-diam.
+    $("#pd-edit", box).onclick = () => {
+      openModal('<h3>Edit Project</h3>' +
+        '<div class="field mt12"><label>Name</label><input id="ep-name" value="' + esc(p.name || "") + '"></div>' +
+        '<div class="field"><label>Description</label><textarea id="ep-desc" rows="3">' + esc(p.description || "") + '</textarea></div>' +
+        '<div class="field"><label>Niche</label><input id="ep-niche" value="' + esc(p.niche || "") + '"></div>' +
+        '<div class="field"><label>Timezone</label><input id="ep-tz" value="' + esc(p.timezone || "") + '" placeholder="Asia/Jakarta"><p class="muted small">Contoh: Asia/Jakarta, America/New_York</p></div>' +
+        '<div class="row" style="justify-content:flex-end"><button class="btn secondary" id="ep-cancel">Batal</button><button class="btn" id="ep-save">Simpan</button></div>');
+      $("#ep-cancel").onclick = () => closeModal();
+      $("#ep-save").onclick = async () => {
+        const name = $("#ep-name").value.trim() || p.name;
+        const description = $("#ep-desc").value.trim();
+        const niche = $("#ep-niche").value.trim() || p.niche || "";
+        const timezone = $("#ep-tz").value.trim() || p.timezone || "Asia/Jakarta";
+        try {
+          await apiPut("/api/projects/" + encodeURIComponent(id), { name, description, niche, timezone });
+          closeModal(); toast("Project disimpan.", "ok"); refresh();
+        } catch (e) { apiErrorToast(e); }
+      };
     };
     $("#pa-toggle", box).onclick = async () => {
       const target = !p.automation_enabled;
@@ -1423,6 +1630,27 @@ async function pageProject(page, id) {
       try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/leader/decide-agents", {}); toast("Agents created: " + (d.agents_created ?? "?") + ".", "ok"); refresh(); }
       catch (e) { apiErrorToast(e); }
     };
+    const lrs = $("#leader-rules-save", box);
+    if (lrs) lrs.onclick = async () => {
+      try {
+        const rules = $("#leader-rules", box).value.split("\n").map(s => s.trim()).filter(Boolean);
+        await apiPost("/api/projects/" + encodeURIComponent(id) + "/leader/rules", { rules });
+        $("#leader-rules-msg", box).innerHTML = '<div class="alert green">Aturan leader disimpan.</div>';
+      } catch (e) { apiErrorToast(e); }
+    };
+    const lt = $("#leader-tick", box);
+    if (lt) lt.onclick = async () => {
+      try { const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/leader/tick", {}); $("#leader-result", box).innerHTML = '<div class="codebox">' + esc(JSON.stringify(d, null, 2)) + "</div>"; }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-conn-link]", box).forEach(b => b.onclick = async () => {
+      try {
+        const cid = b.dataset.connLink;
+        if (b.dataset.linked === "true") await apiDel("/api/projects/" + encodeURIComponent(id) + "/connections/" + encodeURIComponent(cid));
+        else await apiPost("/api/projects/" + encodeURIComponent(id) + "/connections/" + encodeURIComponent(cid), {});
+        toast(b.dataset.linked === "true" ? "Tautan dilepas." : "Koneksi ditautkan.", "ok"); refresh();
+      } catch (e) { apiErrorToast(e); }
+    });
   }
 
   if (tab === "tasks") {
@@ -1432,6 +1660,7 @@ async function pageProject(page, id) {
       (list.length ? list.map(t => '<div class="list-item"><div class="space-between"><div><b>' + esc(t.title) + "</b> " +
         '<span class="pill ' + (t.status === "done" ? "green" : t.status === "failed" ? "red" : t.status === "needs_owner" ? "amber" : "blue") + '">' + esc(t.status || "—") + "</span>" +
         (t.kind ? ' <span class="kbd-tag">' + esc(t.kind) + "</span>" : "") +
+        (t.agent_name ? ' <span class="muted small">· ' + esc(t.agent_name) + "</span>" : "") +
         (t.revision != null ? ' <span class="muted small">rev ' + esc(t.revision) + "</span>" : "") + "</div>" +
         '<div class="row"><select data-task-status="' + esc(t.id) + '">' + ["pending", "running", "done", "failed", "needs_owner"].map(s => '<option value="' + s + '"' + (t.status === s ? " selected" : "") + ">" + s + "</option>").join("") + "</select>" +
         '<button class="btn ghost sm" data-revise="' + esc(t.id) + '">Revise</button></div></div></div>').join("") : '<p class="empty">Belum ada task.</p>') +
@@ -1460,7 +1689,7 @@ async function pageProject(page, id) {
       '<div class="card"><h3>Scheduler</h3><p class="muted small">Waktu ditampilkan dalam WIB untuk perbandingan.</p>' +
       (list.length ? list.map(s => '<div class="list-item"><div class="space-between"><div><b>' + esc(s.name) + '</b> ' +
         '<span class="pill ' + (s.enabled ? "green" : "gray") + '">' + (s.enabled ? "Enabled" : "Disabled") + "</span>" +
-        '<div class="muted small">Time: ' + esc(s.time) + " (" + esc(s.timezone || p.timezone || "Asia/Jakarta") + ") · WIB: " + esc(s.wib || s.wib_label || "—") +
+        '<div class="muted small">Time: ' + esc(s.time) + " (" + esc(s.timezone || p.timezone || "Asia/Jakarta") + ") · WIB: " + esc(s.wib || s.wib_label || "—") + " · Days: " + esc(s.days || "setiap hari") +
         " · Task: " + esc(s.task || "—") + " · Last run: " + fmtDate(s.last_run_at) + " (" + esc(s.last_status || "—") + ") · Retries: " + esc(s.retry_count ?? 0) + (s.dry_run_done ? " · Dry-run done" : "") + "</div></div>" +
         '<div class="row"><button class="btn ghost sm" data-sch-toggle="' + esc(s.id) + '" data-enabled="' + (s.enabled ? "false" : "true") + '">' + (s.enabled ? "Disable" : "Enable") + "</button>" +
         '<button class="btn ghost sm" data-sch-dry="' + esc(s.id) + '">Dry-Run</button>' +
@@ -1470,13 +1699,14 @@ async function pageProject(page, id) {
       '<h3 class="mt16 mb8">Create Schedule</h3><div class="form-grid"><div class="field"><label>Name</label><input id="ns-name" placeholder="Nama jadwal"></div>' +
       '<div class="field"><label>Time (HH:MM)</label><input id="ns-time" type="time" value="09:00"></div>' +
       '<div class="field"><label>Timezone</label><select id="ns-tz"><option value="Asia/Jakarta">Asia/Jakarta (WIB)</option><option value="Asia/Makassar">Asia/Makassar (WITA)</option><option value="Asia/Jayapura">Asia/Jayapura (WIT)</option><option value="UTC">UTC</option><option value="America/New_York">America/New_York (ET)</option></select></div>' +
+      '<div class="field"><label>Days (opsional)</label><input id="ns-days" placeholder="mis. Tue,Thu,Sat — kosongkan = setiap hari"></div>' +
       '<div class="field"><label>Task</label><input id="ns-task" placeholder="Tugas yang dijalankan"></div></div>' +
       '<button class="btn" id="ns-add">Create Schedule</button><div id="ns-msg" class="mt8"></div></div>';
     $("#ns-add", box).onclick = async () => {
       const name = $("#ns-name", box).value.trim(), time = $("#ns-time", box).value;
       if (!name || !time) { toast("Isi nama dan waktu jadwal.", "error"); return; }
       try {
-        const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules", { name, time, timezone: $("#ns-tz", box).value, task: $("#ns-task", box).value.trim() || undefined });
+        const d = await apiPost("/api/projects/" + encodeURIComponent(id) + "/schedules", { name, time, timezone: $("#ns-tz", box).value, days: $("#ns-days", box).value.trim() || undefined, task: $("#ns-task", box).value.trim() || undefined });
         $("#ns-msg", box).innerHTML = '<div class="alert green">Jadwal dibuat — WIB: ' + esc(d.wib || d.wib_label || "—") + "</div>";
         refresh();
       } catch (e) { apiErrorToast(e); }
@@ -1616,9 +1846,80 @@ async function pageProject(page, id) {
   }
 
   if (tab === "calendar") {
-    const cal = await apiGet("/api/projects/" + encodeURIComponent(id) + "/calendar").catch(() => ({ calendar: [] }));
+    const [view, cal, h] = await Promise.all([
+      apiGet("/api/projects/" + encodeURIComponent(id) + "/calendar-view").catch(() => ({ marks: [], summary: {}, from: "", to: "" })),
+      apiGet("/api/projects/" + encodeURIComponent(id) + "/calendar").catch(() => ({ calendar: [] })),
+      apiGet("/api/projects/" + encodeURIComponent(id) + "/holidays").catch(() => ({ holidays: [] })),
+    ]);
+    const marks = view.marks || [];
     const items = cal.calendar || [];
+    const hols = h.holidays || [];
+    const KIND_COLOR = { holiday: "#dc2626", priority: "#16a34a", low: "#9ca3af", event: "#d97706", schedule: "#2563eb", content: "#7c3aed" };
+    const KIND_LABEL = { holiday: "Libur — tidak ada aktivitas", priority: "Prioritas eksekusi lebih", low: "Minat pelanggan rendah", event: "Event", schedule: "Jadwal berjalan", content: "Konten terjadwal" };
+    const MONTHS = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+    const nowD = new Date();
+    const todayStr = nowD.getFullYear() + "-" + String(nowD.getMonth() + 1).padStart(2, "0") + "-" + String(nowD.getDate()).padStart(2, "0");
+    if (!state.calMonth || state.calMonth < todayStr.slice(0, 7)) state.calMonth = todayStr.slice(0, 7);
+    if (!state.calHidden) state.calHidden = {};
+    const byDate = {};
+    marks.forEach(m => { (byDate[m.date] = byDate[m.date] || []).push(m); });
+    const shiftMonth = (ym, delta) => {
+      let [y, m] = ym.split("-").map(Number);
+      m += delta;
+      while (m < 1) { y -= 1; m += 12; }
+      while (m > 12) { y += 1; m -= 12; }
+      return y + "-" + String(m).padStart(2, "0");
+    };
+    const detailHtml = () => {
+      if (!state.calSelected) return '<p class="muted small">Klik tanggal untuk melihat detail.</p>';
+      const list = byDate[state.calSelected] || [];
+      let h = "<b>" + esc(state.calSelected) + "</b>";
+      if (!list.length) return h + '<p class="muted small">Tidak ada tanda di tanggal ini.</p>';
+      return h + list.map(m => '<div class="list-item"><div><span class="cal-dot" style="background:' + KIND_COLOR[m.kind] + '"></span> <b>' + esc(m.title) + "</b> " +
+        '<span class="pill gray">' + esc(KIND_LABEL[m.kind] || m.kind) + "</span>" +
+        (m.note ? '<div class="muted small">' + esc(m.note) + "</div>" : "") +
+        '<div class="muted small">Sumber: ' + esc(m.source || "—") + "</div></div></div>").join("");
+    };
+    const drawCal = () => {
+      const wrap = $("#cal-grid-wrap", box);
+      if (!wrap) return;
+      const [y, mo] = state.calMonth.split("-").map(Number);
+      const startOff = (new Date(y, mo - 1, 1).getDay() + 6) % 7;
+      const dim = new Date(y, mo, 0).getDate();
+      let cells = "";
+      for (let i = 0; i < 42; i++) {
+        const dnum = i - startOff + 1;
+        if (dnum < 1 || dnum > dim) { cells += '<div class="cal-cell empty"></div>'; continue; }
+        const ds = y + "-" + String(mo).padStart(2, "0") + "-" + String(dnum).padStart(2, "0");
+        const dots = (byDate[ds] || []).filter(m => !state.calHidden[m.kind])
+          .map(m => '<span class="cal-dot" title="' + esc(m.title) + '" style="background:' + KIND_COLOR[m.kind] + '"></span>').join("");
+        cells += '<div class="cal-cell' + (state.calSelected === ds ? " sel" : "") + (ds === todayStr ? " today" : "") + '" data-cal-date="' + ds + '"><div class="cal-num">' + dnum + '</div><div class="cal-dots">' + dots + "</div></div>";
+      }
+      const minM = (view.from || "").slice(0, 7), maxM = (view.to || "").slice(0, 7);
+      wrap.innerHTML =
+        '<div class="cal-nav"><button class="btn ghost sm" id="cal-prev"' + (minM && state.calMonth <= minM ? " disabled" : "") + '>‹ Prev</button><b>' + MONTHS[mo - 1] + " " + y + '</b><button class="btn ghost sm" id="cal-next"' + (maxM && state.calMonth >= maxM ? " disabled" : "") + '>Next ›</button></div>' +
+        '<div class="cal-grid">' + ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"].map(w => '<div class="cal-head">' + w + "</div>").join("") + cells + "</div>" +
+        '<div class="cal-detail">' + detailHtml() + "</div>";
+      $("#cal-prev", wrap).onclick = () => { state.calMonth = shiftMonth(state.calMonth, -1); drawCal(); };
+      $("#cal-next", wrap).onclick = () => { state.calMonth = shiftMonth(state.calMonth, 1); drawCal(); };
+      $$("[data-cal-date]", wrap).forEach(c => c.onclick = () => { state.calSelected = c.dataset.calDate; drawCal(); });
+    };
+    const evList = marks.filter(m => ["event", "priority", "low"].includes(m.kind) && m.id != null);
     box.innerHTML =
+      '<div class="card"><h3>Kalender Bulanan</h3><p class="muted small">12 bulan ke depan — libur nasional + event belanja sudah diisi (tanggal nyata, disusun leader). Klik tanggal untuk detail.</p>' +
+      '<div id="cal-grid-wrap"></div>' +
+      '<div class="cal-legend-row">' + Object.keys(KIND_LABEL).map(k =>
+        '<label class="cal-legend"><input type="checkbox" data-cal-kind="' + k + '"' + (state.calHidden[k] ? "" : " checked") + '> <span class="cal-dot" style="background:' + KIND_COLOR[k] + '"></span> ' + esc(KIND_LABEL[k]) + "</label>").join("") + "</div></div>" +
+      '<div class="card"><h3>Event Kalender</h3><p class="muted small">Event seed (tanggal tetap, sumber seed) tidak bisa dihapus — tanggalnya akan muncul lagi saat kalender dibuka. Event owner/leader bisa dihapus.</p>' +
+      (evList.length ? evList.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.title) + "</b> " +
+        '<span class="pill gray">' + esc(KIND_LABEL[m.kind]) + "</span>" +
+        '<div class="muted small">' + esc(m.date) + (m.note ? " · " + esc(m.note) : "") + " · Sumber: " + esc(m.source || "—") + "</div></div>" +
+        ((m.source === "owner" || m.source === "leader") ? '<button class="btn ghost sm" style="color:var(--red)" data-del-ev="' + esc(m.id) + '">Delete</button>' : "") + "</div></div>").join("") : '<p class="empty">Belum ada event.</p>') +
+      '<h3 class="mt16 mb8">Tambah Event</h3><div class="form-grid"><div class="field"><label>Date</label><input id="ev-date" type="date"></div>' +
+      '<div class="field"><label>Jenis</label><select id="ev-kind"><option value="event">Event</option><option value="priority">Prioritas eksekusi lebih</option><option value="low">Minat pelanggan rendah</option></select></div>' +
+      '<div class="field"><label>Judul</label><input id="ev-title" placeholder="Judul event"></div>' +
+      '<div class="field"><label>Keterangan</label><input id="ev-note" placeholder="Keterangan (opsional)"></div></div>' +
+      '<button class="btn" id="ev-add">Tambah Event</button></div>' +
       '<div class="card"><h3>Content Calendar</h3>' +
       (items.length ? items.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.title) + "</b> " +
         (c.kind ? '<span class="kbd-tag">' + esc(c.kind) + "</span>" : "") + (c.status ? ' <span class="pill blue">' + esc(c.status) + "</span>" : "") +
@@ -1628,7 +1929,25 @@ async function pageProject(page, id) {
       '<div class="field"><label>Title</label><input id="cal-title" placeholder="Judul konten"></div>' +
       '<div class="field"><label>Kind (opsional)</label><input id="cal-kind" placeholder="mis. post, video"></div>' +
       '<div class="field"><label>Status (opsional)</label><input id="cal-status" placeholder="mis. draft, scheduled"></div></div>' +
-      '<button class="btn" id="cal-add">Add to Calendar</button></div>';
+      '<button class="btn" id="cal-add">Add to Calendar</button></div>' +
+      '<div class="card"><h3>Holidays</h3><p class="muted small">Hari libur project — scheduler tidak menjalankan tugas di tanggal ini.</p>' +
+      (hols.length ? hols.map(x => '<div class="list-item"><div class="space-between"><div><b>' + esc(x.name) + "</b><div class=\"muted small\">" + fmtDateOnly(x.date) + "</div></div>" +
+        '<button class="btn ghost sm" style="color:var(--red)" data-del-hol="' + esc(x.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada hari libur.</p>') +
+      '<h3 class="mt16 mb8">Add Holiday</h3><div class="form-grid"><div class="field"><label>Date</label><input id="hol-date" type="date"></div>' +
+      '<div class="field"><label>Name</label><input id="hol-name" placeholder="Nama hari libur"></div></div>' +
+      '<button class="btn" id="hol-add">Add Holiday</button></div>';
+    drawCal();
+    $$("[data-cal-kind]", box).forEach(cb => cb.onchange = () => { state.calHidden[cb.dataset.calKind] = !cb.checked; drawCal(); });
+    $("#ev-add", box).onclick = async () => {
+      const date = $("#ev-date", box).value, title = $("#ev-title", box).value.trim();
+      if (!date || !title) { toast("Isi tanggal dan judul.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/calendar-events", { date, kind: $("#ev-kind", box).value, title, note: $("#ev-note", box).value.trim() }); toast("Event ditambahkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-del-ev]", box).forEach(b => b.onclick = async () => {
+      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar-events/" + encodeURIComponent(b.dataset.delEv)); toast("Event dihapus.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
     $("#cal-add", box).onclick = async () => {
       const date = $("#cal-date", box).value, title = $("#cal-title", box).value.trim();
       if (!date || !title) { toast("Isi tanggal dan judul.", "error"); return; }
@@ -1637,6 +1956,16 @@ async function pageProject(page, id) {
     };
     $$("[data-del-cal]", box).forEach(b => b.onclick = async () => {
       try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar/" + encodeURIComponent(b.dataset.delCal)); toast("Item kalender dihapus.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    });
+    $("#hol-add", box).onclick = async () => {
+      const date = $("#hol-date", box).value, name = $("#hol-name", box).value.trim();
+      if (!date || !name) { toast("Isi tanggal dan nama.", "error"); return; }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/holidays", { date, name }); toast("Hari libur ditambahkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    $$("[data-del-hol]", box).forEach(b => b.onclick = async () => {
+      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/holidays/" + encodeURIComponent(b.dataset.delHol)); toast("Hari libur dihapus.", "ok"); refresh(); }
       catch (e) { apiErrorToast(e); }
     });
   }
@@ -1683,27 +2012,6 @@ async function pageProject(page, id) {
     });
   }
 
-  if (tab === "holidays") {
-    const h = await apiGet("/api/projects/" + encodeURIComponent(id) + "/holidays").catch(() => ({ holidays: [] }));
-    const list = h.holidays || [];
-    box.innerHTML =
-      '<div class="card"><h3>Holidays</h3><p class="muted small">Hari libur project — scheduler tidak menjalankan tugas di tanggal ini.</p>' +
-      (list.length ? list.map(x => '<div class="list-item"><div class="space-between"><div><b>' + esc(x.name) + "</b><div class=\"muted small\">" + fmtDateOnly(x.date) + "</div></div>" +
-        '<button class="btn ghost sm" style="color:var(--red)" data-del-hol="' + esc(x.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada hari libur.</p>') +
-      '<h3 class="mt16 mb8">Add Holiday</h3><div class="form-grid"><div class="field"><label>Date</label><input id="hol-date" type="date"></div>' +
-      '<div class="field"><label>Name</label><input id="hol-name" placeholder="Nama hari libur"></div></div>' +
-      '<button class="btn" id="hol-add">Add Holiday</button></div>';
-    $("#hol-add", box).onclick = async () => {
-      const date = $("#hol-date", box).value, name = $("#hol-name", box).value.trim();
-      if (!date || !name) { toast("Isi tanggal dan nama.", "error"); return; }
-      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/holidays", { date, name }); toast("Hari libur ditambahkan.", "ok"); refresh(); }
-      catch (e) { apiErrorToast(e); }
-    };
-    $$("[data-del-hol]", box).forEach(b => b.onclick = async () => {
-      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/holidays/" + encodeURIComponent(b.dataset.delHol)); toast("Hari libur dihapus.", "ok"); refresh(); }
-      catch (e) { apiErrorToast(e); }
-    });
-  }
 }
 
 /* ---------------- boot ---------------- */

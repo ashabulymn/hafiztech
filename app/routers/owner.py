@@ -1,12 +1,20 @@
 """Owner Space: overview, Action Center, onboarding, global toggle,
 user management + send-message, login/activity logs, system change log,
 leader limits (global, in Action Center)."""
+import json
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..auth import OwnerAccount, log_activity, require_owner
-from ..db import LEADER_FORBIDDEN, connect, now_iso, row_to_dict
-from ..services import inbox_message
+from ..db import LEADER_FORBIDDEN, connect, now_iso, row_to_dict, utcnow
+from ..services import (
+    DEFAULT_LEADER_RULES,
+    get_account_leader_rules,
+    inbox_message,
+    project_readiness,
+)
 
 router = APIRouter(prefix="/api/owner", tags=["owner"])
 
@@ -15,6 +23,7 @@ def _project_progress(conn, project: dict) -> dict:
     from ..routers.projects import compute_checklist
     checklist = compute_checklist(conn, project)
     done = sum(1 for c in checklist if c["done"])
+    readiness = project_readiness(conn, project)
     return {
         "id": project["id"], "name": project["name"],
         "status": project["status"],
@@ -22,6 +31,8 @@ def _project_progress(conn, project: dict) -> dict:
         "progress": round(100 * done / max(len(checklist), 1)),
         "missing": [c["label"] for c in checklist if not c["done"]],
         "updated_at": project["created_at"],
+        "readiness_score": readiness["score"],
+        "ready": readiness["ready"],
     }
 
 
@@ -120,29 +131,66 @@ def _computed_actions(conn, account_id: int) -> list:
     return actions
 
 
-def _verify(conn, method: str, ref, account_id: int) -> bool:
+def _not_expired(exp) -> bool:
+    """True bila expires_at kosong atau masih di masa depan. Dipakai
+    verifikasi koneksi — status 'connected' saja tidak cukup."""
+    if not exp:
+        return True
+    try:
+        dt = datetime.fromisoformat(str(exp))
+    except Exception:
+        return str(exp) >= now_iso()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt > utcnow()
+
+
+def _verify(conn, method: str, ref, account_id: int) -> tuple:
+    """Verifikasi dengan tes sungguhan terhadap state nyata. Mengembalikan
+    (lolos, alasan): alasan jujur dipakai pesan NEEDS_ATTENTION. Bila
+    method butuh ref tapi ref kosong (baris lama tanpa verify_ref),
+    verifikasi GAGAL — jangan pernah memverifikasi ID yang salah."""
     if method == "connection_active":
+        if not ref:
+            return False, "tidak ada referensi verifikasi"
         row = conn.execute(
-            "SELECT status FROM connections WHERE id = ? AND account_id = ?",
+            "SELECT status, expires_at FROM connections WHERE id = ? AND account_id = ?",
             (ref, account_id)).fetchone()
-        return bool(row and row["status"] == "connected")
+        if not row:
+            return False, "koneksi tidak ditemukan"
+        if row["status"] != "connected":
+            return False, f"koneksi berstatus {row['status']}"
+        if not _not_expired(row["expires_at"]):
+            return False, f"koneksi sudah kedaluwarsa ({row['expires_at']})"
+        return True, "koneksi aktif dan belum kedaluwarsa"
     if method == "schedule_ok":
+        if not ref:
+            return False, "tidak ada referensi verifikasi"
         row = conn.execute(
             "SELECT last_status FROM schedules WHERE id = ?", (ref,)).fetchone()
-        return bool(row and row["last_status"] != "failed")
+        if not row:
+            return False, "jadwal tidak ditemukan"
+        return (row["last_status"] != "failed",
+                "jadwal terakhir gagal" if row["last_status"] == "failed" else "jadwal OK")
     if method == "bible_no_conflict":
+        if not ref:
+            return False, "tidak ada referensi verifikasi"
         n = conn.execute(
             "SELECT COUNT(*) FROM bible_rules WHERE bible_id = ? AND status = 'conflicted'",
             (ref,)).fetchone()[0]
-        return n == 0
+        return n == 0, (f"masih ada {n} aturan bertentangan" if n else "tidak ada konflik")
     if method == "provider_key_set":
+        if not ref:
+            return False, "tidak ada referensi verifikasi"
         row = conn.execute(
             "SELECT api_key FROM providers WHERE id = ? AND account_id = ?",
             (ref, account_id)).fetchone()
-        return bool(row and row["api_key"])
+        if not row:
+            return False, "provider tidak ditemukan"
+        return bool(row["api_key"]), ("belum ada API key" if not row["api_key"] else "API key terisi")
     if method == "custom":
-        return True
-    return False
+        return True, "verifikasi manual owner"
+    return False, f"metode verifikasi tidak dikenal: {method}"
 
 
 @router.get("/action-center")
@@ -152,8 +200,10 @@ def action_center(account: dict = Depends(require_owner)):
             "SELECT * FROM action_items WHERE account_id = ? ORDER BY id", (account["id"],)).fetchall()]
         for s in stored:
             s["source"] = "stored"
-        items = _computed_actions(conn, account["id"]) + stored
-    return {"items": items}
+        actionable = [s for s in stored if s["status"] in ("open", "needs_attention")]
+        verified = [s for s in stored if s["status"] == "verified"]
+        items = _computed_actions(conn, account["id"]) + actionable
+    return {"items": items, "verified": verified}
 
 
 class ActionItemIn(BaseModel):
@@ -164,52 +214,116 @@ class ActionItemIn(BaseModel):
     steps: str = ""
     deadline: str | None = None
     verify_method: str = "custom"
+    verify_ref: str | None = None
 
 
 @router.post("/action-center")
 def create_action_item(body: ActionItemIn, account: dict = Depends(require_owner)):
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO action_items (account_id, title, why, project_id, risk, steps, deadline, verify_method, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+            "INSERT INTO action_items (account_id, title, why, project_id, risk, steps, deadline, verify_method, verify_ref, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
             (account["id"], body.title, body.why, body.project_id, body.risk,
-             body.steps, body.deadline, body.verify_method, now_iso()),
+             body.steps, body.deadline, body.verify_method, body.verify_ref, now_iso()),
         )
+        log_activity(account["id"], "action_center_create",
+                     f"Action dibuat: {body.title}", conn=conn)
         return {"id": cur.lastrowid, "status": "open"}
 
 
-@router.post("/action-center/{item_id}/complete")
-def complete_action_item(item_id: int, account: dict = Depends(require_owner)):
-    """Mark complete -> AUTO-RETEST with the real verify method."""
+@router.delete("/action-center/{item_id}")
+def cancel_action_item(item_id: int, account: dict = Depends(require_owner)):
+    """Batalkan item STORED (owner). Item terhitung tidak bisa dihapus —
+    mereka turunan dari kondisi; cara menghilangkannya adalah memperbaiki
+    kondisi penyebabnya."""
     with connect() as conn:
         item = row_to_dict(conn.execute(
             "SELECT * FROM action_items WHERE id = ? AND account_id = ?",
             (item_id, account["id"])).fetchone())
         if not item:
             raise HTTPException(status_code=404, detail="Action item tidak ditemukan")
-        ok = _verify(conn, item["verify_method"], item.get("project_id") or item["id"], account["id"])
+        if item["status"] in ("verified", "cancelled"):
+            return {"id": item_id, "status": item["status"],
+                    "message": f"Item sudah {item['status']}."}
+        conn.execute(
+            "UPDATE action_items SET status = 'cancelled', decided_at = ? WHERE id = ?",
+            (now_iso(), item_id),
+        )
+        log_activity(account["id"], "action_center_cancel",
+                     f"Action dibatalkan: {item['title']}", conn=conn)
+    return {"id": item_id, "status": "cancelled"}
+
+
+@router.post("/action-center/{item_id}/complete")
+def complete_action_item(item_id: int, account: dict = Depends(require_owner)):
+    """Mark complete -> AUTO-RETEST dengan verify method sungguhan (gaya
+    ASY §11). Lolos -> VERIFIED + activity log; gagal -> NEEDS_ATTENTION +
+    alasan jujur, item tetap terbuka. Ref yang dipakai adalah verify_ref
+    item — bukan project_id atau id item."""
+    with connect() as conn:
+        item = row_to_dict(conn.execute(
+            "SELECT * FROM action_items WHERE id = ? AND account_id = ?",
+            (item_id, account["id"])).fetchone())
+        if not item:
+            raise HTTPException(status_code=404, detail="Action item tidak ditemukan")
+        if item["status"] in ("verified", "cancelled"):
+            return {"id": item_id, "status": item["status"],
+                    "message": f"Item sudah {item['status']}."}
+        ok, detail = _verify(conn, item["verify_method"],
+                             item.get("verify_ref"), account["id"])
         status = "verified" if ok else "needs_attention"
         conn.execute(
             "UPDATE action_items SET status = ?, decided_at = ? WHERE id = ?",
             (status, now_iso(), item_id),
         )
-    return {"id": item_id, "status": status,
+        if ok:
+            log_activity(account["id"], "action_center_verified",
+                         f"Action terverifikasi: {item['title']} ({detail})", conn=conn)
+    return {"id": item_id, "status": status, "detail": detail,
             "message": "VERIFIED — lolos retest." if ok else
-                       "NEEDS_ATTENTION — verifikasi gagal, item tetap terbuka."}
+                       f"NEEDS_ATTENTION — {detail}, item tetap terbuka."}
 
 
 @router.post("/action-center/{item_id}/resolve")
 def resolve_computed_action(item_id: str, account: dict = Depends(require_owner)):
-    """Resolve a computed action by re-running its verification."""
+    """Resolve a computed action by re-running its verification. Untuk
+    conn-: bila koneksi OAuth kedaluwarsa, coba refresh token dulu, baru
+    verifikasi ulang. Refresh gagal -> needs_attention + alasan jujur,
+    aksi tetap terbuka."""
     kind, _, ref = item_id.partition("-")
     method = {"conn": "connection_active", "sched": "schedule_ok",
               "conflict": "bible_no_conflict", "prov": "provider_key_set"}.get(kind)
-    if not method:
+    if not method or not ref:
         raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+    try:
+        ref_int = int(ref)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+    detail = ""
+    if kind == "conn":
+        with connect() as conn:
+            row = row_to_dict(conn.execute(
+                "SELECT * FROM connections WHERE id = ? AND account_id = ?",
+                (ref_int, account["id"])).fetchone())
+        if not row:
+            raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+        if row.get("auth_method") == "oauth" and not _not_expired(row.get("expires_at")):
+            try:
+                from .resources import _youtube_refresh_tokens  # local import: avoid cycle
+                _youtube_refresh_tokens(row)
+                detail = "Token di-refresh, lalu diverifikasi ulang. "
+            except Exception as e:
+                return {"id": item_id, "verified": False, "status": "needs_attention",
+                        "detail": f"Refresh token gagal: {getattr(e, 'detail', str(e))} — aksi tetap terbuka."}
     with connect() as conn:
-        ok = _verify(conn, method, int(ref), account["id"])
+        ok, reason = _verify(conn, method, ref_int, account["id"])
+    if ok:
+        with connect() as conn:
+            log_activity(account["id"], "action_center_verified",
+                         f"Computed action terverifikasi: {item_id}", conn=conn)
     return {"id": item_id, "verified": ok,
-            "status": "verified" if ok else "needs_attention"}
+            "status": "verified" if ok else "needs_attention",
+            "detail": detail + reason}
 
 
 # ---------------------------------------------------------------- onboarding
@@ -317,7 +431,34 @@ def set_global_toggle(body: GlobalToggleIn, account: dict = Depends(require_owne
     return {"automation_global": body.enabled}
 
 
-# ---------------------------------------------------------------- leader limits
+# ---------------------------------------------------------------- leader rules
+class LeaderRulesIn(BaseModel):
+    rules: list
+
+
+@router.get("/leader-rules")
+def get_leader_rules(account: dict = Depends(require_owner)):
+    """Aturan tetap leader untuk akun ini. Bila belum ada yang disimpan,
+    yang berlaku adalah aturan default (perintah owner 3 Des 2026)."""
+    with connect() as conn:
+        rules = get_account_leader_rules(conn, account["id"])
+        row = conn.execute(
+            "SELECT leader_rules FROM global_settings WHERE account_id = ?",
+            (account["id"],)).fetchone()
+    custom = bool(row and row["leader_rules"])
+    return {"rules": rules, "custom": custom, "default": DEFAULT_LEADER_RULES}
+
+
+@router.post("/leader-rules")
+def set_leader_rules(body: LeaderRulesIn, account: dict = Depends(require_owner)):
+    rules = [str(r).strip() for r in body.rules if str(r).strip()]
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO global_settings (account_id, automation_global, leader_limits, leader_rules) "
+            "VALUES (?, 1, '[]', ?) ON CONFLICT(account_id) DO UPDATE SET leader_rules = excluded.leader_rules",
+            (account["id"], json.dumps(rules)),
+        )
+    return {"rules": rules}
 @router.get("/leader-limits")
 def get_leader_limits(account: dict = Depends(require_owner)):
     import json

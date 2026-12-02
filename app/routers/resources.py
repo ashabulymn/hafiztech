@@ -26,6 +26,17 @@ PLATFORM_URLS = {
     "gdrive": "https://drive.google.com", "calendar": "https://calendar.google.com",
 }
 
+# Metode koneksi yang BENAR-BENAR terverifikasi per platform (3 Des 2026)
+# — SATU-SATUNYA sumber kebenaran untuk UI modal +Add New Connection dan
+# untuk penolakan POST /api/connections. Platform lain: [] — TIDAK ADA
+# probe verifikasi yang bekerja untuk mereka saat ini, jadi tidak ada
+# metode yang ditawarkan (bukan disembunyikan: UI menampilkan catatan
+# jujur). Metode 'browser' tidak lagi ditawarkan di UI mana pun.
+PLATFORM_METHODS = {
+    "youtube": ["cookie", "oauth", "api"],
+    "github": ["api"],
+}
+
 
 def _days_left(expires_at):
     if not expires_at:
@@ -72,7 +83,8 @@ def list_platforms(account: dict = CurrentAccount):
             (account["id"],)).fetchall()}
     return {"platforms": [
         {"key": key, "label": label, "connected": counts.get(key, 0),
-         "open_url": PLATFORM_URLS.get(key, "")}
+         "open_url": PLATFORM_URLS.get(key, ""),
+         "methods": PLATFORM_METHODS.get(key, [])}
         for key, label in PLATFORMS]}
 
 
@@ -102,6 +114,13 @@ def add_connection(body: ConnectionIn, account: dict = CurrentAccount):
     tanggal kedaluwarsa 90 hari karangan."""
     if body.platform not in [p[0] for p in PLATFORMS]:
         raise HTTPException(status_code=400, detail="Platform tidak dikenal")
+    # Backend menegakkan kejujuran walau UI dilewati: hanya metode yang
+    # ada di PLATFORM_METHODS yang boleh dibuat untuk platform itu.
+    allowed = PLATFORM_METHODS.get(body.platform, [])
+    if body.auth_method not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Metode {body.auth_method} belum tersedia untuk platform {body.platform}")
     if body.auth_method == "api" and not body.api_key:
         raise HTTPException(status_code=400, detail="API key wajib diisi untuk cara submit API")
     if body.auth_method == "cookie" and not body.cookie:

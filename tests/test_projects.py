@@ -51,13 +51,17 @@ def test_create_project_auto_leader_agents_chatroom(client, owner):
     assert any(role == "leader" for _, role in roles)
     leader = [a for a in r.json()["agents"] if a["role"] == "leader"][0]
     assert leader["jobdesk"]  # jobdesk shown
-    # Project chatroom exists with the leader's interview message.
+    # Project chatroom exists; the leader's first message is a real
+    # assessment of live state (bootstrap, 3 Des 2026): it names items
+    # that are actually missing, not the old generic interview text.
     r = client.get("/api/chatrooms", headers=owner)
     room = [c for c in r.json()["chatrooms"] if c["name"] == "Auto Proj"]
     assert len(room) == 1 and room[0]["kind"] == "project"
     r = client.get(f"/api/chatrooms/{room[0]['id']}", headers=owner)
-    assert any(m["role"] == "leader" and "belum jelas" in m["body"]
+    assert any(m["role"] == "leader" and "Masih kurang" in m["body"]
+               and "Bible di-assign" in m["body"]
                for m in r.json()["messages"])
+    assert not any("belum jelas" in m["body"] for m in r.json()["messages"])
 
 
 def test_create_project_from_template(client, owner):
@@ -190,6 +194,11 @@ def test_backup_snapshot_rollback_archive(client, owner):
     assert r.json()["rolled_back_to"] == snap_id
     r = client.get(f"/api/projects/{pid}", headers=owner)
     assert r.json()["name"] == "Snap Proj"
+    # Rollback mempertahankan assignment agen pada task (agent_id dipetakan
+    # ke id agen yang baru di-insert; sebelumnya rollback gagal total dengan
+    # FK constraint karena tasks.agent_id menunjuk agents yang dihapus dulu).
+    r = client.get(f"/api/projects/{pid}/tasks", headers=owner)
+    assert any(t.get("agent_name") for t in r.json()["tasks"])
     # Archive stops automation and can be restored.
     client.post(f"/api/projects/{pid}/automation", json={"enabled": True}, headers=owner)
     r = client.post(f"/api/projects/{pid}/archive", headers=owner)
@@ -234,7 +243,11 @@ def test_gallery_stats_calendar_ab_holidays(client, owner):
         "date": "2026-12-25", "name": "Libur"}, headers=owner)
     assert r.status_code == 200
     r = client.get(f"/api/projects/{pid}/holidays", headers=owner)
-    assert len(r.json()["holidays"]) == 1
+    # Seed kalender (tambahan 11) sudah mengisi 2026-12-25 "Hari Raya Natal"
+    # lewat tick bootstrap saat project dibuat — jadi yang di-assert adalah
+    # kehadiran holiday yang baru ditambahkan, bukan jumlah total.
+    assert any(h["name"] == "Libur" and h["date"] == "2026-12-25"
+               for h in r.json()["holidays"])
 
 
 def test_leader_check_proposals_and_forbidden_execute(client, owner):

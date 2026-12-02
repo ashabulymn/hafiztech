@@ -4,6 +4,7 @@ and per-project automation. Build 3, from scratch, per BLUEPRINT-KESEPAKATAN-202
 Login: email code + Google OAuth (both degrade gracefully when unconfigured).
 No password. Invite-only multi-tenant accounts.
 """
+import asyncio
 import os
 
 from fastapi import FastAPI
@@ -13,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import settings
 from .db import init_db
 from .routers import auth, owner, projects, prompts, resources
+from .services import tick_all_automation
 
 app = FastAPI(title="HAFIZTECH", version="3.0.0")
 
@@ -24,8 +26,25 @@ STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 
 @app.on_event("startup")
-def startup():
+async def startup():
     init_db()
+    # Loop leader latar (3 Des 2026): tiap 5 menit tick semua project yang
+    # otomatisasinya ON. Dockerfile menjalankan SATU proses uvicorn tanpa
+    # --workers, jadi hanya ada satu loop yang berjalan. Matikan dengan
+    # env HAFIZTECH_LEADER_LOOP=0.
+    if os.environ.get("HAFIZTECH_LEADER_LOOP", "1") != "0":
+        asyncio.create_task(_leader_loop())
+
+
+async def _leader_loop():
+    """Background leader loop — never crashes the app: setiap tick
+    dibungkus try/except di tick_all_automation dan di sini."""
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await asyncio.to_thread(tick_all_automation)
+        except Exception:
+            pass
 
 
 @app.get("/health")

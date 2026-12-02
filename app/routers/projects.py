@@ -2,22 +2,33 @@
 scheduler, log, checklist, and the 'Other' sub-menu (backup/export,
 snapshot/rollback, archive), gallery, stats, calendar, A/B tests,
 holidays, memory."""
+import calendar as calendar_mod
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from ..auth import CurrentAccount
 from ..db import connect, now_iso, row_to_dict, utcnow
 from ..services import (
+    CALENDAR_EVENT_KINDS,
+    KIND_TO_AGENT,
+    assign_agent_for_kind,
+    build_calendar_view,
     create_leader,
     inbox_message,
     leader_check,
     leader_decide_agents,
     leader_error_report,
+    leader_tick,
+    normalize_days,
+    run_schedule_now,
     schedule_times,
+    seed_calendar_dates,
+    task_revise,
 )
+from .resources import _conn_view
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -74,8 +85,12 @@ def _get_project(conn, project_id: int, account_id: int) -> dict:
 def create_project_record(account_id: int, name: str, description: str = "",
                           template_id: int | None = None, niche: str = "") -> dict:
     """Create a project: leader is auto-created, agents + schedules come
-    from the template, and a project chatroom is opened where the leader
-    interviews the owner."""
+    from the template, and a project chatroom is opened. Bootstrap (3 Des
+    2026): leader_check + satu leader_tick langsung (best-effort, supaya
+    agen langsung bekerja tanpa menunggu loop 5 menit), lalu pesan pertama
+    chatroom ditulis SETELAH tick — penilaian nyata dari keadaan live,
+    bukan teks generik. Aturan leader akun berlaku otomatis lewat system
+    prompt (tidak ada langkah manual)."""
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO projects (account_id, name, description, template_id, niche, created_at) "
@@ -90,30 +105,64 @@ def create_project_record(account_id: int, name: str, description: str = "",
             if tpl:
                 for s in json.loads(tpl["structure"]).get("schedules", []):
                     conn.execute(
-                        "INSERT INTO schedules (project_id, name, time, timezone, task, created_at) "
-                        "VALUES (?, ?, ?, 'Asia/Jakarta', ?, ?)",
+                        "INSERT INTO schedules (project_id, name, time, timezone, task, days, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (pid, s.get("name", "Jadwal"), s.get("time", "08:00"),
-                         s.get("task", ""), now_iso()))
-        # Project chatroom: leader's first conversation asks the owner
-        # what is still unclear and how it should be done.
+                         s.get("timezone") or "Asia/Jakarta", s.get("task", ""),
+                         s.get("days") or None, now_iso()))
         cur = conn.execute(
             "INSERT INTO chatrooms (account_id, name, kind, project_id, created_at) "
             "VALUES (?, ?, 'project', ?, ?)",
             (account_id, name, pid, now_iso()))
         chatroom_id = cur.lastrowid
         conn.execute(
-            "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at) "
-            "VALUES (?, ?, 'leader', ?, ?)",
-            (chatroom_id, None,
-             f"Halo, saya Leader {name}. Saya sudah menyiapkan agen-agen yang dibutuhkan "
-             f"({', '.join(a['name'] for a in agents) or 'belum ada agen'}). "
-             "Sebelum kita mulai otomatisasi, apa yang masih belum jelas tentang project ini, "
-             "dan bagaimana Anda ingin saya menjalankannya? Silakan jawab di sini — "
-             "saya akan mencatatnya ke bible dan memory project.",
-             now_iso()))
-        conn.execute(
             "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
             (pid, now_iso(), "info", f"Project '{name}' dibuat; Leader (id {leader_id}) aktif."))
+        project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
+    # Bootstrap best-effort: pembuatan project TIDAK PERNAH gagal gara-gara ini.
+    try:
+        leader_check(pid, account_id)
+    except Exception:
+        pass
+    tick = {}
+    try:
+        tick = leader_tick(pid, account_id) or {}
+    except Exception:
+        tick = {}
+    # Pesan pertama: penilaian nyata dari checklist + hasil tick.
+    with connect() as conn:
+        checklist = compute_checklist(conn, project)
+        done = [c["label"] for c in checklist if c["done"]]
+        missing = [c["label"] for c in checklist if not c["done"]]
+        agent_names = ", ".join(a["name"] for a in agents) or "belum ada agen"
+        next_steps = []
+        if "Koneksi ke platform terhubung" in missing:
+            next_steps.append("hubungkan akun platform di menu Connection supaya konten bisa dikirim")
+        if "Provider/model dipilih" in missing:
+            next_steps.append("isi API key provider di menu Provider supaya saya bisa mulai generate")
+        if "Bible di-assign" in missing:
+            next_steps.append("saya sudah menugaskan Researcher untuk meriset bible yang cocok")
+        if "Jadwal diatur" in missing:
+            next_steps.append("saya sudah menugaskan Planner untuk membuat jadwal otomatisasi")
+        if not missing:
+            next_steps.append("semua checklist lengkap — saya siap menjalankan otomatisasi")
+        tick_line = ""
+        if tick and not tick.get("error"):
+            tick_line = (f" Tick awal: {tick.get('tasks_created', 0)} task dibuat, "
+                         f"{tick.get('tasks_executed', 0)} dijalankan, "
+                         f"{tick.get('schedules_run', 0)} jadwal jalan, "
+                         f"{tick.get('escalated', 0)} butuh owner.")
+        first_message = (
+            f"Halo, saya Leader {name}. Saya sudah memeriksa keadaan project ini.\n"
+            f"Sudah lengkap: {', '.join(done) or 'belum ada'}.\n"
+            f"Masih kurang: {', '.join(missing) or 'tidak ada — semua lengkap'}.\n"
+            f"Agen yang siap: {agent_names}."
+            f"{tick_line}\n"
+            f"Langkah berikutnya: {'; '.join(next_steps)}.")
+        conn.execute(
+            "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at) "
+            "VALUES (?, ?, 'leader', ?, ?)",
+            (chatroom_id, None, first_message, now_iso()))
         project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
         return _project_view(conn, project)
 
@@ -307,6 +356,113 @@ def leader_check_endpoint(project_id: int, account: dict = CurrentAccount):
     return leader_check(project_id, account["id"])
 
 
+@router.post("/{project_id}/leader/tick")
+def leader_tick_endpoint(project_id: int, account: dict = CurrentAccount):
+    """Jalankan satu putaran kerja leader secara manual — boleh walau
+    otomatisasi OFF (tick sendiri menghormati toggle untuk jadwal)."""
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+    return leader_tick(project_id, account["id"])
+
+
+class LeaderRulesIn(BaseModel):
+    rules: list
+
+
+@router.get("/{project_id}/leader/rules")
+def get_project_leader_rules_endpoint(project_id: int, account: dict = CurrentAccount):
+    """Aturan leader tambahan khusus project ini (boleh kosong)."""
+    from ..services import get_project_leader_rules
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        rules = get_project_leader_rules(conn, project_id)
+    return {"rules": rules}
+
+
+@router.get("/{project_id}/readiness")
+def project_readiness_endpoint(project_id: int, account: dict = CurrentAccount):
+    """Readiness project — dihitung LIVE dari state nyata (gaya ASY §11):
+    aksi owner terbuka + tugas macet + gap checklist. Karena dihitung saat
+    dibaca, readiness selalu segar setelah sebuah aksi terverifikasi."""
+    from ..services import project_readiness
+    with connect() as conn:
+        project = _get_project(conn, project_id, account["id"])
+        return project_readiness(conn, project)
+
+
+@router.post("/{project_id}/leader/rules")
+def set_project_leader_rules_endpoint(project_id: int, body: LeaderRulesIn,
+                                      account: dict = CurrentAccount):
+    rules = [str(r).strip() for r in body.rules if str(r).strip()]
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        conn.execute("UPDATE projects SET leader_rules = ? WHERE id = ?",
+                     (json.dumps(rules), project_id))
+    return {"rules": rules}
+
+
+# ---------------------------------------------------------------- project connections
+@router.get("/{project_id}/connections")
+def list_project_connections(project_id: int, account: dict = CurrentAccount):
+    """Semua koneksi akun + flag `linked` untuk project ini. Koneksi
+    tanpa project = bisa dipakai semua project; bila project sudah punya
+    koneksi tertaut untuk satu platform, hanya koneksi tertaut itu yang
+    dipakai (scheduler/tick)."""
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM connections WHERE account_id = ? ORDER BY platform, id",
+            (account["id"],)).fetchall()]
+        linked = {r["connection_id"] for r in conn.execute(
+            "SELECT connection_id FROM project_connections WHERE project_id = ?",
+            (project_id,)).fetchall()}
+    out = []
+    for r in rows:
+        view = _conn_view(r)
+        view["linked"] = r["id"] in linked
+        out.append(view)
+    return {"connections": out}
+
+
+@router.post("/{project_id}/connections/{conn_id}")
+def link_project_connection(project_id: int, conn_id: int, account: dict = CurrentAccount):
+    """Tautkan koneksi ke project (idempotent — tautan ganda tidak duplikat)."""
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        row = conn.execute(
+            "SELECT id FROM connections WHERE id = ? AND account_id = ?",
+            (conn_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+        conn.execute(
+            "INSERT OR IGNORE INTO project_connections (project_id, connection_id, created_at) "
+            "VALUES (?, ?, ?)",
+            (project_id, conn_id, now_iso()))
+        conn.execute(
+            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+            (project_id, now_iso(), "info", f"Koneksi #{conn_id} ditautkan ke project."))
+    return {"linked": True, "project_id": project_id, "connection_id": conn_id}
+
+
+@router.delete("/{project_id}/connections/{conn_id}")
+def unlink_project_connection(project_id: int, conn_id: int, account: dict = CurrentAccount):
+    """Lepas tautan koneksi dari project (koneksinya sendiri tidak dihapus)."""
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        row = conn.execute(
+            "SELECT id FROM connections WHERE id = ? AND account_id = ?",
+            (conn_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+        conn.execute(
+            "DELETE FROM project_connections WHERE project_id = ? AND connection_id = ?",
+            (project_id, conn_id))
+        conn.execute(
+            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+            (project_id, now_iso(), "info", f"Tautan koneksi #{conn_id} dilepas dari project."))
+    return {"linked": False, "project_id": project_id, "connection_id": conn_id}
+
+
 @router.post("/{project_id}/leader/working")
 def leader_working(project_id: int, body: dict, account: dict = CurrentAccount):
     """Leader working indicator (live status on the project dashboard)."""
@@ -440,23 +596,48 @@ def list_tasks(project_id: int, account: dict = CurrentAccount):
     with connect() as conn:
         _get_project(conn, project_id, account["id"])
         rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM tasks WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()]
+            "SELECT t.*, a.name AS agent_name FROM tasks t "
+            "LEFT JOIN agents a ON a.id = t.agent_id "
+            "WHERE t.project_id = ? ORDER BY t.id", (project_id,)).fetchall()]
     return {"tasks": rows}
 
 
 class TaskIn(BaseModel):
     title: str
     kind: str = ""
+    agent_id: int | None = None
 
 
 @router.post("/{project_id}/tasks")
 def create_task(project_id: int, body: TaskIn, account: dict = CurrentAccount):
     with connect() as conn:
         _get_project(conn, project_id, account["id"])
+        agent_id = body.agent_id
+        agent_name = None
+        if agent_id is None:
+            agent = assign_agent_for_kind(conn, project_id, body.kind)
+            if agent:
+                agent_id = agent["id"]
+                agent_name = agent["name"]
+        elif agent_id:
+            agent = row_to_dict(conn.execute(
+                "SELECT * FROM agents WHERE id = ? AND project_id = ?",
+                (agent_id, project_id)).fetchone())
+            agent_name = agent["name"] if agent else None
+            if not agent:
+                agent_id = None
         cur = conn.execute(
-            "INSERT INTO tasks (project_id, title, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (project_id, body.title, body.kind, now_iso(), now_iso()))
-    return {"id": cur.lastrowid, "title": body.title, "status": "pending"}
+            "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (project_id, body.title, body.kind, agent_id, now_iso(), now_iso()))
+        if agent_id is None and body.kind:
+            conn.execute(
+                "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+                (project_id, now_iso(), "leader",
+                 f"Task '{body.title}' (kind {body.kind}) dibuat tanpa agen — "
+                 f"tidak ada agen '{KIND_TO_AGENT.get(body.kind.strip().lower(), body.kind)}' di project ini."))
+    return {"id": cur.lastrowid, "title": body.title, "status": "pending",
+            "agent_id": agent_id, "agent_name": agent_name}
 
 
 class TaskStatusIn(BaseModel):
@@ -469,13 +650,21 @@ def update_task(project_id: int, task_id: int, body: TaskStatusIn, account: dict
         raise HTTPException(status_code=400, detail="Status tidak valid")
     with connect() as conn:
         _get_project(conn, project_id, account["id"])
-        row = conn.execute(
-            "SELECT id FROM tasks WHERE id = ? AND project_id = ?", (task_id, project_id)).fetchone()
-        if not row:
+        task = row_to_dict(conn.execute(
+            "SELECT * FROM tasks WHERE id = ? AND project_id = ?", (task_id, project_id)).fetchone())
+        if not task:
             raise HTTPException(status_code=404, detail="Task tidak ditemukan")
         conn.execute(
             "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
             (body.status, now_iso(), task_id))
+        if task.get("agent_id"):
+            if body.status == "running":
+                conn.execute("UPDATE agents SET status = 'working' WHERE id = ?",
+                             (task["agent_id"],))
+            elif body.status in ("done", "failed"):
+                conn.execute(
+                    "UPDATE agents SET status = 'idle', last_worked_at = ? WHERE id = ?",
+                    (now_iso(), task["agent_id"]))
         if body.status in ("done", "failed"):
             conn.execute(
                 "UPDATE agents SET last_worked_at = ? WHERE project_id = ? AND role = 'leader'",
@@ -492,16 +681,7 @@ def revise_task(project_id: int, task_id: int, account: dict = CurrentAccount):
             "SELECT * FROM tasks WHERE id = ? AND project_id = ?", (task_id, project_id)).fetchone())
         if not task:
             raise HTTPException(status_code=404, detail="Task tidak ditemukan")
-        revision = task["revision"] + 1
-        status = "needs_owner" if revision >= 3 else task["status"]
-        conn.execute(
-            "UPDATE tasks SET revision = ?, status = ?, updated_at = ? WHERE id = ?",
-            (revision, status, now_iso(), task_id))
-        if revision >= 3:
-            inbox_message(account["id"], project_id, "urgent",
-                          f"[Leader] Task '{task['title']}' sudah 3x revisi dan masih gagal — butuh tindakan owner.",
-                          conn=conn)
-    return {"task_id": task_id, "revision": revision, "status": status}
+        return task_revise(conn, account["id"], project_id, task)
 
 
 # ---------------------------------------------------------------- scheduler
@@ -512,6 +692,7 @@ def list_schedules(project_id: int, account: dict = CurrentAccount):
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM schedules WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()]
         for r in rows:
+            r["days"] = r.get("days") or ""
             r.update(schedule_times(r["time"], r["timezone"]))
     return {"schedules": rows}
 
@@ -521,6 +702,7 @@ class ScheduleIn(BaseModel):
     time: str
     timezone: str = "Asia/Jakarta"
     task: str = ""
+    days: str = ""
 
 
 @router.post("/{project_id}/schedules")
@@ -529,22 +711,30 @@ def create_schedule(project_id: int, body: ScheduleIn, account: dict = CurrentAc
         datetime.strptime(body.time, "%H:%M")
     except ValueError:
         raise HTTPException(status_code=400, detail="Format jam harus HH:MM")
+    try:
+        days = normalize_days(body.days)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     with connect() as conn:
         _get_project(conn, project_id, account["id"])
         cur = conn.execute(
-            "INSERT INTO schedules (project_id, name, time, timezone, task, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (project_id, body.name, body.time, body.timezone, body.task, now_iso()))
-    return {"id": cur.lastrowid, **schedule_times(body.time, body.timezone)}
+            "INSERT INTO schedules (project_id, name, time, timezone, task, days, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project_id, body.name, body.time, body.timezone, body.task, days or None, now_iso()))
+    return {"id": cur.lastrowid, "days": days, **schedule_times(body.time, body.timezone)}
 
 
 @router.put("/{project_id}/schedules/{schedule_id}")
 def update_schedule(project_id: int, schedule_id: int, body: ScheduleIn, account: dict = CurrentAccount):
+    try:
+        days = normalize_days(body.days)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     with connect() as conn:
         _get_project(conn, project_id, account["id"])
         conn.execute(
-            "UPDATE schedules SET name = ?, time = ?, timezone = ?, task = ? WHERE id = ? AND project_id = ?",
-            (body.name, body.time, body.timezone, body.task, schedule_id, project_id))
-    return {"updated": schedule_id, **schedule_times(body.time, body.timezone)}
+            "UPDATE schedules SET name = ?, time = ?, timezone = ?, task = ?, days = ? WHERE id = ? AND project_id = ?",
+            (body.name, body.time, body.timezone, body.task, days or None, schedule_id, project_id))
+    return {"updated": schedule_id, "days": days, **schedule_times(body.time, body.timezone)}
 
 
 @router.delete("/{project_id}/schedules/{schedule_id}")
@@ -589,9 +779,9 @@ def dry_run_schedule(project_id: int, schedule_id: int, account: dict = CurrentA
 
 @router.post("/{project_id}/schedules/{schedule_id}/run")
 def run_schedule(project_id: int, schedule_id: int, account: dict = CurrentAccount):
-    """Run a schedule now. The internal pipeline executes for real (task,
-    log, stats, notification); external posting happens only when a
-    connected platform account exists for the task's target."""
+    """Run a schedule now. The shared pipeline (services.run_schedule_now)
+    executes for real; external posting happens only when a connected
+    platform account effective for this project exists for the target."""
     with connect() as conn:
         project = _get_project(conn, project_id, account["id"])
         sched = row_to_dict(conn.execute(
@@ -600,42 +790,7 @@ def run_schedule(project_id: int, schedule_id: int, account: dict = CurrentAccou
             raise HTTPException(status_code=404, detail="Jadwal tidak ditemukan")
         if not project["automation_enabled"]:
             raise HTTPException(status_code=400, detail="Otomatisasi project sedang OFF.")
-        target = (sched["task"] or "").lower()
-        platforms = [p for p, _ in
-                     [("tiktok", "tiktok"), ("youtube", "youtube"), ("instagram", "instagram"),
-                      ("facebook", "facebook"), ("shopee", "shopee")] if p in target]
-        connected = []
-        if platforms:
-            connected = [dict(r) for r in conn.execute(
-                "SELECT platform FROM connections WHERE account_id = ? AND status = 'connected'",
-                (account["id"],)).fetchall()]
-        posted = bool(platforms and any(c["platform"] in platforms for c in connected))
-        today = utcnow().date().isoformat()
-        conn.execute(
-            "UPDATE schedules SET last_run_at = ?, last_status = ?, retry_count = 0 WHERE id = ?",
-            (now_iso(), "completed" if posted else "completed_no_post", schedule_id))
-        conn.execute(
-            "INSERT INTO tasks (project_id, title, kind, status, result_url, created_at, updated_at) "
-            "VALUES (?, ?, 'scheduled', 'done', ?, ?, ?)",
-            (project_id, sched["task"] or sched["name"],
-             f"posted:{posted}", now_iso(), now_iso()))
-        conn.execute(
-            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
-            (project_id, now_iso(), "info",
-             f"Jadwal '{sched['name']}' dijalankan: "
-             + ("ter-posting ke platform yang terhubung." if posted
-                else "selesai internal — belum ter-posting (tidak ada akun platform terhubung untuk target ini).")))
-        conn.execute(
-            "INSERT INTO content_stats (project_id, date, views, likes, followers, posts) "
-            "VALUES (?, ?, 0, 0, 0, ?) ON CONFLICT(project_id, date) DO UPDATE SET posts = posts + excluded.posts",
-            (project_id, today, 1 if posted else 0))
-        if posted:
-            inbox_message(account["id"], project_id, "info",
-                          f"Konten '{sched['task'] or sched['name']}' ter-posting.",
-                          link_url=None, conn=conn)
-    return {"schedule_id": schedule_id, "status": "completed", "posted": posted,
-            "note": "Ter-posting." if posted else
-                    "Selesai internal — hubungkan akun platform target agar benar-benar ter-posting."}
+        return run_schedule_now(conn, project, sched, account["id"])
 
 
 @router.post("/{project_id}/schedules/{schedule_id}/retry")
@@ -780,20 +935,26 @@ def rollback_snapshot(project_id: int, snapshot_id: int, account: dict = Current
         conn.execute(
             "UPDATE projects SET name = ?, description = ?, niche = ?, timezone = ? WHERE id = ?",
             (p["name"], p.get("description", ""), p.get("niche", ""), p.get("timezone", "Asia/Jakarta"), project_id))
-        for table in ("agents", "tasks", "schedules"):
+        # Hapus tasks DULU: tasks.agent_id REFERENCES agents(id), jadi hapus
+        # agents sebelum tasks melanggar FK (tick/bootstrap meng-assign task
+        # ke agen). Urutan insert tetap agents -> tasks.
+        for table in ("tasks", "agents", "schedules"):
             conn.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_id,))
+        agent_ids = {}
         for a in data.get("agents", []):
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO agents (project_id, name, role, jobdesk, status, last_worked_at, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (project_id, a["name"], a["role"], a.get("jobdesk", ""), a.get("status", "idle"),
                  a.get("last_worked_at"), a.get("created_at", now_iso())))
+            agent_ids[a["id"]] = cur.lastrowid
         for t in data.get("tasks", []):
             conn.execute(
-                "INSERT INTO tasks (project_id, title, kind, status, revision, result_url, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO tasks (project_id, title, kind, status, revision, result_url, agent_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project_id, t["title"], t.get("kind", ""), t.get("status", "pending"),
-                 t.get("revision", 0), t.get("result_url"), t.get("created_at", now_iso()),
+                 t.get("revision", 0), t.get("result_url"), agent_ids.get(t.get("agent_id")),
+                 t.get("created_at", now_iso()),
                  t.get("updated_at", now_iso())))
         for s in data.get("schedules", []):
             conn.execute(
@@ -905,6 +1066,84 @@ def delete_calendar(project_id: int, item_id: int, account: dict = CurrentAccoun
         _get_project(conn, project_id, account["id"])
         conn.execute("DELETE FROM content_calendar WHERE id = ? AND project_id = ?", (item_id, project_id))
     return {"deleted": item_id}
+
+
+@router.get("/{project_id}/calendar-view")
+def calendar_view(project_id: int, account: dict = CurrentAccount,
+                  from_: str | None = Query(default=None, alias="from"),
+                  to: str | None = Query(default=None, alias="to")):
+    """Kalender gabungan per tanggal: libur (merah) + event/prioritas/
+    minat-rendah + jadwal terhitung + konten terjadwal. Default: awal
+    bulan ini s.d. akhir bulan 12 bulan ke depan. Seed tanggal nyata
+    dijalankan dulu (idempotent, best-effort)."""
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        try:
+            seed_calendar_dates(conn, project_id)
+        except Exception:
+            pass
+        today = utcnow().date()
+        if from_ is None:
+            date_from = today.replace(day=1)
+        else:
+            try:
+                date_from = date.fromisoformat(from_)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="from harus YYYY-MM-DD")
+        if to is None:
+            y, m = today.year, today.month + 12
+            while m > 12:
+                y += 1
+                m -= 12
+            last = calendar_mod.monthrange(y, m)[1]
+            date_to = date(y, m, last)
+        else:
+            try:
+                date_to = date.fromisoformat(to)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="to harus YYYY-MM-DD")
+        if date_from > date_to:
+            raise HTTPException(status_code=400, detail="from harus <= to")
+        view = build_calendar_view(conn, project_id,
+                                   date_from.isoformat(), date_to.isoformat())
+    return {"from": date_from.isoformat(), "to": date_to.isoformat(), **view}
+
+
+class CalendarEventIn(BaseModel):
+    date: str
+    kind: str
+    title: str
+    note: str = ""
+
+
+@router.post("/{project_id}/calendar-events")
+def add_calendar_event(project_id: int, body: CalendarEventIn,
+                       account: dict = CurrentAccount):
+    if body.kind not in CALENDAR_EVENT_KINDS:
+        raise HTTPException(
+            status_code=400,
+            detail="kind harus salah satu: " + ", ".join(CALENDAR_EVENT_KINDS))
+    try:
+        date.fromisoformat(body.date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date harus YYYY-MM-DD")
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        cur = conn.execute(
+            "INSERT INTO calendar_events (project_id, date, kind, title, note, "
+            "source, created_at) VALUES (?, ?, ?, ?, ?, 'owner', ?)",
+            (project_id, body.date, body.kind, body.title, body.note, now_iso()))
+    return {"id": cur.lastrowid}
+
+
+@router.delete("/{project_id}/calendar-events/{event_id}")
+def delete_calendar_event(project_id: int, event_id: int,
+                          account: dict = CurrentAccount):
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        conn.execute("DELETE FROM calendar_events WHERE id = ? AND project_id = ?",
+                     (event_id, project_id))
+    return {"deleted": event_id}
 
 
 @router.get("/{project_id}/ab-tests")

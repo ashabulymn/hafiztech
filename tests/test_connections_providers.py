@@ -13,7 +13,7 @@ def test_platforms_list(client, owner):
 
 def test_add_connection_api_requires_key(client, owner):
     r = client.post("/api/connections", json={
-        "platform": "tiktok", "account_name": "akun1", "auth_method": "api"},
+        "platform": "youtube", "account_name": "akun1", "auth_method": "api"},
         headers=owner)
     assert r.status_code == 400
 
@@ -21,8 +21,10 @@ def test_add_connection_api_requires_key(client, owner):
 def test_add_connection_and_masked_key(client, owner):
     # 2 Des 2026: status palsu dihapus — koneksi baru SELALU 'unverified'
     # sampai verifikasi nyata; tidak ada lagi tanggal kedaluwarsa karangan.
+    # 3 Des 2026: platform memakai youtube (tiktok/api sudah tidak bisa
+    # dibuat — metodenya tidak ada di PLATFORM_METHODS).
     r = client.post("/api/connections", json={
-        "platform": "tiktok", "account_name": "comfyhomeid_",
+        "platform": "youtube", "account_name": "comfyhomeid_",
         "api_key": "secret-key-123456", "auth_method": "api"}, headers=owner)
     assert r.status_code == 200
     data = r.json()
@@ -81,10 +83,21 @@ def test_reauth_and_open(client, owner, monkeypatch):
 
 def test_reauth_no_probe_stays_unverified(client, owner):
     # Platform tanpa probe otomatis: reauth TIDAK BOLEH menandai connected.
-    r = client.post("/api/connections", json={
-        "platform": "tiktok", "account_name": "akun2",
-        "api_key": "k", "auth_method": "api"}, headers=owner)
-    cid = r.json()["id"]
+    # 3 Des 2026: tiktok/api sudah tidak bisa dibuat lewat POST
+    # (PLATFORM_METHODS) — baris legacy disisipkan langsung ke DB untuk
+    # menguji jalur "tanpa probe" di _verify_connection.
+    import sqlite3
+    from app.config import settings
+    account_id = client.get("/api/auth/me", headers=owner).json()["id"]
+    conn = sqlite3.connect(settings.db_path)
+    cur = conn.execute(
+        "INSERT INTO connections (account_id, platform, account_name, api_key, "
+        "auth_method, status, expires_at, created_at) "
+        "VALUES (?, 'tiktok', 'akun2', 'k', 'api', 'unverified', NULL, ?)",
+        (account_id, "2026-12-03T00:00:00+00:00"))
+    cid = cur.lastrowid
+    conn.commit()
+    conn.close()
     r = client.post(f"/api/connections/{cid}/reauth", headers=owner)
     assert r.json()["status"] == "unverified"
     assert r.json()["verified"] is False

@@ -6,12 +6,29 @@ dari `hafiztech-repo`, `hafiztech-rebuild`, maupun ASY Company.
 
 ## Hasil tes
 
-- **58 pytest — SEMUA HIJAU** (`tests/`, ±65 detik).
+- **172 pytest — SEMUA HIJAU** (`tests/`, ±307 detik, full suite dari kondisi
+  bersih 3 Des 2026; `node --check app/static/app.js` lolos).
   Cakupan: auth + isolasi multi-tenant, Owner Space, Connection, Provider +
   Router, Bible + wrapper + QC, Template, Project (leader, checklist,
   otomatisasi, tasks, scheduler, Other, galeri/statistik/kalender/A-B/libur),
   Prompts (chatroom, approval, root, inbox, search, browser SSRF guard),
-  Skill & Tool (install dengan risk disclosure).
+  Skill & Tool (install dengan risk disclosure) — DITAMBAH build 3 Des 2026:
+  leader rules + tick + task→agen + weekday + koneksi per project + snapshot
+  leader + bootstrap project baru + Pesan read/unread + Action Center +
+  notifikasi Prompts + edit project modal + rombak Connection + loop balasan
+  leader + Owner Messages read/unread + kejujuran laporan + kalender
+  bulanan + checklist per project.
+  Per kelompok: leader_tick 16, calendar_view 9, leader_reply_loop 8,
+  action_center_fix 8, owner_messages_read 5, honest_reporting 4,
+  connection_platforms 4, inbox_read_unread 4, prompts_unread 3,
+  project_edit_modal 2 (sisanya: tes Build 3 yang lama — auth 11, prompts 11,
+  projects 11, connections_providers 11, youtube_oauth 11, youtube_cookie 8,
+  owner 8, bibles 7, test_model 6, chat_model_reply 6, provider_models_bulk 5,
+  provider_edit 5, direct_login 5, provider_model_delete 4).
+  Perjalanan: full suite pertama 12 gagal — semua diperbaiki sampai hijau
+  (isolasi tes: koneksi YouTube 'connected' yang dibuat satu tes mencemari
+  tes lain di DB sesi yang sama; dedup balasan membuang balasan pendek yang
+  sah; rollback snapshot gagal FK — ketiganya dijelaskan di bawah).
 - **Verifikasi live lokal** (uvicorn 127.0.0.1:8931): `/health` 200,
   SPA `/` 200, `/static/app.js` 200, login kode → verify → overview 200,
   create project (leader + agen + chatroom otomatis), 14 template, onboarding
@@ -169,3 +186,302 @@ python3 -m venv .venv
 - **OAuth Google dan pengiriman SMTP belum bisa dites end-to-end** tanpa
   kredensial (sesuai perintah: setup setelah selesai, seperti musecanvas).
   Kode callback OAuth sudah diimplementasikan (tukar code → userinfo Google).
+
+## Build lanjutan 3 Desember 2026 — Leader aktif + tambahan 1–12
+
+Perintah owner: leader harus AKTIF memeriksa dan mengatur semua konfigurasi
+project (waktu, scheduler, masalah konten), menugaskan agen, dan agen otomatis
+mengerjakan tugasnya sampai otomatisasi berjalan. Build ini TIDAK di-deploy
+(pushed ke GitHub saja); live DB/API tidak disentuh.
+
+### Yang dibangun
+
+- **Leader rules (aturan tetap).** `global_settings.leader_rules` (akun) +
+  `projects.leader_rules` (project), 6 aturan default Indonesia (perintah
+  owner 3 Des). `GET/POST /api/owner/leader-rules`,
+  `GET/POST /api/projects/{id}/leader/rules`; masuk ke `_leader_system_prompt`
+  sebagai "ATURAN LEADER (berlaku setiap saat):".
+- **Task → agent.** `tasks.agent_id`; `KIND_TO_AGENT` (research→Researcher,
+  script→Script Writer, video→Video Creator, qc→QC Agent, publish→Publisher,
+  plan→Planner, trend→Trend Watcher, analyse→Analyst, dst.); auto-assign saat
+  create; `list_tasks` membawa `agent_name`; status task mengubah status agen
+  (running → working; done/failed → idle + last_worked_at).
+- **Weekday schedules.** `schedules.days` (`"Tue,Thu,Sat"`, kosong = setiap
+  hari); `schedule_is_due()` menghormati hari + waktu + sekali sehari.
+  Manual run/dry-run/retry selalu boleh (hanya tick yang menghormati hari).
+- **Leader tick.** `services.leader_tick()` + `POST /api/projects/{id}/leader/tick`
+  (boleh manual walau otomatisasi OFF; tick menghormati toggle untuk jalan).
+  Lease `leader_ticks` (10 mnt, `{"skipped": "tick already running"}`).
+  Langkah: (a) config check → gap yang bisa diperbaiki agen jadi task,
+  yang butuh owner jadi inbox + proposal (leader TIDAK PERNAH pura-pura bisa
+  memperbaiki kunci provider); (b) time check (timezone project + jadwal);
+  (c) scheduler check (due → run bila ON, lewati + catat bila OFF/libur);
+  (d) content check (pending ter-assign → `execute_agent_task`; gagal →
+  retry maks 3x → needs_owner + eskalasi); (e) refresh token YouTube OAuth
+  yang hampir habis (gagal → error + urgent, koneksi TIDAK ditandai sehat);
+  (f) summary + SATU inbox bila ada yang butuh owner; (g) persiapan kalender
+  (tambahan 11, di bawah). Background loop tiap 300 dtk (`main.py`,
+  `HAFIZTECH_LEADER_LOOP=0` untuk mematikannya; satu worker uvicorn).
+- **Agent execution.** research/plan/script/content → model chat
+  (`_call_chat_model`), draft tersimpan di `project_memory` kind
+  `agent_result`; tanpa model → task tetap pending + inbox project-level
+  "tidak ada model chat". QC → `qc_check` + auto-fix (maks 3 revisi).
+  Video → prompt video tersimpan kind `video_prompt_ready` (BUKAN klaim file
+  video jadi). Publish → pipeline jadwal due / cek koneksi, `posted:false`
+  + alasan jujur bila tidak ada akun terhubung. Kind tak dikenal → pending
+  + log "tidak ada eksekutor".
+- **Koneksi per project (tambahan 1).** Tabel `project_connections`
+  (project_id, connection_id). Semantik: koneksi bisa dipakai project bila
+  tertaut ke project itu ATAU tidak tertaut ke project mana pun (legacy);
+  TAPI bila project sudah punya ≥1 koneksi tertaut untuk satu platform,
+  hanya koneksi tertaut platform itu yang dipakai. `GET/POST/DELETE
+  /api/projects/{id}/connections/{conn_id}` (404 bila bukan milik akun).
+  Scheduler + tick + refresh token memakai koneksi EFEKTIF project.
+- **Knowledge snapshot + bootstrap (tambahan 2).** `leader_knowledge_snapshot()`
+  (checklist, koneksi efektif, provider + router, jadwal, tugas, 10 log
+  terakhir, agen, toggle, timezone; maks 10 item per daftar) masuk ke system
+  prompt sebagai "KEADAAN PROJECT SAAT INI (data live — jangan mengarang):".
+  `create_project_record`: `leader_check()` + satu `leader_tick()` langsung
+  (best-effort; pembuatan TIDAK PERNAH gagal gara-gara ini), pesan pertama
+  chatroom adalah penilaian NYATA dari state live (bukan teks generik),
+  ditulis SETELAH tick; salinan jadwal template kini membawa timezone + days.
+  Keterbatasan: pembuatan menunggu tick awal; bila provider lambat/down,
+  panggilan model bisa memakan waktu (timeout 90 dtk per panggilan).
+- **Menu Pesan read/unread (tambahan 3).** Penyebab: frontend memeriksa
+  `m.read` (tidak ada) padahal backend mengembalikan `read_at`. Perbaikan:
+  `POST /api/inbox/{id}/unread` (read_at=NULL; 404 bila bukan milik akun),
+  `POST /api/inbox/{id}/read` kini 404 bila pesan tidak ada/bukan milik akun;
+  frontend memakai `m.read_at`, tombol Mark Read/Mark Unread, badge nav +
+  bell di-refresh setelah aksi. Alur Owner Messages "Sudah"/ack TIDAK diubah.
+- **Action Center seperti ASY §11 (tambahan 4).** SPA: SEMUA id terhitung
+  (conn-/sched-/conflict-/prov-) → `/resolve`, hanya id numerik → `/complete`
+  (sebelumnya 3 dari 4 jenis gagal 422). Stored item punya `verify_ref`
+  (migrasi); complete memakai verify_ref — ref kosong/salah →
+  NEEDS_ATTENTION "tidak ada referensi verifikasi"/"tidak ditemukan".
+  Verifikasi koneksi memeriksa connected DAN tidak kedaluwarsa; resolve
+  conn- OAuth kedaluwarsa mencoba refresh dulu. `GET /api/projects/{id}/readiness`
+  dihitung LIVE (aksi terbuka + tugas macet + gap checklist → skor).
+  GET action-center: actionable hanya open/needs_attention; verified di key
+  `verified` (pill hijau, tanpa tombol Complete). `DELETE /api/owner/action-center/{id}`
+  → cancelled (stored saja). Form create di SPA (verify_method + verify_ref).
+  VERIFIED menulis activity log. **Perbedaan disengaja vs ASY: HAFIZTECH
+  tidak punya kaitan tugas-diblokir-oleh-aksi, jadi TIDAK ada auto-resume
+  tugas seperti ASY** — readiness live adalah penggantinya.
+- **Notifikasi Prompts (tambahan 5).** Migrasi `chat_messages.read_at`;
+  `GET /api/chatrooms` membawa `unread_leader` per room + `unread_total`
+  (room terarsip tidak dihitung). `POST /api/chatrooms/{id}/messages`
+  menandai pesan assistant lama sebagai dibaca SEBELUM balasan leader dibuat
+  — yang menghapus badge adalah JAWABAN, bukan membuka room. Nav Prompts
+  + daftar Prompts menampilkan badge angka; chatroom me-refresh badge
+  setelah kirim.
+- **Edit project lewat modal (tambahan 6, dikoreksi owner).** SEMUA field
+  ProjectIn (name, description, niche, timezone) pindah ke modal; kartu
+  Overview hanya read-only + SATU tombol "Edit". Simpan mengirim keempat
+  nilai lengkap (field kosong dikembalikan ke nilai sekarang, kecuali
+  description yang memang boleh kosong) lalu toast "Project disimpan."
+  PERINGATAN: `PUT /api/projects/{id}` MENIMPA field yang tidak dikirim
+  (description default `""`) — handler modal HARUS mengirim keempat nilai.
+  Fallback field-kosong ini hanya di JS (node --check + review kode);
+  tidak ada tes browser otomatis untuk itu.
+- **Rombak Connection (tambahan 7).** Kartu "Add Account" generik DIHAPUS;
+  link "Open {label} →" di grid platform DIHAPUS (tombol "Open Account" di
+  tiap BARIS tabel dipertahankan — fitur yang disetujui owner 2 Des).
+  Tombol "+ Add New Connection" → modal 2 langkah (pilih platform dari
+  `GET /api/connections/platforms` → pilih metode dari `methods`).
+  Capability map `PLATFORM_METHODS` (satu-satunya sumber kebenaran):
+  youtube `["cookie", "oauth", "api"]`, github `["api"]`, semua platform
+  lain `[]` — TIDAK ADA metode terverifikasi untuk facebook, instagram, x,
+  pinterest, thread, shopee, tiktok, email, gdrive, calendar saat ini
+  (tidak ada probe verifikasi yang bekerja untuk mereka — BUKAN disembunyikan).
+  `POST /api/connections` menolak 400 "Metode X belum tersedia untuk platform
+  Y" bila auth_method tidak ada di map (backend menegakkan walau UI dilewati).
+  Metode 'browser' tidak lagi ditawarkan di UI mana pun. Kartu YouTube:
+  state belum-terhubung dihapus (tambah lewat modal); state connected
+  dipertahankan; panduan YouTube (ytGuideHtml) pindah ke langkah Cookie modal.
+- **Loop balasan leader (tambahan 8).** Penyebab: `_leader_model_reply`
+  memanggil `/chat/completions` TANPA max_tokens/penalty/stop — model kecil
+  (muse-spark via muse2api) dengan system prompt panjang + repetitif jatuh
+  ke degenerate repetition; history 10 pesan body PENUH membuat loop
+  MENULAR ke balasan berikutnya; tidak ada cek pasca-generate. Perbaikan
+  (semua di `app/routers/prompts.py`): kirim `max_tokens=800`,
+  `frequency_penalty=0.6`, `presence_penalty=0.3` (temperature tetap 0.7);
+  bila provider menolak HTTP 400, coba SEKALI lagi tanpa penalty params;
+  `_dedupe_reply()` (dedupe paragraf, lalu baris >20 karakter yang muncul
+  >2x; hasil kosong → None, dan hasil <20 karakter → None HANYA bila dedup
+  benar-benar membuang pengulangan — balasan pendek yang sah tanpa
+  pengulangan, mis. "Baik, saya bantu.", lolos apa adanya; aturan <20 yang
+  lama membuang balasan itu dan memecahkan `test_generic_room_gets_model_reply`,
+  diperbaiki 3 Des 2026 + ditambah tes regresi); bila None → balasan baku jujur
+  "jawaban model berulang — dibuang", teks loop TIDAK tersimpan);
+  tiap body history dipotong 600 karakter (menetralkan pesan loop yang
+  SUDAH tersimpan di DB live). Bonus: leader tidak lagi memanggil owner
+  "Seti" — `accounts` TIDAK punya kolom nama tampilan, jadi system prompt
+  berisi instruksi: jangan pernah memanggil owner dengan nama orang.
+  Batasan: model kecil tetap bisa sesekali mengulang — kini dipotong
+  param + didedup + tidak tersimpan.
+- **Owner Messages read/unread (tambahan 9).** Migrasi
+  `owner_messages.read_at` (NULL = belum dibaca). `POST
+  /api/inbox/owner-messages/{id}/read|unread` (404 bila bukan milik akun).
+  Background kuning #fffbeb kini terikat READ (bukan ack); baris inbox yang
+  belum dibaca juga diberi background #fffbeb + border-radius 8px.
+  Tombol ack ("Sudah" / pill hijau "Sudah dibaca") tetap terpisah di baris
+  yang sama. Read TIDAK meng-ack, ack TIDAK menandai read. Badge nav TIDAK
+  berubah: tetap menghitung inbox_messages yang belum dibaca saja (owner
+  message punya popup sendiri). Dua bug bentuk respons yang ditemukan dan
+  diperbaiki di sini: (a) `pending_popup` dulu berisi daftar DICT baris
+  padahal frontend memakai `.includes(m.id)` — hasilnya SELALU false,
+  popup "Pesan dari Owner" TIDAK PERNAH muncul; kini berisi daftar ID
+  integer. (b) Baris tidak punya field `acked` (hanya `acked_at`) padahal
+  frontend memeriksa `m.acked` — SETIAP baris SELALU tampil kuning +
+  tombol "Sudah" bahkan setelah di-ack; kini tiap baris membawa `acked`
+  boolean. (Tes lama `test_owner.py` yang meng-assert bentuk lama
+  diperbarui ke bentuk baru.)
+- **Kejujuran laporan (tambahan 10).** (1) Ringkasan tick dihitung dari
+  eksekusi nyata di tick itu (semua count mulai 0, naik hanya bila langkah
+  benar-benar terjadi; langkah yang tidak dijalankan = 0 + alasan di log).
+  Ringkasan kini juga menyebut "N task gagal dijalankan" (sebelumnya
+  kegagalan eksekusi tidak muncul di teks ringkasan). (2) System prompt
+  leader kini berisi instruksi eksplisit: HANYA nyatakan fakta dari
+  'KEADAAN PROJECT SAAT INI'/data project; bila datanya tidak ada katakan
+  "tidak ada data"/"belum tercatat" — jangan menebak, jangan mengarang
+  status; jangan mengaku koneksi terhubung bila datanya bilang belum
+  terverifikasi; jangan mengaku video sudah jadi bila hanya prompt-nya yang
+  siap. (3) Eskalasi menyebut data konkret: `task_revise` kini menerima
+  `reason` (alasan gagal sebenarnya dari eksekusi terakhir) dan menulisnya
+  di pesan 3x; tick mengeksekusi dulu baru merevisi supaya alasan yang
+  dibawa adalah alasan segar (dengan penjaga: bila eksekusi sendiri sudah
+  menaikkan ke needs_owner — jalur QC 3x — tidak ada eskalasi ganda);
+  eskalasi gagal QC 3x menyebut pelanggaran (`contains forbidden` /
+  `missing required`) yang sebenarnya; temuan `schedule_failed` kini ikut
+  dieskalasi ke inbox (sebelumnya hanya jadi proposal). (4) Aturan nama
+  owner dari tambahan 8 tetap berlaku. Batasan: balasan chat tetap teks
+  model — yang dijamin adalah DATA yang dikirim ke model (snapshot/DB) dan
+  angka/count/log yang berasal dari eksekusi nyata; model tetap bisa salah
+  kata, tapi tidak lagi diberi data karangan.
+- **Kalender: Holidays gabung ke Content Calendar (tambahan 11).** Tab
+  Holidays DIHAPUS (state lama `'holidays'` jatuh ke `'calendar'`);
+  isinya (daftar + form + delete) pindah ke dalam tab Content Calendar.
+  Tab calendar kini berisi: (a) GRID KALENDER BULANAN (navigasi prev/next,
+  label bulan Indonesia, grid 7 kolom Senin–Minggu, dot warna per mark,
+  klik tanggal → panel detail judul + keterangan + sumber; data diambil
+  SEKALI dari calendar-view 12 bulan, navigasi me-render ulang tanpa
+  refetch); (b) LEGENDA dengan checkbox show/hide per kind (merah "Libur —
+  tidak ada aktivitas", hijau "Prioritas eksekusi lebih", abu-abu "Minat
+  pelanggan rendah", gold "Event", biru "Jadwal berjalan", ungu "Konten
+  terjadwal"); (c) daftar konten + Add Content (tetap); (d) seksi Holidays
+  (pindah); (e) form tambah event + delete per event (owner/leader saja).
+  Backend: tabel baru `calendar_events` (project_id, date, kind
+  event|priority|low, title, note, source seed|leader|owner, created_at).
+  `GET /api/projects/{id}/calendar-view?from&to` menggabungkan holidays +
+  calendar_events + jadwal terhitung (weekday days + timezone project) +
+  konten; jadwal TIDAK diberi mark di tanggal libur (jadwal itu tidak
+  jalan). `POST/DELETE /api/projects/{id}/calendar-events` (source='owner',
+  validasi kind + tanggal). Tick langkah (g): event 7 hari ke depan →
+  SATU task persiapan per event (kind 'plan' → Planner, judul "Persiapan
+  {title} ({date}): siapkan konten dan jadwal", idempotent per judul) +
+  mark priority hijau 3 hari sebelum event (source='leader', idempotent);
+  event yang sudah lewat tidak disentuh. Snapshot leader kini memuat
+  kalender 14 hari ke depan. **Libur ditegakkan:** `schedule_is_due()`
+  kini menerima `holidays` opsional (False di tanggal libur) — dipakai
+  jalur publish; tick sudah melewati jadwal di hari libur (log + hitung
+  `schedules_skipped`); manual run tetap boleh (pilihan eksplisit owner).
+  **Seed tanggal (idempotent, source='seed', saat pertama calendar-view
+  diminta / saat tick persiapan):** libur nasional 19 tanggal — 25 Des
+  2026 + 18 hari 2027 (SKB 3 Menteri 2027 No. 1205/2026, No. 3/2026,
+  No. 2/2026, 15 Sep 2026; SKB 2026 No. 1497/2025, No. 2/2025, No. 5/2025,
+  19 Sep 2025 — diverifikasi dari teks SKB + Kemenag; daftar lengkap di
+  `SEED_HOLIDAYS` di services.py) — dan event belanja 12 tanggal/tahun
+  (Harbolnas 12 Des + tanggal kembar 11.11 s.d. 1.1, keterangan nyata per
+  event). **Yang SENGAJA tidak di-seed:** cuti bersama (saat cuti bersama
+  audiens justru online — hari itu tetap jalan; owner bisa menambah manual);
+  tanggal 2028+ di luar jendela (seed mencakup hari ini s.d. +400 hari).
+  Catatan: Menag menyatakan tanggal Idul Fitri bisa bergeser (ditetapkan
+  Keputusan Menteri Agama) — owner bisa memperbaiki lewat UI Holidays.
+  Event seed tidak bisa dihapus permanen lewat UI (seed akan memasukkannya
+  lagi saat kalender dibuka — tertulis di UI).
+- **Onboarding Wizard: checklist per project (tambahan 12).** Kartu
+  "Checklist — Onboarding Wizard Progress" tetap menampilkan langkah akun
+  di atas; di bawahnya seksi "Project Checklists": daftar project (dari
+  `ov.projects`, tanpa fetch ulang daftar) — tiap baris nama + progress bar
+  + teks progres + chevron ▸/▾. Klik baris → EXPAND: checklist project
+  diambil LAZY via `GET /api/projects/{id}/checklist` yang sudah ada
+  (TIDAK ada endpoint baru) dan di-cache di `state` selama halaman ini
+  (expand kedua tidak fetch ulang); tampil dengan gaya `.check` yang sama
+  seperti halaman project, READ-ONLY (tidak ada Mark done — item jadi done
+  otomatis dari state nyata) + tombol "Open project". Tombol "Show less"
+  + klik baris lagi menutup. State expand disimpan di `state`
+  (module-level) supaya tidak hilang saat renderPage(). Bila belum ada
+  project: "Belum ada project." Bila fetch gagal: pesan error kecil di
+  bawah baris. Catatan: teks "X of Y selesai" di baris muncul setelah
+  checklist project itu pertama kali dimuat (sebelumnya tampil persen
+  progress) — karena pengambilan memang lazy sesuai perintah.
+
+### Bug yang ditemukan & diperbaiki selama build ini
+
+- **Deadlock tulis SQLite (besar):** `leader_tick` memanggil `_leader_log()`
+  (membuka koneksi sendiri) dari DALAM blok `with connect()` yang sudah
+  INSERT — dua penulis berebut kunci 30 dtk lalu "database is locked".
+  Aturan tetap: jangan pernah memanggil helper yang membuka koneksi sendiri
+  selagi transaksi tulis masih terbuka (`log_activity` sudah mendukung
+  `conn=conn` untuk alasan yang sama). Ditambah: "Planner" masuk ke daftar
+  agen default (kind "plan" sebelumnya tidak punya agen → pesan bootstrap
+  leader yang mengklaim Planner ditugaskan adalah klaim palsu sebelum ini).
+- **Test menulis sqlite tanpa commit sebelum memanggil API** (2 tes Action
+  Center): koneksi mentah menahan write lock → API INSERT "database is
+  locked" 30 dtk. Perbaiki: commit + close sebelum panggilan API.
+- **`POST /api/bibles` mengabaikan field `rules`** (Pydantic extra diabaikan)
+  — aturan harus dibuat lewat `POST /api/bibles/{id}/rules` (balasan
+  memakai key `rule_id`, bukan `id`); 2 tes diperbaiki.
+- **`sqlite3.Row` tidak punya `.get()`** — `build_calendar_view` memakai
+  `c.get("status")` → AttributeError; diganti `c["status"]`.
+- **Isolasi tes: koneksi YouTube 'connected' mencemari tes lain (3 Des).**
+  DB tes dipakai bersama satu sesi; tes-tes baru membuat koneksi YouTube
+  'connected' di akun owner, lalu (a) `check-video` lebih memilih oauth
+  daripada cookie → 2 tes cookie gagal; (b) `_start_and_callback`
+  meng-assert tepat 1 koneksi oauth → 4 tes oauth gagal; (c) run pipeline
+  (fallback legacy) menganggap `posted=True` → 2 tes tick/weekday gagal.
+  Perbaiki di TES (bukan di kode app): tes yang membuat koneksi 'connected'
+  kini memakai akun kedua sendiri-sendiri (`second_user` + email unik per
+  tes: connection_platforms, leader_tick refresh/run-pipeline/config-check/
+  snapshot); tes Action Center (wajib akun owner — endpoint owner-only)
+  membersihkan koneksi yang dibuatnya lewat fixture autouse (hapus
+  `id > MAX(id)` sebelum tes); tes galeri di `test_projects.py` tidak lagi
+  meng-assert jumlah holiday == 1 karena seed kalender sudah mengisi
+  25 Des (Natal) — assert kehadiran holiday yang ditambahkan. Pelajaran:
+  tes yang membuat koneksi 'connected' untuk akun owner harus membersihkan
+  atau memakai akun sendiri.
+- **Rollback snapshot gagal FK (3 Des).** Rollback menghapus
+  `("agents", "tasks", "schedules")` berurutan — `DELETE FROM agents` gagal
+  `FOREIGN KEY constraint failed` karena `tasks.agent_id REFERENCES
+  agents(id)` (migrasi build ini) dan tick bootstrap sudah meng-assign task
+  ke agen. Perbaiki: hapus tasks DULU (`"tasks", "agents", "schedules"`),
+  dan rollback kini MEMPERTAHANKAN assignment agen (petakan id agen lama →
+  id baru saat insert ulang; task tanpa agen di snapshot → NULL).
+  `test_backup_snapshot_rollback_archive` kini juga meng-assert task yang
+  direstore masih punya `agent_name`.
+
+### Keterbatasan yang jujur (tambahan 10 + yang sudah ada)
+
+- **Generasi video async TIDAK ada di tick** — task video hanya menyiapkan
+  prompt video (`video_prompt_ready`); file video tidak dibuat di tick.
+- **Upload YouTube nyata butuh akun terhubung + token segar** — tick hanya
+  me-refresh token dan menjalankan pipeline internal; `posted=True` hanya
+  bila ada koneksi platform target yang efektif + connected.
+- **Tick tiap 5 menit** (loop latar) + tick manual
+  (`POST /api/projects/{id}/leader/tick`).
+- **Balasan chat tetap teks model** — yang dijamin adalah data (snapshot/DB)
+  dan angka/count/log dari eksekusi nyata; model tetap bisa salah kata.
+- **Model kecil tetap bisa sesekali mengulang** (tambahan 8) — kini dipotong
+  param + didedup + tidak tersimpan.
+- **Pembuatan project menunggu tick awal** (tambahan 2) — bila provider
+  lambat/down, pembuatan terasa lambat.
+- **Fallback field-kosong modal edit project hanya di JS** (tambahan 6) —
+  tidak ada tes browser otomatis.
+- **Platform tanpa metode koneksi terverifikasi** (tambahan 7): facebook,
+  instagram, x, pinterest, thread, shopee, tiktok, email, gdrive, calendar
+  — belum ada probe verifikasi yang bekerja untuk mereka.
+- **Tidak ada auto-resume tugas seperti ASY** (tambahan 4) — disengaja,
+  HAFIZTECH tidak punya kaitan tugas-diblokir-oleh-aksi.
+- **UI expand/collapse checklist project (tambahan 12) diverifikasi manual
+  setelah deploy** — bukan oleh tes otomatis (tes hanya membuktikan endpoint
+  checklist mengembalikan data yang sesuai state nyata).

@@ -363,6 +363,17 @@ CREATE TABLE IF NOT EXISTS holidays (
     name TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    note TEXT,
+    source TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chatrooms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -444,6 +455,20 @@ CREATE TABLE IF NOT EXISTS proposals (
     status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL,
     decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS leader_ticks (
+    project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    last_tick_at TEXT,
+    running INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS project_connections (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, connection_id)
 );
 """
 
@@ -632,6 +657,36 @@ def init_db(db_path: str = None):
         # belum pernah diverifikasi menjadi 'unverified' tanpa tanggal palsu.
         conn.execute("UPDATE connections SET status = 'unverified', expires_at = NULL "
                      "WHERE auth_method = 'api' AND status = 'connected'")
+        # 3 Des 2026 (build leader-tick): aturan leader per akun + per
+        # project, penugasan task ke agen, dan hari jadwal.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(global_settings)").fetchall()}
+        if "leader_rules" not in cols:
+            conn.execute("ALTER TABLE global_settings ADD COLUMN leader_rules TEXT")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+        if "leader_rules" not in cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN leader_rules TEXT")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "agent_id" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN agent_id INTEGER REFERENCES agents(id)")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "days" not in cols:
+            conn.execute("ALTER TABLE schedules ADD COLUMN days TEXT")
+        # 3 Des 2026 (tambahan 4): stored action item butuh verify_ref —
+        # complete memakai ref itu (bukan project_id/id item yang salah).
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(action_items)").fetchall()}
+        if "verify_ref" not in cols:
+            conn.execute("ALTER TABLE action_items ADD COLUMN verify_ref TEXT")
+        # 3 Des 2026 (tambahan 5): penanda dibaca untuk pesan leader di
+        # chatroom — NULL = belum dibaca (badge Prompts).
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
+        if "read_at" not in cols:
+            conn.execute("ALTER TABLE chat_messages ADD COLUMN read_at TEXT")
+        # 3 Des 2026 (tambahan 9): penanda dibaca untuk owner message —
+        # NULL = belum dibaca (background kuning di Owner Messages). Terpisah
+        # dari acked_at: read TIDAK meng-ack, ack TIDAK menandai read.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(owner_messages)").fetchall()}
+        if "read_at" not in cols:
+            conn.execute("ALTER TABLE owner_messages ADD COLUMN read_at TEXT")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)
