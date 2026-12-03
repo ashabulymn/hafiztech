@@ -872,3 +872,11 @@ Perintah owner 12:10 WIB (sesudah semua pekerjaan selesai): update UI supaya leb
 - JS minimal (`app/static/app.js`): tombol hamburger `&#9776;` di topbar (hanya tampil <=1000px, CSS), overlay penutup, fungsi global `toggleNav()` (class `nav-open` di `<body>` supaya tetap berlaku walau shell di-render ulang), `go()` menutup nav saat pindah halaman.
 - TIDAK diubah: backend, API, teks/konten, perilaku apa pun, tampilan desktop (media query hanya aktif di layar sempit).
 - Verifikasi: `node --check app/static/app.js` lolos; full suite **228 passed, 6 warnings** (1052 dtk — VM berat pasca-restart runtime, bukan karena tes gagal; satu run pertama terputus restart runtime di detik ke-41, diulang dari awal). Push commit `cad11268` (app.js + style.css + BUILD-REPORT.md); terverifikasi via raw GitHub (toggleNav/nav-overlay di app.js, nav-open di style.css). Deploy + cek viewport HP oleh parent.
+
+## Tambahan 3 Desember 2026 — Mark All as Read di Menu Pesan
+
+Perintah owner 17:07 WIB ("Tambahkan mark all as read di pesan").
+
+- Menu Pesan kini punya tombol **Mark All as Read** di kedua daftar: Inbox dan Owner Messages. Tombol hanya muncul bila daftar itu masih punya pesan belum dibaca; sesudah ditekan, badge angka notif ikut hilang (Inbox) dan halaman di-render ulang.
+- Backend (baru, `app/routers/prompts.py`): `POST /api/inbox/read-all` dan `POST /api/inbox/owner-messages/read-all` — menandai semua pesan akun itu yang masih unread (mengembalikan jumlah yang ditandai). Hanya milik akun sendiri; akun lain tidak tersentuh. Perilaku read dipertahankan: read-all owner message TIDAK meng-ack — popup "Sudah" tetap muncul sampai ditekan, sama seperti Mark as Read per pesan.
+- Tes: 5 tes baru di `tests/test_inbox_read_all.py` (semua ditandai + hitungan nol; kosong → 0; isolasi antar akun; read-all owner message tidak meng-ack dan popup tetap). 14 tes file inbox terkait lolos (5 baru + 9 lama).

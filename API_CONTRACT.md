@@ -197,9 +197,11 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/inbox` → `{messages,unread_count,unread_by_project}` (Menu Pesan)
 - `POST /api/inbox/{id}/read` → `{read}` (404 bila tidak ada/bukan milik akun)
 - `POST /api/inbox/{id}/unread` → `{unread}` (read_at kembali NULL)
+- `POST /api/inbox/read-all` → `{read_all}` (tandai SEMUA inbox akun ini sudah dibaca; hanya yang belum dibaca dihitung)
 - `GET /api/inbox/owner-messages` → `{messages:[{...,acked}],pending_popup:[id,...]}` (owner→user messages; tiap baris membawa `acked` boolean; `pending_popup` berisi daftar ID integer pesan yang belum di-ack — BUKAN dict baris; popup sampai "Sudah")
 - `POST /api/inbox/owner-messages/{id}/read` → `{read}` (read TIDAK meng-ack)
 - `POST /api/inbox/owner-messages/{id}/unread` → `{unread}`
+- `POST /api/inbox/owner-messages/read-all` → `{read_all}` (tandai SEMUA owner message sudah dibaca; read TIDAK meng-ack — popup tetap sampai "Sudah")
 - `POST /api/inbox/owner-messages/{id}/ack` → `{acked}` ("sudah"; ack TIDAK menandai read)
 - `GET /api/search?q=` → `{query,results:[{id,name,type}]}` (project/bible/chatroom/log)
 - `GET /api/browser/fetch?url=` → `{url,status,title,snippet}` (SSRF-guarded; 400 for private/local hosts)

@@ -756,6 +756,18 @@ def inbox_unread(message_id: int, account: dict = CurrentAccount):
     return {"unread": message_id}
 
 
+@router.post("/inbox/read-all")
+def inbox_read_all(account: dict = CurrentAccount):
+    """Tandai SEMUA pesan inbox akun ini sudah dibaca (3 Des 2026,
+    perintah owner: tombol Mark All as Read di Menu Pesan). Hanya
+    milik akun sendiri; yang sudah dibaca tidak dihitung ulang."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE inbox_messages SET read_at = ? WHERE account_id = ? AND read_at IS NULL",
+            (now_iso(), account["id"]))
+        return {"read_all": cur.rowcount}
+
+
 @router.get("/inbox/owner-messages")
 def owner_messages_for_me(account: dict = CurrentAccount):
     """Messages the owner sent to this user: highlight + popup until 'sudah'.
@@ -806,6 +818,19 @@ def owner_message_unread(message_id: int, account: dict = CurrentAccount):
             "UPDATE owner_messages SET read_at = NULL WHERE id = ? AND to_account_id = ?",
             (message_id, account["id"]))
     return {"unread": message_id}
+
+
+@router.post("/inbox/owner-messages/read-all")
+def owner_messages_read_all(account: dict = CurrentAccount):
+    """Tandai SEMUA owner message sudah dibaca (3 Des 2026, perintah
+    owner: tombol Mark All as Read di Menu Pesan). Read TIDAK meng-ack —
+    popup tetap muncul sampai 'Sudah' ditekan, sama seperti Mark as Read
+    per pesan."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE owner_messages SET read_at = ? WHERE to_account_id = ? AND read_at IS NULL",
+            (now_iso(), account["id"]))
+        return {"read_all": cur.rowcount}
 
 
 @router.post("/inbox/owner-messages/{message_id}/ack")

@@ -1575,13 +1575,13 @@ async function pageMessages(page) {
   const levelPill = (l) => l === "urgent" ? '<span class="pill red">urgent</span>' : '<span class="pill blue">info</span>';
   page.innerHTML =
     pageHead("Messages", "Menu Pesan — " + (inbox.unread_count || 0) + " belum dibaca", "") +
-    '<div class="card mb16"><h3>Owner Messages</h3><p class="muted small">Pesan dari owner — yang belum dibaca akan muncul sebagai popup saat login sampai Anda klik “Sudah”.</p>' +
+    '<div class="card mb16"><div class="space-between"><h3>Owner Messages</h3>' + (om.some(m => !m.read_at) ? '<button class="btn sm" id="om-read-all">Mark All as Read</button>' : "") + '</div><p class="muted small">Pesan dari owner — yang belum dibaca akan muncul sebagai popup saat login sampai Anda klik “Sudah”.</p>' +
     (om.length ? om.map(m => '<div class="list-item" style="' + (m.read_at ? "" : "background:#fffbeb;border-radius:8px") + '"><div class="space-between"><div><b>' + esc(m.body || "") + "</b>" +
       '<div class="muted small">' + fmtDate(m.created_at) + (m.link_url ? ' · <a href="' + esc(m.link_url) + '" target="_blank" rel="noopener">' + esc(m.button_label || "Open link") + "</a>" : "") + "</div></div>" +
       '<div style="display:flex;gap:6px;align-items:center">' +
       (m.read_at ? '<span class="pill gray">Read</span><button class="btn ghost sm" data-unread-om="' + esc(m.id) + '">Mark as Unread</button>' : '<button class="btn sm" data-read-om="' + esc(m.id) + '">Mark as Read</button>') +
       (m.acked ? '<span class="pill green">Sudah dibaca</span>' : '<button class="btn sm" data-ack-om="' + esc(m.id) + '">Sudah</button>') + "</div></div></div>").join("") : '<p class="empty">Tidak ada pesan owner.</p>') + "</div>" +
-    '<div class="card"><h3>Inbox</h3><p class="muted small">Unread: ' + (inbox.unread_count || 0) + (inbox.unread_by_project ? " · " + esc(JSON.stringify(inbox.unread_by_project)) : "") + "</p>" +
+    '<div class="card"><div class="space-between"><h3>Inbox</h3>' + ((inbox.unread_count || 0) > 0 ? '<button class="btn sm" id="inbox-read-all">Mark All as Read</button>' : "") + '</div><p class="muted small">Unread: ' + (inbox.unread_count || 0) + (inbox.unread_by_project ? " · " + esc(JSON.stringify(inbox.unread_by_project)) : "") + "</p>" +
     (msgs.length ? msgs.map(m => '<div class="list-item"' + (m.read_at ? "" : ' style="background:#fffbeb;border-radius:8px"') + '><div class="space-between"><div><b>' + esc(m.title || m.body || m.id) + "</b> " + levelPill(m.level) +
       (m.project_id ? ' <span class="kbd-tag">' + esc(m.project_id) + "</span>" : "") +
       (m.body && m.title ? '<div class="muted small">' + esc(m.body) + "</div>" : "") +
@@ -1608,6 +1608,18 @@ async function pageMessages(page) {
     try { await apiPost("/api/inbox/owner-messages/" + encodeURIComponent(b.dataset.ackOm) + "/ack", {}); toast("Pesan owner dikonfirmasi.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
   });
+  // Mark All as Read (3 Des 2026, perintah owner) — satu klik menandai
+  // semua pesan di daftar itu sudah dibaca; badge angka ikut hilang.
+  const bAll = $("#inbox-read-all", page);
+  if (bAll) bAll.onclick = async () => {
+    try { await apiPost("/api/inbox/read-all", {}); toast("Semua pesan ditandai sudah dibaca.", "ok"); await loadUnread(); refreshNavBadges(); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  const bOmAll = $("#om-read-all", page);
+  if (bOmAll) bOmAll.onclick = async () => {
+    try { await apiPost("/api/inbox/owner-messages/read-all", {}); toast("Semua pesan owner ditandai sudah dibaca.", "ok"); renderPage(); }
+    catch (e) { apiErrorToast(e); }
+  };
 }
 
 /* ================= ADD NEW PROJECT ================= */
