@@ -1253,7 +1253,10 @@ async function pageChatroom(page, id) {
       const st = await apiGet("/api/browser/state");
       if (st.open) {
         lbView.style.display = "block";
-        if (st.url) lbUrl.value = st.url;
+        // Jangan timpa kolom URL saat pengguna sedang mengetik di sana —
+        // poll 2 detik yang menimpa ketikan adalah penyebab error
+        // "https://https://..." di lapangan 3 Des 2026.
+        if (st.url && document.activeElement !== lbUrl) lbUrl.value = st.url;
         lbTitle.textContent = (st.title ? st.title + " — " : "") + (st.url || "");
         if (st.shot_seq !== lbSeq) {
           lbSeq = st.shot_seq;

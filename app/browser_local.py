@@ -22,6 +22,7 @@ import asyncio
 import glob
 import ipaddress
 import os
+import re
 import time
 import urllib.parse
 
@@ -99,8 +100,21 @@ def _normalize_url(raw: str) -> str:
     url = (raw or "").strip()
     if not url:
         raise ValueError("URL kosong")
+    # "https:/x" (satu slash, sering dari ketik/paste di HP) -> "https://x".
+    # Harus sebelum cek "://" di bawah — kalau tidak, hasilnya malah
+    # "https://https:/x".
+    url = re.sub(r"(?i)^(https?:)/([^/])", r"\1//\2", url)
     if "://" not in url:
         url = "https://" + url
+    # Skema ganda ("https://https://x", "http://https://x") — terjadi di
+    # lapangan 3 Des 2026: kolom URL terisi dua skema saat pengguna
+    # mengetik ulang di HP, lalu Page.goto gagal ERR_NAME_NOT_RESOLVED
+    # (host yang di-resolve jadi "https"). Runtuhkan ke satu skema.
+    while True:
+        m = re.match(r"(?i)^(https?://)(https?://)(.*)$", url)
+        if not m:
+            break
+        url = m.group(1) + m.group(3)
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("URL harus http(s) dengan host yang valid")

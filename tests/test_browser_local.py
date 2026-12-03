@@ -534,3 +534,34 @@ def test_real_browser_smoke(tmp_path, monkeypatch):
         assert r.headers["content-type"] == "image/png"
         c.post("/api/browser/close", headers=headers)
     browser_local._reset_for_tests()
+
+
+def test_normalize_url_double_scheme_collapsed():
+    """Regresi 3 Des 2026: kolom URL terisi 'https://https://tiktok.com'
+    saat pengguna mengetik ulang di HP — normalisasi harus meruntuhkan
+    skema ganda, bukan melempar ke Page.goto (ERR_NAME_NOT_RESOLVED)."""
+    assert browser_local._normalize_url(
+        "https://https://tiktok.com") == "https://tiktok.com"
+    assert browser_local._normalize_url(
+        "http://https://tiktok.com") == "http://tiktok.com"
+    assert browser_local._normalize_url(
+        "https://https://https://example.com") == "https://example.com"
+
+
+def test_normalize_url_single_slash_and_plain_host():
+    assert browser_local._normalize_url(
+        "https:/tiktok.com") == "https://tiktok.com"
+    assert browser_local._normalize_url("tiktok.com") == "https://tiktok.com"
+    assert browser_local._normalize_url(
+        "https://tiktok.com") == "https://tiktok.com"
+    assert browser_local._normalize_url(
+        "  https://example.com/path?q=1  ") == "https://example.com/path?q=1"
+
+
+def test_normalize_url_still_rejects_bad_hosts():
+    with pytest.raises(ValueError):
+        browser_local._normalize_url("")
+    with pytest.raises(ValueError):
+        browser_local._normalize_url("https://localhost/admin")
+    with pytest.raises(ValueError):
+        browser_local._normalize_url("ftp://example.com/x")

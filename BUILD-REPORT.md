@@ -901,3 +901,25 @@ Perintah owner 22:45 WIB ("Bisakah chat hafiztech dibuatkan browser seperti dida
 - Nilai cookie TIDAK PERNAH tampil di chat, log, toast, atau respons API (hanya nama platform + status + jumlah cookie); `_conn_view` sudah menutupi nilai cookie (`cookie_masked`).
 - Image Docker membesar (Chromium + dependensi sistem, ratusan MB) dan build pertama lebih lama; render/otomatisasi berat di host kecil tetap dibatasi satu sesi per akun. Verifikasi live (apakah Chromium benar-benar jalan di container ARM64 Dokploy) dilakukan parent sesudah deploy — tes di VM ini memakai driver palsu.
 - Tes: 22 tes baru di `tests/test_browser_local.py` (API + isolasi + idle/close + perintah chat + simpan sesi: filter domain, verifikasi terpanggil, gagal/`error`, tidak-bisa-memastikan/`unverified`, isolasi antar akun, tanpa perintah tidak ada penyimpanan). Satu smoke test browser asli, SKIP kecuali env `HAFIZTECH_BROWSER_SMOKE=1`.
+
+## Perbaikan 3 Desember 2026 — Error "https://https://..." di Browser Lokal
+
+Laporan user 23:34 WIB (screenshot): buka https://tiktok.com gagal —
+toast "Gagal membuka https://https://tiktok.com: Page.goto:
+net::ERR_NAME_NOT_RESOLVED" + "Request failed (500)".
+
+- Diagnosis (verifikasi live): backend TIDAK menggandakan URL — POST
+  /api/browser/open {"url": "https://tiktok.com"} di server live
+  berhasil (redirect ke https://www.tiktok.com/). Alamat ganda berasal
+  dari kolom URL di panel: poll 2 detik menimpa `lbUrl.value` dengan
+  `st.url` selagi pengguna mengetik di HP, sehingga skema bisa tertulis
+  dua kali. TikTok juga lambat render (screenshot awal hanya
+  "Please wait..."), sehingga pengguna mencoba ulang.
+- Perbaikan: (1) `_normalize_url` meruntuhkan skema ganda
+  ("https://https://x" -> "https://x") dan memperbaiki "https:/x"
+  (satu slash); (2) `lbRefresh` tidak lagi menimpa kolom URL saat
+  kolom itu sedang fokus/diketik; (3) endpoint browser /open, /act,
+  /cookies/save menangkap Exception tak terduga jadi 502 berisi pesan
+  (bukan 500 kosong). Tes baru: 3 tes `_normalize_url` (skema ganda,
+  satu slash, host biasa, host ditolak tetap ditolak).
+- Tes: 258 passed, 1 skipped (255 + 3 baru).

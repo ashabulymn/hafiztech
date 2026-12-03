@@ -87,6 +87,10 @@ async def browser_open(body: OpenIn, account: dict = CurrentAccount):
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        # Jangan biarkan error tak terduga jadi 500 kosong — sampaikan
+        # pesannya supaya pengguna tahu apa yang gagal.
+        raise HTTPException(status_code=502, detail=f"Browser error: {str(e)[:150]}")
 
 
 @router.post("/act")
@@ -101,6 +105,8 @@ async def browser_act(body: ActIn, account: dict = CurrentAccount):
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Browser error: {str(e)[:150]}")
 
 
 @router.get("/state")
@@ -200,3 +206,5 @@ async def browser_cookies_save(body: SaveCookiesIn,
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Browser error: {str(e)[:150]}")
