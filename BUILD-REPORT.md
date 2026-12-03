@@ -793,3 +793,24 @@ harus selalu update setidaknya untuk +3 hari ke depan sudah ada.
   mendapat aturan 7 — aturan 7 hanya masuk ke default; akun yang sudah
   menyimpan aturan custom perlu menambahkannya sendiri lewat halaman
   Aturan Leader (atau reset ke default).
+
+## Tambahan 3 Desember 2026 — dua perubahan tampilan (ikut commit 9fe061b3)
+
+Perintah owner 11:40 dan 11:43 WIB; keduanya frontend saja (`app/static/app.js`), tidak mengubah backend.
+
+### 1. Project → Koneksi Platform: list hanya yang tertaut
+- List di kartu "Koneksi Platform" halaman project kini hanya menampilkan koneksi yang `linked` (tertanda "Tertaut", dengan tombol Lepas/Edit/Hapus).
+- Koneksi yang belum tertaut tidak muncul di list — hanya ada di dropdown "Tambah koneksi" saat mau menambahkan. Dropdown hanya berisi koneksi `connected` yang belum tertaut.
+- Bila belum ada yang tertaut: "Belum ada koneksi yang tertaut ke project ini — tambah dari dropdown di bawah." Bila semua yang terkoneksi sudah tertaut: "Semua koneksi yang terkoneksi sudah tertaut ke project ini."
+- Endpoint `GET /api/projects/{id}/connections` tidak berubah (tetap mengembalikan semua koneksi akun + flag `linked`); modal Edit tetap bisa memilih kandidat belum tertaut se-platform.
+
+### 2. Owner Space → Checklist onboarding bisa di-expand/collapse
+- Blok "Checklist — Onboarding Wizard Progress" kini seperti Project Checklists di bawahnya: default TERTUTUP (satu baris: judul + "N of M selesai" + panah ▸), klik baris untuk membuka ke-9 langkah + tombol "Show less" untuk menutup.
+- State tersimpan di `state.ownerOnbExpanded` supaya tidak hilang saat halaman di-render ulang; binding "Mark done" dipindah ke dalam render section.
+
+### Verifikasi
+| Pemeriksaan | Hasil |
+| --- | --- |
+| `node --check app/static/app.js` | ✅ lolos |
+| Full suite (bersama aturan leader 7) | ✅ **223 passed** |
+| Live: cek isi `app.js` yang disajikan server sesudah redeploy mengandung `data-onb-toggle` + `_linkedConns` | (diisi saat verifikasi live) |
