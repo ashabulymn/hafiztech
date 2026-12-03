@@ -88,9 +88,10 @@ def test_leader_rules_default_and_roundtrip(client, owner):
     r = client.get("/api/owner/leader-rules", headers=owner)
     assert r.status_code == 200
     d = r.json()
-    assert len(d["rules"]) == 6
+    assert len(d["rules"]) == 7
     assert d["custom"] is False
     assert "Leader aktif memeriksa project" in d["rules"][0]
+    assert "minimal 3 hari ke depan sudah ada/terjadwal" in d["rules"][6]
     assert d["default"] == d["rules"]
     custom = ["Aturan khusus owner.", "Leader lapor tiap jam."]
     r = client.post("/api/owner/leader-rules", json={"rules": custom},
@@ -512,3 +513,137 @@ def test_template_creation_copies_schedules(client, owner):
     assert s[0]["time"] == "19:00"
     assert s[0]["timezone"] == "America/New_York"
     assert s[0]["days"] == "Tue,Thu,Sat"
+
+# ---------------------------------------------------------------- cakupan 3 hari (aturan leader 7, 3 Des 2026)
+RULE_7 = ("Tugas project yang berjalan harus selalu diperbarui sehingga "
+          "minimal 3 hari ke depan sudah ada/terjadwal.")
+
+
+def _window_dates():
+    today = datetime.now(ZoneInfo("Asia/Jakarta")).date()
+    return [(today + timedelta(days=i)).isoformat() for i in (1, 2, 3)]
+
+
+def _prep_tasks(client, owner, pid):
+    r = client.get(f"/api/projects/{pid}/tasks", headers=owner)
+    assert r.status_code == 200, r.text
+    return [t for t in r.json()["tasks"]
+            if t["title"].startswith("Persiapan konten ")]
+
+
+def _enable_automation(client, owner, pid):
+    r = client.post(f"/api/projects/{pid}/automation", json={"enabled": True},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+
+
+def test_leader_rules_include_three_day_coverage(client, owner):
+    # Kembalikan ke default dulu (tes round-trip di atas menyimpan aturan
+    # custom di akun yang sama) supaya tidak bergantung urutan jalan.
+    d = client.get("/api/owner/leader-rules", headers=owner).json()
+    client.post("/api/owner/leader-rules", json={"rules": d["default"]},
+                headers=owner)
+    d = client.get("/api/owner/leader-rules", headers=owner).json()
+    assert len(d["rules"]) == 7
+    assert d["rules"][6] == RULE_7
+    assert d["default"] == d["rules"]
+    # Aturan 7 masuk ke system prompt leader (bukan hanya tersimpan).
+    p = make_project(client, owner, name="Rules7 Proj")
+    room = _project_room(client, owner, p["id"])
+    from app.db import connect
+    with connect() as conn:
+        system = pr._leader_system_prompt(
+            conn, {"id": room["id"], "project_id": p["id"],
+                   "account_id": _account_id(client, owner), "name": "Rules7 Proj"})
+    assert "ATURAN LEADER (berlaku setiap saat):" in system
+    assert "minimal 3 hari ke depan sudah ada/terjadwal" in system
+
+
+def test_tick_creates_prep_tasks_for_uncovered_days(client, owner, monkeypatch):
+    _mock_model(monkeypatch, "Rencana konten: riset, naskah, rekam.")
+    p = make_project(client, owner, name="Cover Proj")
+    pid = p["id"]
+    _enable_automation(client, owner, pid)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert r.json()["tasks_created"] >= 3
+    prep = _prep_tasks(client, owner, pid)
+    assert sorted(t["title"].split(" ")[2].rstrip(":") for t in prep) == _window_dates()
+    for t in prep:
+        assert t["kind"] == "plan"
+        assert t["agent_name"] == "Planner"
+        # Judul jujur: "Persiapan ... rencanakan dan siapkan" — merencanakan,
+        # bukan mengklaim konten sudah ada.
+        assert t["title"].startswith("Persiapan konten ")
+        assert "rencanakan dan siapkan" in t["title"]
+    # Log leader mencatat tiap task persiapan yang dibuat.
+    r = client.get(f"/api/projects/{pid}/log", headers=owner)
+    assert any("Cakupan 3 hari" in l["message"] for l in r.json()["log"])
+    # Tick kedua: tidak ada duplikasi — hari-hari itu sudah tertutup task
+    # persiapan dari tick pertama.
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert r.json()["tasks_created"] == 0
+    assert len(_prep_tasks(client, owner, pid)) == 3
+
+
+def test_tick_no_prep_tasks_when_window_covered(client, owner, monkeypatch):
+    _mock_model(monkeypatch, "Draf.")
+    # (a) Jadwal harian menutup semua hari dalam jendela.
+    p = make_project(client, owner, name="Cover Daily Proj")
+    pid = p["id"]
+    client.post(f"/api/projects/{pid}/schedules", json={
+        "name": "Daily", "time": "08:00", "timezone": "Asia/Jakarta",
+        "task": "Publish video"}, headers=owner)
+    _enable_automation(client, owner, pid)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _prep_tasks(client, owner, pid) == []
+    # (b) content_calendar menutup semua hari dalam jendela (tanpa jadwal).
+    p2 = make_project(client, owner, name="Cover Cal Proj")
+    pid2 = p2["id"]
+    for d in _window_dates():
+        r = client.post(f"/api/projects/{pid2}/calendar",
+                        json={"date": d, "title": f"Konten {d}", "kind": "video"},
+                        headers=owner)
+        assert r.status_code == 200, r.text
+    _enable_automation(client, owner, pid2)
+    r = client.post(f"/api/projects/{pid2}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _prep_tasks(client, owner, pid2) == []
+
+
+def test_tick_coverage_respects_weekday_schedule_and_holiday(client, owner, monkeypatch):
+    _mock_model(monkeypatch, "Draf.")
+    p = make_project(client, owner, name="Cover Weekday Proj")
+    pid = p["id"]
+    # Jadwal hanya hari Senin — hari lain dalam jendela butuh task persiapan.
+    client.post(f"/api/projects/{pid}/schedules", json={
+        "name": "Senin saja", "time": "08:00", "timezone": "Asia/Jakarta",
+        "days": "Mon", "task": "Publish video"}, headers=owner)
+    window = _window_dates()
+    uncovered = [d for d in window
+                 if datetime.fromisoformat(d).strftime("%a") != "Mon"]
+    assert len(uncovered) >= 1
+    # Libur di hari pertama yang tidak tertutup: hari itu TIDAK dibuatkan
+    # task persiapan (libur = tidak ada aktivitas, sesuai aturan kalender).
+    r = client.post(f"/api/projects/{pid}/holidays",
+                    json={"date": uncovered[0], "name": "Libur Tes"}, headers=owner)
+    assert r.status_code == 200, r.text
+    expected = [d for d in uncovered if d != uncovered[0]]
+    _enable_automation(client, owner, pid)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    prep = _prep_tasks(client, owner, pid)
+    assert sorted(t["title"].split(" ")[2].rstrip(":") for t in prep) == expected
+
+
+def test_tick_coverage_skipped_when_automation_off(client, owner, monkeypatch):
+    _mock_model(monkeypatch, "Draf.")
+    p = make_project(client, owner, name="Cover Off Proj")
+    pid = p["id"]
+    # Tanpa jadwal, otomatisasi OFF: tick manual tidak boleh membuat task
+    # persiapan — project tidak berjalan.
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _prep_tasks(client, owner, pid) == []

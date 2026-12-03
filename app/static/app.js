@@ -510,7 +510,7 @@ async function pageOwner(page) {
     '<div class="field"><label>Verify method</label><select id="ac-method"><option value="custom">custom</option><option value="connection_active">connection_active</option><option value="schedule_ok">schedule_ok</option><option value="bible_no_conflict">bible_no_conflict</option><option value="provider_key_set">provider_key_set</option></select></div></div>' +
     '<div class="field" id="ac-ref-wrap" style="display:none"><label>Verify ref (ID koneksi / jadwal / bible / provider)</label><input id="ac-ref" placeholder="mis. 5"></div>' +
     '<button class="btn" id="ac-create">Buat Aksi</button><div id="ac-msg" class="mt8"></div></div>' +
-    '<div class="card mt16"><h3>Checklist — Onboarding Wizard Progress</h3><p class="muted small">' + (onb.done || 0) + " of " + (onb.total || steps.length) + ' selesai</p>' + stepsHtml +
+    '<div class="card mt16"><div id="oc-onb"></div>' +
     '<h3 class="mt16 mb8">Project Checklists</h3><p class="muted small">Checklist tiap project (dihitung dari state nyata — klik project untuk melihat rinciannya).</p><div id="oc-projects"></div>' +
     '<button class="btn secondary btn-block mt12" onclick="go(\'add-project\')">Continue Setup →</button></div></div></div>' +
     '<div class="grid grid2 mt16">' +
@@ -575,11 +575,30 @@ async function pageOwner(page) {
       toast("Aksi dibuat.", "ok"); renderPage();
     } catch (e) { apiErrorToast(e); }
   };
-  // Onboarding mark done
-  $$("[data-onb]", page).forEach(b => b.onclick = async () => {
-    try { await apiPost("/api/owner/onboarding/" + encodeURIComponent(b.dataset.onb) + "/done", {}); toast("Step selesai.", "ok"); renderPage(); }
-    catch (e) { apiErrorToast(e); }
-  });
+  // Onboarding checklist — expand/collapse seperti Project Checklists
+  // (3 Des 2026): default tertutup, klik baris untuk membuka, tombol
+  // "Show less" untuk menutup. State di `state` supaya tidak hilang saat
+  // renderPage() me-render ulang. Binding "Mark done" ikut di sini supaya
+  // tetap terikat tiap re-render section.
+  if (state.ownerOnbExpanded === undefined) state.ownerOnbExpanded = false;
+  const renderOnbSection = () => {
+    const el = $("#oc-onb", page);
+    if (!el) return;
+    const open = !!state.ownerOnbExpanded;
+    const count = (onb.done || 0) + " of " + (onb.total || steps.length) + " selesai";
+    el.innerHTML =
+      '<div class="list-item" data-onb-toggle style="cursor:pointer"><div class="space-between"><div><b>Checklist — Onboarding Wizard Progress</b> <span class="muted small">' + count + "</span></div>" +
+      "<span>" + (open ? "▾" : "▸") + "</span></div></div>" +
+      (open ? '<div class="mt8">' + stepsHtml +
+        '<div class="row mt8"><button class="btn ghost sm" data-onb-less>Show less</button></div></div>' : "");
+    $$("[data-onb-toggle]", el).forEach(b => b.onclick = () => { state.ownerOnbExpanded = !state.ownerOnbExpanded; renderOnbSection(); });
+    $$("[data-onb-less]", el).forEach(b => b.onclick = () => { state.ownerOnbExpanded = false; renderOnbSection(); });
+    $$("[data-onb]", el).forEach(b => b.onclick = async () => {
+      try { await apiPost("/api/owner/onboarding/" + encodeURIComponent(b.dataset.onb) + "/done", {}); toast("Step selesai.", "ok"); renderPage(); }
+      catch (e) { apiErrorToast(e); }
+    });
+  };
+  renderOnbSection();
   // Project Checklists (tambahan 12): daftar project yang bisa di-expand.
   // State expand + cache checklist disimpan di `state` (module-level)
   // supaya tidak hilang saat renderPage() me-render ulang halaman.
@@ -1665,20 +1684,27 @@ async function pageProject(page, id) {
     const agentRows = (agents.agents || []).map(a =>
       "<tr><td><b>" + esc(a.name) + "</b></td><td>" + esc(a.role || "—") + "</td><td>" + esc(a.jobdesk || "—") + "</td><td>" + esc(a.status || "—") + "</td><td>" + fmtDate(a.last_worked_at) + "</td>" +
       '<td><button class="btn ghost sm" data-edit-job="' + esc(a.id) + '" data-job="' + esc(a.jobdesk || "") + '">Edit Jobdesk</button></td></tr>').join("");
-    // Koneksi Platform — daftar + Hubungkan/Lepas (tetap) + form Tambah via
-    // dropdown koneksi 'connected' + tombol Edit per baris tertaut.
+    // Koneksi Platform — daftar HANYA yang tertaut ke project ini (3 Des
+    // 2026: yang belum tertaut jangan di-show di list, cukup di dropdown
+    // Tambah); + Lepas/Edit/Hapus per baris tertaut + form Tambah via
+    // dropdown koneksi 'connected' yang BELUM tertaut.
     const _conns = projConns.connections || [];
-    const _connectedConns = _conns.filter(c => c.status === "connected");
-    const _connRows = _conns.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.platform) + '</b> — ' + esc(c.account_name || "—") + ' <span class="pill ' + (c.status === "connected" ? "green" : c.status === "error" ? "red" : "gray") + '">' + esc(c.status || "—") + "</span>" + (c.linked ? ' <span class="pill blue">Tertaut</span>' : "") + "</div>" +
-      '<div class="row"><button class="btn ghost sm" data-conn-link="' + esc(c.id) + '" data-linked="' + (c.linked ? "true" : "false") + '" title="Lepas tautan dari project ini saja — koneksi tetap ada di akun">' + (c.linked ? "Lepas" : "Hubungkan") + "</button>" +
-      (c.linked ? '<button class="btn ghost sm" data-conn-edit="' + esc(c.id) + '" data-platform="' + esc(c.platform) + '">Edit</button>' : "") +
-      '<button class="btn ghost sm" style="color:var(--red)" data-conn-del="' + esc(c.id) + '" data-platform="' + esc(c.platform) + '" data-name="' + esc(c.account_name || "—") + '" title="Hapus koneksi ini dari AKUN — bukan hanya lepas dari project ini">Hapus</button></div></div></div>').join("");
+    const _linkedConns = _conns.filter(c => c.linked);
+    const _addCandidates = _conns.filter(c => c.status === "connected" && !c.linked);
+    const _connRows = _linkedConns.length
+      ? _linkedConns.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.platform) + '</b> — ' + esc(c.account_name || "—") + ' <span class="pill ' + (c.status === "connected" ? "green" : c.status === "error" ? "red" : "gray") + '">' + esc(c.status || "—") + "</span>" + ' <span class="pill blue">Tertaut</span>' + "</div>" +
+      '<div class="row"><button class="btn ghost sm" data-conn-link="' + esc(c.id) + '" data-linked="true" title="Lepas tautan dari project ini saja — koneksi tetap ada di akun">Lepas</button>' +
+      '<button class="btn ghost sm" data-conn-edit="' + esc(c.id) + '" data-platform="' + esc(c.platform) + '">Edit</button>' +
+      '<button class="btn ghost sm" style="color:var(--red)" data-conn-del="' + esc(c.id) + '" data-platform="' + esc(c.platform) + '" data-name="' + esc(c.account_name || "—") + '" title="Hapus koneksi ini dari AKUN — bukan hanya lepas dari project ini">Hapus</button></div></div></div>').join("")
+      : '<p class="muted small">Belum ada koneksi yang tertaut ke project ini — tambah dari dropdown di bawah.</p>';
     const _connAdd = !_conns.length
       ? '<p class="muted small">Belum ada koneksi di akun ini — tambah di menu Connection.</p>'
-      : !_connectedConns.length
+      : !_conns.some(c => c.status === "connected")
         ? '<p class="muted small">Belum ada platform yang terkoneksi — hubungkan dulu di menu Connection.</p>'
-        : '<div class="form-grid mt12"><div class="field"><label>Tambah koneksi</label><select id="pc-add-select">' +
-          _connectedConns.map(c => '<option value="' + esc(c.id) + '">' + esc(c.platform) + " — " + esc(c.account_name || "—") + "</option>").join("") +
+        : !_addCandidates.length
+          ? '<p class="muted small">Semua koneksi yang terkoneksi sudah tertaut ke project ini.</p>'
+          : '<div class="form-grid mt12"><div class="field"><label>Tambah koneksi</label><select id="pc-add-select">' +
+          _addCandidates.map(c => '<option value="' + esc(c.id) + '">' + esc(c.platform) + " — " + esc(c.account_name || "—") + "</option>").join("") +
           '</select></div></div><div class="row"><button class="btn" id="pc-add">Tambah</button></div><div id="pc-add-msg" class="mt8"></div>';
     box.innerHTML =
       '<div class="grid grid2">' +

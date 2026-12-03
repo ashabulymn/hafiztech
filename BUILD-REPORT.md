@@ -728,3 +728,68 @@ dummy sesudah deploy memakai matriks ini.
 - Kirim email lewat koneksi Gmail belum termasuk (OAuth gmail.readonly).
 - Video chatroom selalu 16:9, durasi 6 detik (default muse-video);
   durasi/aspect-ratio belum bisa dipilih owner dari chat.
+
+## Tambahan 3 Desember 2026 — aturan leader 7: cakupan task 3 hari ke depan
+
+Perintah owner 3 Des 2026 11:24 WIB: untuk task di project yang berjalan,
+harus selalu update setidaknya untuk +3 hari ke depan sudah ada.
+
+### Yang berubah
+
+- `DEFAULT_LEADER_RULES` (`app/services.py`) sekarang 7 aturan. Aturan 7
+  (teks persis perintah owner):
+  "Tugas project yang berjalan harus selalu diperbarui sehingga minimal 3
+  hari ke depan sudah ada/terjadwal."
+  Aturan ini mengalir ke system prompt leader lewat `merged_leader_rules`
+  (sudah ada — diverifikasi tes, bukan asumsi); owner bisa mengubahnya
+  lewat `GET/POST /api/owner/leader-rules` seperti aturan lain.
+- Penegakan di leader tick, langkah baru (h) sesudah persiapan kalender
+  (g), sebelum ringkasan (f) — hanya untuk project yang berjalan
+  (`automation_enabled = 1`):
+  - Jendela = hari ini+1 s.d. hari ini+3, di timezone project.
+  - Satu hari dianggap tertutup bila: ada jadwal aktif yang jatuh di hari
+    itu (hari mingguan cocok, di timezone jadwal sendiri), ada baris
+    `content_calendar` untuk tanggal itu, atau ada task yang menyebut
+    tanggal itu di judulnya (mis. task persiapan kalender/event).
+  - Hari libur (`holidays`) dilewati — tidak dibuatkan task (libur = tidak
+    ada aktivitas, sesuai aturan kalender).
+  - Tiap hari yang masih kosong mendapat SATU task persiapan kind `plan`
+    (agen Planner): judul `Persiapan konten YYYY-MM-DD: rencanakan dan
+    siapkan tugas hari itu` — jujur merencanakan, bukan mengklaim konten
+    sudah ada. Task dibuat SETELAH content check (d), jadi dieksekusi di
+    tick berikutnya, sama seperti task persiapan kalender.
+  - Idempotent dua lapis: cek cakupan dulu (task persiapan dari tick
+    sebelumnya menutup harinya lewat judul bertanggal), lalu cek judul
+    persis sebelum insert — tick kedua tidak membuat duplikat.
+  - Tiap task yang dibuat dicatat di Log project
+    (`Cakupan 3 hari: task '...' dibuat — hari itu belum ada jadwal/task.`)
+    dan dihitung di `tasks_created`/`tasks_assigned` ringkasan tick.
+  - TIDAK menyentuh jadwal, TIDAK mengubah task yang ada, TIDAK
+    mem-publish apa pun.
+- Blueprint §11 dicatat satu baris: aturan leader 7 disepakati 3 Des 2026.
+
+### Matriks verifikasi (tes, mock model — tanpa jaringan)
+
+| Tes | Hasil |
+| --- | --- |
+| `test_leader_rules_default_and_roundtrip` — default kini 7 aturan, aturan 7 teks persis | ✅ lolos |
+| `test_leader_rules_include_three_day_coverage` — 7 aturan di API + aturan 7 ada di system prompt leader | ✅ lolos |
+| `test_tick_creates_prep_tasks_for_uncovered_days` — project tanpa jadwal + otomatisasi ON: tick 1 membuat tepat 3 task persiapan (kind plan, agen Planner, judul bertanggal hari+1..+3), tercatat di Log; tick 2 `tasks_created == 0`, tetap 3 task (tidak duplikat) | ✅ lolos |
+| `test_tick_no_prep_tasks_when_window_covered` — (a) jadwal harian menutup semua hari → 0 task persiapan; (b) `content_calendar` menutup semua hari → 0 task persiapan | ✅ lolos |
+| `test_tick_coverage_respects_weekday_schedule_and_holiday` — jadwal hanya Senin: hari lain dalam jendela dibuatkan task, hari libur tidak | ✅ lolos |
+| `test_tick_coverage_skipped_when_automation_off` — tick manual project otomatisasi OFF: 0 task persiapan | ✅ lolos |
+| Full suite: `node --check app/static/app.js && .venv/bin/python -m pytest tests/ -q` | ✅ **223 passed** (218 sebelumnya + 5 baru) |
+
+### Keterbatasan yang jujur (tambahan ini)
+
+- Cakupan hari dinilai dari jadwal/task/kalender yang tercatat di DB —
+  bila owner merencanakan konten di luar HAFIZTECH (mis. catatan kertas),
+  leader tidak tahu dan tetap membuat task persiapan.
+- Task persiapan dieksekusi Planner di tick berikutnya lewat model chat
+  (membuat rencana di memory project); isi rencana bergantung pada model
+  yang terkonfigurasi, dan eksekusi gagal tetap mengikuti aturan retry
+  maks 3x lalu eskalasi ke owner.
+- Aturan lama (6 aturan) yang sudah diubah owner lewat API TIDAK otomatis
+  mendapat aturan 7 — aturan 7 hanya masuk ke default; akun yang sudah
+  menyimpan aturan custom perlu menambahkannya sendiri lewat halaman
+  Aturan Leader (atau reset ke default).

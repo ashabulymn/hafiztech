@@ -25,6 +25,7 @@ DEFAULT_LEADER_RULES = [
     "Agen menandai tugas selesai/gagal dengan jujur; tugas gagal di-retry maksimal 3x, setelah itu leader melapor ke owner.",
     "Leader tidak pernah melakukan aksi terlarang (hapus project, cabut koneksi, ubah kunci provider, kirim pesan ke user lain) tanpa persetujuan owner.",
     "Semua keputusan dan alasan leader dicatat di Log project dan disampaikan ke owner lewat Menu Pesan bila penting.",
+    "Tugas project yang berjalan harus selalu diperbarui sehingga minimal 3 hari ke depan sudah ada/terjadwal.",
 ]
 
 # Kode hari (Inggris, 3 huruf) untuk jadwal mingguan.
@@ -701,6 +702,91 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
     return {"executed": False, "reason": "unknown kind"}
 
 
+# Aturan leader 7 (disepakati owner 3 Des 2026): task project yang
+# berjalan harus selalu diperbarui — minimal 3 hari ke depan sudah ada
+# task/jadwalnya.
+COVERAGE_HORIZON_DAYS = 3
+
+
+def _coverage_prep_title(d_iso: str) -> str:
+    return f"Persiapan konten {d_iso}: rencanakan dan siapkan tugas hari itu"
+
+
+def _day_is_covered(conn, project_id: int, scheds: list, d: date,
+                    project_tz) -> bool:
+    """True bila tanggal d sudah ada yang mengisinya: jadwal aktif yang
+    jatuh di hari itu, konten di content_calendar, atau task yang menyebut
+    tanggal itu (mis. task persiapan leader)."""
+    for s in scheds:
+        if not s.get("enabled"):
+            continue
+        try:
+            days = parse_days(s.get("days"))
+        except ValueError:
+            days = []
+        if days:
+            try:
+                sched_tz = ZoneInfo(s.get("timezone") or "Asia/Jakarta")
+            except Exception:
+                sched_tz = ZoneInfo("Asia/Jakarta")
+            weekday = datetime(d.year, d.month, d.day, 12, 0,
+                               tzinfo=project_tz).astimezone(sched_tz).strftime("%a")
+            if weekday not in days:
+                continue
+        return True
+    row = conn.execute(
+        "SELECT id FROM content_calendar WHERE project_id = ? AND date = ?",
+        (project_id, d.isoformat())).fetchone()
+    if row:
+        return True
+    row = conn.execute(
+        "SELECT id FROM tasks WHERE project_id = ? AND title LIKE ?",
+        (project_id, f"%{d.isoformat()}%")).fetchone()
+    return bool(row)
+
+
+def _ensure_three_day_coverage(project: dict) -> list:
+    """Aturan leader 7: untuk project yang berjalan, pastikan minimal 3
+    hari ke depan sudah ada task/jadwalnya. Hari yang masih kosong (bukan
+    libur) mendapat SATU task persiapan — jujur merencanakan, bukan
+    mengklaim konten sudah ada. Idempotent: judul yang sama tidak dibuat
+    dua kali. Mengembalikan daftar (title, ter-assign) task yang dibuat.
+    Membuka koneksi sendiri, jadi dipanggil di luar transaksi tulis lain
+    supaya tidak berebut kunci SQLite (lihat aturan di leader_tick)."""
+    try:
+        project_tz = ZoneInfo(project.get("timezone") or "Asia/Jakarta")
+    except Exception:
+        project_tz = ZoneInfo("Asia/Jakarta")
+    today = utcnow().astimezone(project_tz).date()
+    created = []
+    with connect() as conn:
+        scheds = [dict(r) for r in conn.execute(
+            "SELECT * FROM schedules WHERE project_id = ?", (project["id"],)).fetchall()]
+        holidays = {r["date"] for r in conn.execute(
+            "SELECT date FROM holidays WHERE project_id = ?", (project["id"],)).fetchall()}
+        for offset in range(1, COVERAGE_HORIZON_DAYS + 1):
+            d = today + timedelta(days=offset)
+            d_iso = d.isoformat()
+            if d_iso in holidays:
+                continue
+            if _day_is_covered(conn, project["id"], scheds, d, project_tz):
+                continue
+            title = _coverage_prep_title(d_iso)
+            exists = conn.execute(
+                "SELECT id FROM tasks WHERE project_id = ? AND title = ?",
+                (project["id"], title)).fetchone()
+            if exists:
+                continue
+            agent = assign_agent_for_kind(conn, project["id"], "plan")
+            conn.execute(
+                "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+                "VALUES (?, ?, 'plan', ?, ?, ?)",
+                (project["id"], title, agent["id"] if agent else None,
+                 now_iso(), now_iso()))
+            created.append((title, bool(agent)))
+    return created
+
+
 def leader_tick(project_id: int, account_id: int) -> dict:
     """Satu putaran kerja leader: cek konfigurasi, waktu, jadwal, konten,
     dan token YouTube. Idempotent; tidak pernah melakukan aksi terlarang.
@@ -1020,6 +1106,21 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                              f"{delta} hari sebelum {ev['title']} ({ev['date']}) — "
                              "prioritaskan eksekusi.",
                              now_iso()))
+
+        # (h) Cakupan 3 hari ke depan (aturan leader 7, 3 Des 2026) —
+        # hanya project yang berjalan (otomatisasi ON): tiap hari dalam
+        # 3 hari ke depan yang masih kosong mendapat satu task persiapan.
+        # Tidak menyentuh jadwal, tidak mengubah task yang ada, tidak
+        # mem-publish apa pun. Task dibuat SETELAH content check (d),
+        # jadi dieksekusi di tick berikutnya — sama seperti persiapan
+        # kalender di (g).
+        if project["automation_enabled"]:
+            for title, assigned in _ensure_three_day_coverage(project):
+                counts["tasks_created"] += 1
+                if assigned:
+                    counts["tasks_assigned"] += 1
+                _leader_log(project_id,
+                            f"Cakupan 3 hari: task '{title}' dibuat — hari itu belum ada jadwal/task.")
 
         # (f) Summary — satu baris log + SATU pesan inbox bila ada yang
         # butuh perhatian owner.
