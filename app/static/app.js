@@ -466,7 +466,6 @@ async function pageOwner(page) {
   const actionHtml = items.length ? items.map(it => actionRow(it, true)).join("")
     : '<p class="empty">Tidak ada aksi tertunda. Semua sistem berjalan baik.</p>';
   const verifiedHtml = verifiedItems.length ? verifiedItems.map(it => actionRow(it, false)).join("") : "";
-  const projOptions = state.projects.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + "</option>").join("");
   const steps = onb.steps || [];
   const stepsHtml = steps.map(s =>
     '<div class="check"><span class="box ' + (s.done ? "done" : "todo") + '">' + (s.done ? "✓" : "") + "</span>" +
@@ -498,18 +497,9 @@ async function pageOwner(page) {
     '<div class="two-col mt16"><div class="card"><div class="space-between"><h2>Project Summary</h2></div>' +
     '<div style="overflow-x:auto"><table><thead><tr><th>Project Name</th><th>Status</th><th>Last Updated</th><th>Progress</th><th>Readiness</th><th>Missing</th><th></th></tr></thead><tbody>' +
     (rows || '<tr><td colspan="7"><p class="empty">Belum ada project.</p></td></tr>') + "</tbody></table></div></div>" +
-    '<div><div class="card"><h3>Action Center</h3><p class="muted small mb8">Hal yang perlu perhatian Anda.</p>' + actionHtml +
+    '<div><div class="card"><h3>Action Center</h3><p class="muted small mb8">Hal yang perlu perhatian Anda — muncul otomatis dari kondisi sistem & project.</p>' + actionHtml +
     (verifiedHtml ? '<h3 class="mt16 mb8">Terverifikasi</h3>' + verifiedHtml : "") +
-    '<h3 class="mt16 mb8">Buat Aksi</h3>' +
-    '<div class="field"><label>Title</label><input id="ac-title" placeholder="Judul aksi"></div>' +
-    '<div class="field"><label>Why</label><input id="ac-why" placeholder="Kenapa perlu dilakukan"></div>' +
-    '<div class="form-grid"><div class="field"><label>Project</label><select id="ac-project"><option value="">— Tanpa project —</option>' + projOptions + '</select></div>' +
-    '<div class="field"><label>Risk</label><select id="ac-risk"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select></div></div>' +
-    '<div class="field"><label>Steps</label><textarea id="ac-steps" rows="2" placeholder="Langkah persis, satu per baris"></textarea></div>' +
-    '<div class="form-grid"><div class="field"><label>Deadline</label><input id="ac-deadline" placeholder="mis. 2026-12-10"></div>' +
-    '<div class="field"><label>Verify method</label><select id="ac-method"><option value="custom">custom</option><option value="connection_active">connection_active</option><option value="schedule_ok">schedule_ok</option><option value="bible_no_conflict">bible_no_conflict</option><option value="provider_key_set">provider_key_set</option></select></div></div>' +
-    '<div class="field" id="ac-ref-wrap" style="display:none"><label>Verify ref (ID koneksi / jadwal / bible / provider)</label><input id="ac-ref" placeholder="mis. 5"></div>' +
-    '<button class="btn" id="ac-create">Buat Aksi</button><div id="ac-msg" class="mt8"></div></div>' +
+    '</div>' +
     '<div class="card mt16"><div id="oc-onb"></div>' +
     '<h3 class="mt16 mb8">Project Checklists</h3><p class="muted small">Checklist tiap project (dihitung dari state nyata — klik project untuk melihat rinciannya).</p><div id="oc-projects"></div>' +
     '<button class="btn secondary btn-block mt12" onclick="go(\'add-project\')">Continue Setup →</button></div></div></div>' +
@@ -535,12 +525,13 @@ async function pageOwner(page) {
     "</tbody></table></div></div></div>";
 
   // Action Center complete — SEMUA id terhitung (conn-, sched-,
-  // conflict-, prov-) ke /resolve; hanya id numerik (stored) ke /complete.
+  // conflict-, prov-, appr-, task-, ready-) ke /resolve; hanya id
+  // numerik (stored) ke /complete. Tidak ada pembuatan manual.
   $$("[data-ac]", page).forEach(b => b.onclick = async () => {
     const id = b.dataset.ac;
     b.disabled = true;
     try {
-      const isComputed = /^(conn|sched|conflict|prov)-/.test(String(id));
+      const isComputed = /^(conn|sched|conflict|prov|appr|task|ready)-/.test(String(id));
       const d = isComputed
         ? await apiPost("/api/owner/action-center/" + encodeURIComponent(id) + "/resolve", {})
         : await apiPost("/api/owner/action-center/" + encodeURIComponent(id) + "/complete", {});
@@ -554,27 +545,6 @@ async function pageOwner(page) {
     try { await apiDel("/api/owner/action-center/" + encodeURIComponent(b.dataset.acCancel)); toast("Aksi dibatalkan.", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
   });
-  const acMethod = $("#ac-method", page);
-  if (acMethod) acMethod.onchange = () => {
-    $("#ac-ref-wrap", page).style.display = acMethod.value === "custom" ? "none" : "";
-  };
-  const acCreate = $("#ac-create", page);
-  if (acCreate) acCreate.onclick = async () => {
-    const title = $("#ac-title", page).value.trim();
-    if (!title) { toast("Isi Title.", "error"); return; }
-    try {
-      await apiPost("/api/owner/action-center", {
-        title, why: $("#ac-why", page).value.trim(),
-        project_id: $("#ac-project", page).value || undefined,
-        risk: $("#ac-risk", page).value,
-        steps: $("#ac-steps", page).value.trim(),
-        deadline: $("#ac-deadline", page).value.trim() || undefined,
-        verify_method: acMethod.value,
-        verify_ref: acMethod.value === "custom" ? undefined : ($("#ac-ref", page).value.trim() || undefined),
-      });
-      toast("Aksi dibuat.", "ok"); renderPage();
-    } catch (e) { apiErrorToast(e); }
-  };
   // Onboarding checklist — expand/collapse seperti Project Checklists
   // (3 Des 2026): default tertutup, klik baris untuk membuka, tombol
   // "Show less" untuk menutup. State di `state` supaya tidak hilang saat

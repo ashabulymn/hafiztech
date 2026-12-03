@@ -134,6 +134,96 @@ def _computed_actions(conn, account_id: int) -> list:
             "deadline": None, "verify_method": "provider_key_set",
             "verify_ref": p["id"], "status": "open", "source": "computed",
         })
+    # appr-: approval leader menunggu keputusan owner (gaya ASY: approvals
+    # PENDING masuk antrean owner). Resolve = approval sudah diputuskan
+    # (Approve/Reject di chatroom).
+    pending = conn.execute(
+        "SELECT a.id, a.action, c.project_id FROM approvals a "
+        "LEFT JOIN chatrooms c ON c.id = a.chatroom_id "
+        "WHERE a.account_id = ? AND a.status = 'pending' ORDER BY a.id",
+        (account_id,)).fetchall()
+    for a in pending:
+        actions.append({
+            "id": f"appr-{a['id']}",
+            "title": f"Approval menunggu keputusan: {a['action']}",
+            "why": "Leader meminta persetujuan owner sebelum menjalankan aksi berisiko.",
+            "project_id": a["project_id"], "risk": "Aksi tertunda",
+            "steps": "Buka chatroom > putuskan approval (Approve/Reject).",
+            "deadline": None, "verify_method": "approval_decided",
+            "verify_ref": a["id"], "status": "open", "source": "computed",
+        })
+    # task-: tugas macet (failed sesudah retry / needs_owner) — sudah
+    # dipakai readiness, kini juga jadi aksi otomatis dengan langkah +
+    # verifikasi sendiri.
+    stuck = conn.execute(
+        "SELECT t.id, t.title, t.status, t.project_id, p.name AS project_name "
+        "FROM tasks t JOIN projects p ON p.id = t.project_id "
+        "WHERE p.account_id = ? AND t.status IN ('failed', 'needs_owner') ORDER BY t.id",
+        (account_id,)).fetchall()
+    for t in stuck:
+        actions.append({
+            "id": f"task-{t['id']}",
+            "title": f"Tugas '{t['title']}' ({t['project_name']}) butuh owner — {t['status']}",
+            "why": "Tugas gagal / butuh keputusan owner; otomatisasi tidak bisa lanjut sendiri.",
+            "project_id": t["project_id"], "risk": "Tugas macet",
+            "steps": "Buka project > Tasks > perbaiki atau tutup tugas.",
+            "deadline": None, "verify_method": "task_ok",
+            "verify_ref": t["id"], "status": "open", "source": "computed",
+        })
+    # ready-: gap readiness per project — HANYA dari checklist yang sudah
+    # dihitung compute_checklist (tidak ada aturan baru). Koneksi dan
+    # provider adalah gap level akun (prov- sudah menangani provider
+    # tanpa kunci; koneksi ditangani halaman Connection), jadi tidak
+    # dibuat per project. Gap jadwal hanya jadi aksi bila otomatisasi
+    # project ON — project yang sengaja manual tidak ditegur karena
+    # belum ada jadwal.
+    from ..routers.projects import compute_checklist  # local import: avoid cycle
+    for proj in conn.execute(
+            "SELECT * FROM projects WHERE account_id = ? ORDER BY id",
+            (account_id,)).fetchall():
+        pid = proj["id"]
+        pname = proj["name"]
+        gaps = {c["key"] for c in compute_checklist(conn, dict(proj)) if not c["done"]}
+        if "bible" in gaps:
+            actions.append({
+                "id": f"ready-{pid}-bible",
+                "title": f"Project '{pname}' belum ada bible di-assign",
+                "why": "Konten dibuat tanpa aturan bible — hasil bisa meleset dari karakter/niche.",
+                "project_id": pid, "risk": "Konten tidak konsisten",
+                "steps": "Buka project > Assign Bible.",
+                "deadline": None, "verify_method": "readiness_gap",
+                "verify_ref": f"{pid}:bible", "status": "open", "source": "computed",
+            })
+        if "template" in gaps:
+            actions.append({
+                "id": f"ready-{pid}-template",
+                "title": f"Project '{pname}' belum ada niche/template dipilih",
+                "why": "Leader tidak tahu niche project — riset dan naskah tidak terarah.",
+                "project_id": pid, "risk": "Konten tidak terarah",
+                "steps": "Buka project > Edit > isi Niche.",
+                "deadline": None, "verify_method": "readiness_gap",
+                "verify_ref": f"{pid}:template", "status": "open", "source": "computed",
+            })
+        if "leader" in gaps:
+            actions.append({
+                "id": f"ready-{pid}-leader",
+                "title": f"Project '{pname}' belum ada leader aktif",
+                "why": "Tanpa leader, tidak ada yang mengeksekusi agen dan memantau project.",
+                "project_id": pid, "risk": "Project tidak jalan",
+                "steps": "Buka project > Decide Agents (Leader) untuk membuat leader.",
+                "deadline": None, "verify_method": "readiness_gap",
+                "verify_ref": f"{pid}:leader", "status": "open", "source": "computed",
+            })
+        if "schedule" in gaps and proj["automation_enabled"]:
+            actions.append({
+                "id": f"ready-{pid}-schedule",
+                "title": f"Project '{pname}' otomatisasi ON tapi belum ada jadwal",
+                "why": "Otomatisasi aktif tapi tidak ada yang dijadwalkan — leader tidak punya pekerjaan rutin.",
+                "project_id": pid, "risk": "Otomatisasi diam",
+                "steps": "Buka project > Scheduler > tambah jadwal.",
+                "deadline": None, "verify_method": "readiness_gap",
+                "verify_ref": f"{pid}:schedule", "status": "open", "source": "computed",
+            })
     return actions
 
 
@@ -194,6 +284,62 @@ def _verify(conn, method: str, ref, account_id: int) -> tuple:
         if not row:
             return False, "provider tidak ditemukan"
         return bool(row["api_key"]), ("belum ada API key" if not row["api_key"] else "API key terisi")
+    if method == "approval_decided":
+        if not ref:
+            return False, "tidak ada referensi verifikasi"
+        row = conn.execute(
+            "SELECT status FROM approvals WHERE id = ? AND account_id = ?",
+            (ref, account_id)).fetchone()
+        if not row:
+            return False, "approval tidak ditemukan"
+        return (row["status"] != "pending",
+                "approval masih menunggu keputusan" if row["status"] == "pending"
+                else f"approval sudah diputuskan ({row['status']})")
+    if method == "task_ok":
+        if not ref:
+            return False, "tidak ada referensi verifikasi"
+        row = conn.execute(
+            "SELECT t.status FROM tasks t JOIN projects p ON p.id = t.project_id "
+            "WHERE t.id = ? AND p.account_id = ?", (ref, account_id)).fetchone()
+        if not row:
+            return False, "task tidak ditemukan"
+        return (row["status"] not in ("failed", "needs_owner"),
+                f"task masih {row['status']}" if row["status"] in ("failed", "needs_owner")
+                else f"task sudah {row['status']}")
+    if method == "readiness_gap":
+        # ref = "project_id:key" (key: bible/template/leader/schedule) —
+        # cek ulang kondisi checklist yang sama seperti compute_checklist.
+        if not ref or ":" not in str(ref):
+            return False, "tidak ada referensi verifikasi"
+        pid_s, key = str(ref).split(":", 1)
+        try:
+            pid = int(pid_s)
+        except ValueError:
+            return False, "referensi verifikasi tidak valid"
+        proj = conn.execute(
+            "SELECT id, account_id, niche, template_id FROM projects WHERE id = ?",
+            (pid,)).fetchone()
+        if not proj or proj["account_id"] != account_id:
+            return False, "project tidak ditemukan"
+        if key == "bible":
+            n = conn.execute(
+                "SELECT COUNT(*) FROM bible_assignments WHERE project_id = ?",
+                (pid,)).fetchone()[0]
+            return n > 0, ("bible sudah di-assign" if n > 0 else "bible belum di-assign")
+        if key == "schedule":
+            n = conn.execute(
+                "SELECT COUNT(*) FROM schedules WHERE project_id = ?",
+                (pid,)).fetchone()[0]
+            return n > 0, ("jadwal sudah diatur" if n > 0 else "jadwal belum diatur")
+        if key == "leader":
+            n = conn.execute(
+                "SELECT COUNT(*) FROM agents WHERE project_id = ? AND role = 'leader'",
+                (pid,)).fetchone()[0]
+            return n > 0, ("leader sudah aktif" if n > 0 else "leader belum ada")
+        if key == "template":
+            ok = bool(proj["niche"] or proj["template_id"])
+            return ok, ("niche/template sudah dipilih" if ok else "niche/template belum dipilih")
+        return False, f"gap tidak dikenal: {key}"
     if method == "custom":
         return True, "verifikasi manual owner"
     return False, f"metode verifikasi tidak dikenal: {method}"
@@ -210,31 +356,6 @@ def action_center(account: dict = Depends(require_owner)):
         verified = [s for s in stored if s["status"] == "verified"]
         items = _computed_actions(conn, account["id"]) + actionable
     return {"items": items, "verified": verified}
-
-
-class ActionItemIn(BaseModel):
-    title: str
-    why: str = ""
-    project_id: int | None = None
-    risk: str = ""
-    steps: str = ""
-    deadline: str | None = None
-    verify_method: str = "custom"
-    verify_ref: str | None = None
-
-
-@router.post("/action-center")
-def create_action_item(body: ActionItemIn, account: dict = Depends(require_owner)):
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO action_items (account_id, title, why, project_id, risk, steps, deadline, verify_method, verify_ref, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
-            (account["id"], body.title, body.why, body.project_id, body.risk,
-             body.steps, body.deadline, body.verify_method, body.verify_ref, now_iso()),
-        )
-        log_activity(account["id"], "action_center_create",
-                     f"Action dibuat: {body.title}", conn=conn)
-        return {"id": cur.lastrowid, "status": "open"}
 
 
 @router.delete("/action-center/{item_id}")
@@ -296,15 +417,35 @@ def resolve_computed_action(item_id: str, account: dict = Depends(require_owner)
     conn-: bila koneksi OAuth kedaluwarsa, coba refresh token dulu, baru
     verifikasi ulang. Refresh gagal -> needs_attention + alasan jujur,
     aksi tetap terbuka."""
-    kind, _, ref = item_id.partition("-")
-    method = {"conn": "connection_active", "sched": "schedule_ok",
-              "conflict": "bible_no_conflict", "prov": "provider_key_set"}.get(kind)
-    if not method or not ref:
-        raise HTTPException(status_code=404, detail="Action tidak ditemukan")
-    try:
-        ref_int = int(ref)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+    # ID terhitung: conn-/sched-/conflict-/prov-/appr-/task-{id} dan
+    # ready-{project_id}-{key}. Parse ready- secara terpisah karena
+    # ref-nya majemuk (project_id:key), bukan integer tunggal.
+    ref = None
+    if item_id.startswith("ready-"):
+        parts = item_id.split("-")
+        if len(parts) != 3:
+            raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+        kind = "ready"
+        _, pid_s, key = parts
+        if key not in ("bible", "schedule", "leader", "template"):
+            raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+        try:
+            int(pid_s)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+        method = "readiness_gap"
+        ref = f"{pid_s}:{key}"
+    else:
+        kind, _, ref_s = item_id.partition("-")
+        method = {"conn": "connection_active", "sched": "schedule_ok",
+                  "conflict": "bible_no_conflict", "prov": "provider_key_set",
+                  "appr": "approval_decided", "task": "task_ok"}.get(kind)
+        if not method or not ref_s:
+            raise HTTPException(status_code=404, detail="Action tidak ditemukan")
+        try:
+            ref = int(ref_s)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Action tidak ditemukan")
     if kind == "conflict":
         # KOREKSI 3 Des 2026: id item conflict-{rule_id} membawa ID ATURAN,
         # sedangkan verifikasi bible_no_conflict butuh ID BIBLE
@@ -314,16 +455,16 @@ def resolve_computed_action(item_id: str, account: dict = Depends(require_owner)
         # bible yang salah dan mengembalikan 'verified' palsu.
         with connect() as conn:
             row = conn.execute(
-                "SELECT bible_id FROM bible_rules WHERE id = ?", (ref_int,)).fetchone()
+                "SELECT bible_id FROM bible_rules WHERE id = ?", (ref,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Action tidak ditemukan")
-        ref_int = row[0]
+        ref = row[0]
     detail = ""
     if kind == "conn":
         with connect() as conn:
             row = row_to_dict(conn.execute(
                 "SELECT * FROM connections WHERE id = ? AND account_id = ?",
-                (ref_int, account["id"])).fetchone())
+                (ref, account["id"])).fetchone())
         if not row:
             raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
         if row.get("auth_method") == "oauth" and not _not_expired(row.get("expires_at")):
@@ -335,7 +476,7 @@ def resolve_computed_action(item_id: str, account: dict = Depends(require_owner)
                 return {"id": item_id, "verified": False, "status": "needs_attention",
                         "detail": f"Refresh token gagal: {getattr(e, 'detail', str(e))} — aksi tetap terbuka."}
     with connect() as conn:
-        ok, reason = _verify(conn, method, ref_int, account["id"])
+        ok, reason = _verify(conn, method, ref, account["id"])
     if ok:
         with connect() as conn:
             log_activity(account["id"], "action_center_verified",

@@ -17,10 +17,10 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 
 ## Owner Space — `/api/owner` (owner only)
 - `GET /api/owner/overview` → `{total_projects, active_agents, tasks_completed, scheduled_jobs, unread_messages, total_views, total_likes, total_posts, projects:[{id,name,status,automation_enabled,progress,missing,updated_at,readiness_score,ready}], recent_posts}`
-- `GET /api/owner/action-center` → `{items:[{id,title,why,project_id,risk,steps,deadline,verify_method,status,source}], verified:[...]}` (items = hanya open/needs_attention; stored yang sudah verified ada di key `verified`)
-- `POST /api/owner/action-center` `{title,why?,project_id?,risk?,steps?,deadline?,verify_method?,verify_ref?}` → `{id,status}` (verify_ref = ID koneksi/jadwal/bible/provider untuk verifikasi; wajib bila method butuh ref)
+- `GET /api/owner/action-center` → `{items:[{id,title,why,project_id,risk,steps,deadline,verify_method,status,source}], verified:[...]}` (items = hanya open/needs_attention; stored yang sudah verified ada di key `verified`; computed: conn-/sched-/conflict-/prov-/appr-/task-/ready-)
+- ~~`POST /api/owner/action-center`~~ **DIHAPUS 3 Des 2026** — Action Center sepenuhnya otomatis, tidak ada pembuatan manual (stored item lama tetap bisa di-complete/di-cancel).
 - `POST /api/owner/action-center/{id}/complete` → `{id,status: verified|needs_attention,message}` (auto-retest; memakai verify_ref — ref salah/kosong → needs_attention; verifikasi koneksi memeriksa connected DAN tidak kedaluwarsa)
-- `POST /api/owner/action-center/{id}/resolve` (computed items, id like `conn-3`) → `{id,verified,status}` (SEMUA id terhitung conn-/sched-/conflict-/prov- ke sini; conn- OAuth kedaluwarsa dicoba refresh dulu)
+- `POST /api/owner/action-center/{id}/resolve` (computed items) → `{id,verified,status}` (SEMUA id terhitung conn-/sched-/conflict-/prov-/appr-/task-/ready- ke sini; conn- OAuth kedaluwarsa dicoba refresh dulu; ready- memakai ref `project_id:key`)
 - `DELETE /api/owner/action-center/{id}` (stored saja) → `{id,status:cancelled}` (computed tidak bisa dihapus — perbaiki kondisi penyebabnya)
 - `GET /api/owner/leader-rules` → `{rules}` (aturan leader akun; default bila belum disimpan)
 - `POST /api/owner/leader-rules` `{rules:[...]}` → `{rules}`

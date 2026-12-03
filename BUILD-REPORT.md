@@ -830,3 +830,35 @@ Perintah owner 11:56 WIB (tab Calendar project).
 - Tiga daftar di bawah kalender bulanan — Event Kalender, Content Calendar, Holidays — kini HANYA menampilkan item yang tanggalnya ada di bulan yang terlihat di kalender atas (`state.calMonth`). Ganti bulan dengan Prev/Next → ketiga daftar ikut ganti (seperti kalender biasa).
 - Implementasi frontend saja (`app/static/app.js`, tab calendar): ketiga daftar dipindah ke wadah `ev-list-wrap` / `cal-list-wrap` / `hol-list-wrap` dan dirender fungsi `drawMonthLists()` (filter `(tanggal).slice(0,7) === state.calMonth`); tombol Prev/Next memanggilnya sesudah `drawCal()`; tombol Delete diikat di dalam `drawMonthLists()` supaya tetap terikat tiap render ulang.
 - Bila bulan yang terlihat kosong: "Belum ada event di <Bulan Tahun>." / "Belum ada konten terjadwal di <Bulan Tahun>." / "Belum ada hari libur di <Bulan Tahun>." Form Tambah Event / Add Content / Add Holiday tidak berubah dan tetap di tempatnya. Legenda show/hide jenis tetap hanya memengaruhi titik di grid, bukan daftar (perilaku lama dipertahankan).
+
+## Tambahan 3 Desember 2026 — Action Center sepenuhnya otomatis (tanpa "Buat Aksi")
+
+Perintah owner (dua perintah): (1) hapus pembuatan aksi manual; (2) Action Center sepenuhnya otomatis seperti ASY Company.
+
+### 1. Pembuatan manual dihapus
+- Endpoint `POST /api/owner/action-center` + model `ActionItemIn` dihapus dari `app/routers/owner.py` (POST ke path itu kini 405).
+- Form "Buat Aksi" di Owner Space (`app/static/app.js` pageOwner: Title/Why/Project/Risk/Steps/Deadline/Verify method/Verify ref + tombol "Buat Aksi" + handler `ac-create`) dihapus; subtitle Action Center kini "Hal yang perlu perhatian Anda — muncul otomatis dari kondisi sistem & project."
+- Yang dipertahankan untuk data lama: `GET /api/owner/action-center` (stored item tetap tampil), `POST /{id}/complete` (auto-retest → VERIFIED/NEEDS_ATTENTION), `DELETE /{id}` (cancel stored item). Tidak ada jalur pembuatan manual baru di mana pun.
+
+### 2. Sumber terhitung baru (di `_computed_actions`, gaya ASY: id deterministik, langkah persis, verifikasi lewat `/resolve`)
+Empat sumber lama tidak berubah: `conn-` (koneksi kedaluwarsa), `sched-` (jadwal gagal), `conflict-` (aturan bible bertentangan), `prov-` (provider tanpa kunci). Tiga sumber baru:
+- **`appr-` — approval menunggu keputusan.** Satu item per approval `status='pending'` (join chatroom untuk `project_id`). Langkah: "Buka chatroom > putuskan approval (Approve/Reject)." Verifikasi `approval_decided`: approval sudah tidak pending (approved/rejected); masih pending → needs_attention.
+- **`task-` — tugas butuh owner.** Satu item per task `status IN ('failed','needs_owner')` dengan `project_id`. Langkah: "Buka project > Tasks > perbaiki atau tutup tugas." Verifikasi `task_ok`: task sudah tidak failed/needs_owner.
+- **`ready-` — gap readiness per project.** Satu item per gap checklist project, HANYA dari `compute_checklist` yang sudah ada (tidak ada aturan readiness baru): `ready-{pid}-bible` (belum ada bible di-assign), `ready-{pid}-template` (niche/template belum dipilih), `ready-{pid}-leader` (leader belum ada — praktis tidak pernah terjadi karena leader otomatis dibuat), `ready-{pid}-schedule` (otomatisasi ON tapi belum ada jadwal). Verifikasi `readiness_gap` dengan ref `project_id:key` — cek ulang kondisi checklist yang sama secara live. Cakupan yang sengaja dibatasi: gap koneksi & provider adalah level akun, bukan per project (prov- sudah menangani provider tanpa kunci; koneksi ditangani halaman Connection), jadi tidak dibuat per project; gap jadwal hanya jadi aksi bila otomatisasi project ON — project yang sengaja manual tidak ditegur karena belum ada jadwal.
+- Resolve: `POST /api/owner/action-center/{id}/resolve` kini menerima `appr-`/`task-`/`ready-` juga (frontend `data-ac` mengarahkan semua id terhitung ke `/resolve`); parse `ready-{pid}-{key}` dipisah karena ref-nya majemuk. Ref yang tidak ada → 200 needs_attention dengan alasan jujur ("approval/task/project tidak ditemukan"), konsisten dengan `sched-`/`prov-`; kind/key tidak dikenal → 404.
+
+### Matriks verifikasi
+| Tes | Hasil |
+| --- | --- |
+| `test_manual_create_endpoint_gone` — POST pembuatan → 405; GET tetap jalan; "Buat Aksi"/`ac-create` tidak ada di `app.js` | ✅ |
+| `test_computed_appr_appears_and_resolves` — approval pending muncul; resolve saat pending → needs_attention; sesudah decide → hilang dari list + resolve verified | ✅ |
+| `test_computed_task_appears_and_resolves` — task needs_owner muncul; resolve → needs_attention; sesudah done → hilang + resolve verified | ✅ |
+| `test_computed_ready_gaps` — project baru: ready-bible + ready-template muncul, leader/schedule tidak (leader otomatis; otomatisasi OFF); assign bible + isi niche → hilang; otomatisasi ON tanpa jadwal → ready-schedule muncul; tambah jadwal → hilang + resolve verified | ✅ |
+| `test_resolve_unknown_computed_id_404_or_honest_failure` — kind/key tidak dikenal → 404; ref tidak ada → needs_attention jujur | ✅ |
+| Stored lama tetap bisa di-complete/di-cancel: `test_stored_complete_uses_verify_ref`, `test_verified_items_leave_actionable_list`, `test_delete_cancels_stored_item`, `test_readiness_reflects_open_actions_and_stuck_tasks` (kini menyisipkan stored item via SQL, bukan POST) | ✅ |
+| Empat sumber lama tidak berubah: `test_resolve_sched_conflict_prov_no_422`, `test_action_center_shows_all_four_computed_types`, `test_connection_verify_fails_when_expired`, `test_resolve_conn_oauth_refreshes_first` | ✅ |
+| Full suite: `node --check app/static/app.js && .venv/bin/python -m pytest tests/ -q` | ✅ **228 passed** (223 sebelumnya + 5 baru) |
+
+### Keterbatasan yang jujur (tambahan ini)
+- Gap koneksi & provider tidak dibuat sebagai item readiness per project (alasan cakupan di atas); bila akun tidak punya koneksi sama sekali, tidak ada aksi readiness yang mengingatkan — hanya checklist project yang menandainya.
+- Item `ready-` tidak memfilter project yang diarsipkan (konsisten dengan `sched-` yang juga tidak memfilter); project arsip dengan gap tetap memunculkan aksi.

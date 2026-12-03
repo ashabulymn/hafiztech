@@ -1,6 +1,26 @@
 """Owner Space tests: overview, Action Center, onboarding, global toggle,
 user management + messages, logs."""
+import sqlite3
+from datetime import datetime, timezone
+
+from app.config import settings
 from conftest import login, make_project, second_user
+
+
+def _insert_stored_item(client, owner, title="Custom check"):
+    """Sisipkan stored action_item via SQL (POST /api/owner/action-center
+    dihapus 3 Des 2026 — Action Center sepenuhnya otomatis)."""
+    conn = sqlite3.connect(settings.db_path)
+    aid = client.get("/api/auth/me", headers=owner).json()["id"]
+    cur = conn.execute(
+        "INSERT INTO action_items (account_id, title, why, project_id, risk, steps, "
+        "deadline, verify_method, verify_ref, status, created_at) "
+        "VALUES (?, ?, '', NULL, '', '', NULL, 'custom', NULL, 'open', ?)",
+        (aid, title, datetime.now(timezone.utc).isoformat()))
+    item_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return item_id
 
 
 def test_overview_reflects_real_data(client, owner):
@@ -37,9 +57,7 @@ def test_action_center_computed_items_and_retest(client, owner):
 
 
 def test_action_center_stored_item_complete_retest(client, owner):
-    r = client.post("/api/owner/action-center", json={
-        "title": "Custom check", "verify_method": "custom"}, headers=owner)
-    item_id = r.json()["id"]
+    item_id = _insert_stored_item(client, owner)
     r = client.post(f"/api/owner/action-center/{item_id}/complete", headers=owner)
     assert r.json()["status"] == "verified"
 

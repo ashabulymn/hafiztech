@@ -113,13 +113,31 @@ def test_resolve_sched_conflict_prov_no_422(client, owner):
         assert r.json()["status"] == "verified"
 
 
+def _insert_stored_item(client, owner, title="Aksi", verify_method="custom",
+                        verify_ref=None, project_id=None):
+    """Sisipkan baris action_items langsung via SQL. POST
+    /api/owner/action-center dihapus 3 Des 2026 (Action Center sepenuhnya
+    otomatis) — stored item kini hanya bisa berasal dari data lama, jadi
+    tes yang butuh stored item menyisipkannya langsung."""
+    conn = sqlite3.connect(settings.db_path)
+    cur = conn.execute(
+        "INSERT INTO action_items (account_id, title, why, project_id, risk, steps, "
+        "deadline, verify_method, verify_ref, status, created_at) "
+        "VALUES (?, ?, '', ?, '', '', NULL, ?, ?, 'open', ?)",
+        (_account_id(client, owner), title, project_id, verify_method,
+         verify_ref, datetime.now(timezone.utc).isoformat()))
+    item_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return item_id
+
+
 def test_stored_complete_uses_verify_ref(client, owner):
     prov_id = _provider_no_key(client, owner, "RefKey")
     # ref benar tapi key belum ada -> needs_attention
-    r = client.post("/api/owner/action-center", json={
-        "title": "Isi key provider", "verify_method": "provider_key_set",
-        "verify_ref": str(prov_id)}, headers=owner)
-    item_id = r.json()["id"]
+    item_id = _insert_stored_item(client, owner, title="Isi key provider",
+                                  verify_method="provider_key_set",
+                                  verify_ref=str(prov_id))
     r = client.post(f"/api/owner/action-center/{item_id}/complete", headers=owner)
     assert r.json()["status"] == "needs_attention"
     # isi key -> complete lagi -> verified
@@ -127,18 +145,16 @@ def test_stored_complete_uses_verify_ref(client, owner):
     r = client.post(f"/api/owner/action-center/{item_id}/complete", headers=owner)
     assert r.json()["status"] == "verified"
     # ref salah -> needs_attention dengan alasan jujur
-    r = client.post("/api/owner/action-center", json={
-        "title": "Ref salah", "verify_method": "provider_key_set",
-        "verify_ref": "999999"}, headers=owner)
-    bad_id = r.json()["id"]
+    bad_id = _insert_stored_item(client, owner, title="Ref salah",
+                                 verify_method="provider_key_set",
+                                 verify_ref="999999")
     r = client.post(f"/api/owner/action-center/{bad_id}/complete", headers=owner)
     assert r.json()["status"] == "needs_attention"
     assert "tidak ditemukan" in (r.json().get("detail") or "")
     # method butuh ref tapi ref kosong (baris lama) -> needs_attention,
     # bukan verifikasi ID yang salah
-    r = client.post("/api/owner/action-center", json={
-        "title": "Tanpa ref", "verify_method": "schedule_ok"}, headers=owner)
-    noref_id = r.json()["id"]
+    noref_id = _insert_stored_item(client, owner, title="Tanpa ref",
+                                   verify_method="schedule_ok")
     r = client.post(f"/api/owner/action-center/{noref_id}/complete", headers=owner)
     assert r.json()["status"] == "needs_attention"
     assert "tidak ada referensi verifikasi" in (r.json().get("detail") or "")
@@ -193,9 +209,8 @@ def test_resolve_conn_oauth_refreshes_first(client, owner, monkeypatch):
 
 
 def test_verified_items_leave_actionable_list(client, owner):
-    r = client.post("/api/owner/action-center", json={
-        "title": "Aksi custom", "verify_method": "custom"}, headers=owner)
-    item_id = r.json()["id"]
+    item_id = _insert_stored_item(client, owner, title="Aksi custom",
+                                  verify_method="custom")
     r = client.post(f"/api/owner/action-center/{item_id}/complete", headers=owner)
     assert r.json()["status"] == "verified"
     d = client.get("/api/owner/action-center", headers=owner).json()
@@ -204,9 +219,8 @@ def test_verified_items_leave_actionable_list(client, owner):
 
 
 def test_delete_cancels_stored_item(client, owner):
-    r = client.post("/api/owner/action-center", json={
-        "title": "Aksi batal", "verify_method": "custom"}, headers=owner)
-    item_id = r.json()["id"]
+    item_id = _insert_stored_item(client, owner, title="Aksi batal",
+                                  verify_method="custom")
     r = client.delete(f"/api/owner/action-center/{item_id}", headers=owner)
     assert r.status_code == 200
     assert r.json()["status"] == "cancelled"
@@ -221,10 +235,8 @@ def test_delete_cancels_stored_item(client, owner):
 def test_readiness_reflects_open_actions_and_stuck_tasks(client, owner):
     p = make_project(client, owner, name="Ready Proj")
     pid = p["id"]
-    r = client.post("/api/owner/action-center", json={
-        "title": "Aksi terbuka project", "project_id": pid,
-        "verify_method": "custom"}, headers=owner)
-    assert r.status_code == 200
+    _insert_stored_item(client, owner, title="Aksi terbuka project",
+                        project_id=pid, verify_method="custom")
     r = client.post(f"/api/projects/{pid}/tasks",
                     json={"title": "Tugas macet", "kind": "script"}, headers=owner)
     tid = r.json()["id"]
@@ -288,3 +300,139 @@ def test_action_center_shows_all_four_computed_types(client, owner):
     assert f"sched-{sid}" in ids
     assert f"conflict-{rule_id}" in ids
     assert any(i.startswith("prov-") for i in ids)
+
+
+# ------------------------------------------------------------------ tambahan
+# 3 Des 2026: Action Center sepenuhnya otomatis — pembuatan manual
+# dihapus; sumber terhitung baru appr- / task- / ready-.
+def test_manual_create_endpoint_gone(client, owner):
+    # POST /api/owner/action-center tidak ada lagi — FastAPI menjawab 405
+    # (path dikenal lewat GET) atau 404; tidak ada jalur pembuatan manual.
+    r = client.post("/api/owner/action-center", json={
+        "title": "Jangan dibuat", "verify_method": "custom"}, headers=owner)
+    assert r.status_code in (404, 405), r.text
+    # GET tetap jalan; form "Buat Aksi" juga hilang dari frontend.
+    r = client.get("/api/owner/action-center", headers=owner)
+    assert r.status_code == 200
+    from pathlib import Path
+    app_js = (Path(__file__).resolve().parent.parent
+              / "app" / "static" / "app.js").read_text()
+    assert "Buat Aksi" not in app_js
+    assert "ac-create" not in app_js
+    assert 'apiPost("/api/owner/action-center", {' not in app_js
+
+
+def test_computed_appr_appears_and_resolves(client, owner):
+    conn = sqlite3.connect(settings.db_path)
+    cur = conn.execute(
+        "INSERT INTO approvals (account_id, chatroom_id, action, payload, status, created_at) "
+        "VALUES (?, NULL, 'Hapus project X', '{}', 'pending', ?)",
+        (_account_id(client, owner), datetime.now(timezone.utc).isoformat()))
+    aid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    assert f"appr-{aid}" in _action_ids(client, owner)
+    # Masih pending -> resolve needs_attention (jujur).
+    r = client.post(f"/api/owner/action-center/appr-{aid}/resolve", headers=owner)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "needs_attention"
+    # Owner memutuskan di chatroom -> aksi hilang + resolve lolos.
+    r = client.post(f"/api/approvals/{aid}/decide", json={"approve": True},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    assert f"appr-{aid}" not in _action_ids(client, owner)
+    r = client.post(f"/api/owner/action-center/appr-{aid}/resolve", headers=owner)
+    assert r.json()["verified"] is True
+    assert r.json()["status"] == "verified"
+
+
+def test_computed_task_appears_and_resolves(client, owner):
+    p = make_project(client, owner, name="AC Task Proj")
+    pid = p["id"]
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Tugas butuh owner", "kind": "script"},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    client.put(f"/api/projects/{pid}/tasks/{tid}", json={"status": "needs_owner"},
+               headers=owner)
+    assert f"task-{tid}" in _action_ids(client, owner)
+    r = client.post(f"/api/owner/action-center/task-{tid}/resolve", headers=owner)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "needs_attention"
+    client.put(f"/api/projects/{pid}/tasks/{tid}", json={"status": "done"},
+               headers=owner)
+    assert f"task-{tid}" not in _action_ids(client, owner)
+    r = client.post(f"/api/owner/action-center/task-{tid}/resolve", headers=owner)
+    assert r.json()["verified"] is True
+    assert r.json()["status"] == "verified"
+
+
+def test_computed_ready_gaps(client, owner):
+    # Project baru: tanpa bible + tanpa niche -> ready-bible +
+    # ready-template; leader otomatis dibuat (tidak ada gap leader);
+    # otomatisasi OFF -> belum ada aksi ready-schedule.
+    p = make_project(client, owner, name="AC Ready Proj")
+    pid = p["id"]
+    ids = _action_ids(client, owner)
+    assert f"ready-{pid}-bible" in ids
+    assert f"ready-{pid}-template" in ids
+    assert f"ready-{pid}-leader" not in ids
+    assert f"ready-{pid}-schedule" not in ids
+    # Resolve sebelum diperbaiki -> needs_attention (jujur).
+    r = client.post(f"/api/owner/action-center/ready-{pid}-bible/resolve",
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "needs_attention"
+    # Assign bible -> aksi hilang + resolve lolos.
+    r = client.post("/api/bibles", json={"name": "B Ready", "description": "x"},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    bid = r.json()["id"]
+    r = client.post(f"/api/bibles/{bid}/assign", json={"project_id": pid},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    assert f"ready-{pid}-bible" not in _action_ids(client, owner)
+    r = client.post(f"/api/owner/action-center/ready-{pid}-bible/resolve",
+                    headers=owner)
+    assert r.json()["verified"] is True
+    # Isi niche -> ready-template hilang.
+    cur = client.get(f"/api/projects/{pid}", headers=owner).json()
+    r = client.put(f"/api/projects/{pid}", json={
+        "name": cur["name"], "description": cur.get("description") or "",
+        "niche": "YouTube Kids",
+        "timezone": cur.get("timezone") or "Asia/Jakarta"}, headers=owner)
+    assert r.status_code == 200, r.text
+    assert f"ready-{pid}-template" not in _action_ids(client, owner)
+    # Nyalakan otomatisasi (masih tanpa jadwal) -> ready-schedule muncul.
+    client.post("/api/owner/global-toggle", json={"enabled": True, "confirm": True},
+                headers=owner)
+    r = client.post(f"/api/projects/{pid}/automation", json={"enabled": True},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    assert f"ready-{pid}-schedule" in _action_ids(client, owner)
+    # Tambah jadwal -> aksi hilang + resolve lolos.
+    r = client.post(f"/api/projects/{pid}/schedules", json={
+        "name": "Jadwal Ready", "time": "08:00", "task": "Publish video"},
+        headers=owner)
+    assert r.status_code == 200, r.text
+    assert f"ready-{pid}-schedule" not in _action_ids(client, owner)
+    r = client.post(f"/api/owner/action-center/ready-{pid}-schedule/resolve",
+                    headers=owner)
+    assert r.json()["verified"] is True
+
+
+def test_resolve_unknown_computed_id_404_or_honest_failure(client, owner):
+    # ID dengan kind/key tidak dikenal -> 404.
+    for bad in ("ready-1-nonsense", "ready-abc-bible", "nope-1", "ready-1"):
+        r = client.post(f"/api/owner/action-center/{bad}/resolve", headers=owner)
+        assert r.status_code == 404, (bad, r.text)
+    # ID terhitung dengan ref yang tidak ada -> 200 needs_attention dengan
+    # alasan jujur (konsisten dengan sched-/prov-), bukan 'verified' palsu.
+    for gone, detail in (("appr-999999", "approval tidak ditemukan"),
+                         ("task-999999", "task tidak ditemukan"),
+                         ("ready-999999-bible", "project tidak ditemukan")):
+        r = client.post(f"/api/owner/action-center/{gone}/resolve", headers=owner)
+        assert r.status_code == 200, (gone, r.text)
+        assert r.json()["status"] == "needs_attention"
+        assert detail in (r.json().get("detail") or "")
