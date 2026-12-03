@@ -161,8 +161,17 @@ function refreshNavBadges() {
 }
 
 /* ---------------- routing ---------------- */
-function go(page, id) { state.route = { page, id: id || null }; render(); window.scrollTo(0, 0); }
+function go(page, id) { document.body.classList.remove("nav-open"); state.route = { page, id: id || null }; render(); window.scrollTo(0, 0); }
 window.go = go;
+
+/* Toggle sidebar mobile (3 Des 2026): class di <body> supaya tetap
+   berlaku walau renderShell() me-render ulang shell. */
+function toggleNav(force) {
+  if (force === true) document.body.classList.add("nav-open");
+  else if (force === false) document.body.classList.remove("nav-open");
+  else document.body.classList.toggle("nav-open");
+}
+window.toggleNav = toggleNav;
 
 async function render() {
   const app = $("#app");
@@ -207,6 +216,7 @@ function renderShell(app) {
     '" onclick="go(\'project\',\'' + esc(p.id) + '\')"><span class="ic">' + I.folder + '</span>' + esc(p.name) + "</button>").join("");
   app.innerHTML =
     '<div class="layout">' +
+    '<div class="nav-overlay" onclick="toggleNav(false)"></div>' +
     '<aside class="sidebar">' +
       '<div class="logo"><span class="mark">' + logoSvg + '</span>HAFIZTECH</div>' +
       '<nav class="nav">' +
@@ -228,7 +238,7 @@ function renderShell(app) {
       '</div>' +
     '</aside>' +
     '<main class="main">' +
-      '<div class="topbar"><div class="spacer"></div>' +
+      '<div class="topbar"><button class="icon-btn nav-toggle" onclick="toggleNav()" title="Menu">&#9776;</button><div class="spacer"></div>' +
         '<button class="icon-btn" onclick="openSearch()" title="Search">' + I.search + '</button>' +
         '<button class="icon-btn" onclick="go(\'messages\')" title="Menu Pesan">' + I.bell + (state.unread > 0 ? '<span class="dot">' + state.unread + '</span>' : "") + '</button>' +
         '<button class="user-chip" onclick="go(\'owner\')"><span class="avatar sm">' + esc(initials(u.email)) + '</span>' + esc(initials(u.email)) + '</button>' +

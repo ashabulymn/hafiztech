@@ -862,3 +862,12 @@ Empat sumber lama tidak berubah: `conn-` (koneksi kedaluwarsa), `sched-` (jadwal
 ### Keterbatasan yang jujur (tambahan ini)
 - Gap koneksi & provider tidak dibuat sebagai item readiness per project (alasan cakupan di atas); bila akun tidak punya koneksi sama sekali, tidak ada aksi readiness yang mengingatkan — hanya checklist project yang menandainya.
 - Item `ready-` tidak memfilter project yang diarsipkan (konsisten dengan `sched-` yang juga tidak memfilter); project arsip dengan gap tetap memunculkan aksi.
+
+## Tambahan 3 Desember 2026 — UI responsif / mobile-friendly
+
+Perintah owner 12:10 WIB (sesudah semua pekerjaan selesai): update UI supaya lebih responsif dan mobile-friendly TANPA mengubah sistem yang sudah ada. Backup dulu (owner bertanya apakah rollback GitHub sama amannya dengan backup — ya, GitHub = snapshot penuh tiap commit; tetap dibuat snapshot lokal juga).
+
+- Backup lokal (SEBELUM edit apa pun): `~/workspace/hafiztech/backups/ui-responsive-2026-12-03/` — `style.css` + `app.js` (md5 terverifikasi sama dengan file live sebelum edit). Rollback GitHub: tiap commit = snapshot penuh; kembalikan = redeploy commit lama dari riwayat deployment Dokploy.
+- CSS saja yang ditambah (akhir `app/static/style.css`, aturan desktop di atasnya TIDAK diubah): sidebar jadi off-canvas di layar <=1000px (fixed, geser keluar `translateX(-105%)`, muncul saat `body.nav-open`, overlay gelap di belakangnya); padding konten mengecil, judul mengecil, tombol/input target sentuh >=44px, font input 16px di HP (mencegah zoom otomatis iOS), baris flex boleh wrap, grid tidak meluber (`min-width:0`), kalender 7 kolom tetap muat di ~360px (sel 46px, titik 8px), modal/toast/login muat di layar kecil. Tabel SUDAH dibungkus `overflow-x:auto` sebelumnya — tidak diubah.
+- JS minimal (`app/static/app.js`): tombol hamburger `&#9776;` di topbar (hanya tampil <=1000px, CSS), overlay penutup, fungsi global `toggleNav()` (class `nav-open` di `<body>` supaya tetap berlaku walau shell di-render ulang), `go()` menutup nav saat pindah halaman.
+- TIDAK diubah: backend, API, teks/konten, perilaku apa pun, tampilan desktop (media query hanya aktif di layar sempit).

@@ -171,3 +171,53 @@ tr:last-child td{border-bottom:0}
 .cal-legend-row{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:12px}
 .cal-legend{display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer}
 .cal-detail{margin-top:12px}
+
+/* ---------- Responsive / mobile (3 Des 2026) ---------- */
+/* Aturan desktop di atas TIDAK diubah; semua di bawah ini hanya aktif di
+   layar sempit. Tampilan desktop harus tetap persis seperti sebelumnya. */
+.grid>*{min-width:0}
+.nav-toggle{display:none}
+.nav-overlay{display:none}
+
+@media(max-width:1000px){
+  /* Sidebar jadi off-canvas; dibuka lewat tombol hamburger di topbar,
+     ditutup lewat overlay, tombol hamburger lagi, atau menu apa pun. */
+  .sidebar{position:fixed;left:0;top:0;bottom:0;z-index:120;transform:translateX(-105%);transition:transform .25s ease;box-shadow:0 0 40px rgba(0,0,0,.35)}
+  body.nav-open .sidebar{transform:none}
+  .nav-overlay{display:block;position:fixed;inset:0;background:rgba(15,21,48,.5);z-index:110;opacity:0;pointer-events:none;transition:opacity .25s ease}
+  body.nav-open .nav-overlay{opacity:1;pointer-events:auto}
+  .nav-toggle{display:inline-flex}
+  .main{padding:20px 18px 48px}
+}
+
+@media(max-width:760px){
+  h1{font-size:23px}
+  h2{font-size:17px}
+  .main{padding:16px 14px 48px}
+  .topbar{margin-bottom:16px;gap:10px}
+  .card{padding:16px 14px}
+  .stat-card{padding:16px}
+  .stat-num{font-size:28px}
+  .row{flex-wrap:wrap}
+  /* Target sentuh >=44px; font input 16px mencegah zoom otomatis iOS. */
+  .btn{min-height:44px}
+  .icon-btn{width:44px;height:44px}
+  .nav-item{min-height:44px}
+  .tab{min-height:44px;padding:9px 16px}
+  input,select,textarea{font-size:16px;padding:11px 12px}
+  /* Kalender: 7 kolom tetap muat di layar ~360px. */
+  .cal-grid{gap:3px}
+  .cal-cell{min-height:46px;padding:3px 4px}
+  .cal-num{font-size:11.5px}
+  .cal-dot{width:8px;height:8px}
+  .cal-head{font-size:10.5px}
+  /* Modal + toast muat di layar kecil. */
+  .modal-backdrop{padding:12px}
+  .modal{padding:20px 16px;max-height:92vh}
+  .search-overlay{padding:64px 12px 12px}
+  #toast-root{left:12px;right:12px;bottom:12px;max-width:none}
+  .login-wrap{padding:16px}
+  .login-card{padding:28px 20px}
+  .msg{max-width:92%}
+  .user-chip{font-size:12.5px}
+}
