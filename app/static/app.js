@@ -1238,12 +1238,12 @@ async function pageChatroom(page, id) {
     '<div id="browser-panel" style="display:none" class="mt12"><iframe id="browser-frame" style="width:100%;height:60vh;border:1px solid var(--border);border-radius:8px" title="Browser"></iframe></div></div>' +
     '<div class="card"><div id="chat-video-indicator" class="alert amber mt8" style="display:' + ((room.media_jobs || []).length ? "block" : "none") + '">Membuat video… video akan dikirim di sini bila selesai.</div>' +
     '<div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
-    '<div class="row mt16"><input id="chat-input" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off">' +
+    '<div class="row mt16"><textarea id="chat-input" rows="2" style="flex:1;resize:vertical" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off"></textarea>' +
     '<button class="btn secondary" id="chat-attach" title="Lampirkan file">Attach</button>' +
     '<button class="btn" id="chat-send">Send</button></div>' +
     '<input type="file" id="chat-files" multiple style="display:none">' +
     '<div id="chat-chips" class="mt8"></div>' +
-    '<p class="muted small mt8">Lampirkan gambar/video/audio/dokumen (maks 20 MB per file, maks 5 file). Kata berisiko akan memicu approval request. Jawaban di chatroom project disimpan sebagai project memory.</p></div>';
+    '<p class="muted small mt8">Lampirkan gambar/video/audio/dokumen (maks 20 MB per file, maks 5 file). Kata berisiko akan memicu approval request. Jawaban di chatroom project disimpan sebagai project memory. Enter = baris baru; kirim pakai tombol Send.</p></div>';
 
   const box = $("#chat-box", page);
   box.scrollTop = box.scrollHeight;
@@ -1363,7 +1363,9 @@ async function pageChatroom(page, id) {
   });
   bindApprovals();
   $("#chat-send", page).onclick = send;
-  $("#chat-input", page).addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+  // Enter di kotak chat = baris baru (3 Des 2026, perintah owner); kirim
+  // HANYA lewat tombol Send. Textarea secara bawaan sudah memasukkan
+  // newline saat Enter, jadi tidak ada handler keydown di sini.
 }
 
 /* ================= PROVIDER ================= */
@@ -2122,43 +2124,79 @@ async function pageProject(page, id) {
         '<div class="cal-nav"><button class="btn ghost sm" id="cal-prev"' + (minM && state.calMonth <= minM ? " disabled" : "") + '>‹ Prev</button><b>' + MONTHS[mo - 1] + " " + y + '</b><button class="btn ghost sm" id="cal-next"' + (maxM && state.calMonth >= maxM ? " disabled" : "") + '>Next ›</button></div>' +
         '<div class="cal-grid">' + ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"].map(w => '<div class="cal-head">' + w + "</div>").join("") + cells + "</div>" +
         '<div class="cal-detail">' + detailHtml() + "</div>";
-      $("#cal-prev", wrap).onclick = () => { state.calMonth = shiftMonth(state.calMonth, -1); drawCal(); };
-      $("#cal-next", wrap).onclick = () => { state.calMonth = shiftMonth(state.calMonth, 1); drawCal(); };
+      $("#cal-prev", wrap).onclick = () => { state.calMonth = shiftMonth(state.calMonth, -1); drawCal(); drawMonthLists(); };
+      $("#cal-next", wrap).onclick = () => { state.calMonth = shiftMonth(state.calMonth, 1); drawCal(); drawMonthLists(); };
       $$("[data-cal-date]", wrap).forEach(c => c.onclick = () => { state.calSelected = c.dataset.calDate; drawCal(); });
     };
     const evList = marks.filter(m => ["event", "priority", "low"].includes(m.kind) && m.id != null);
+    // Daftar di bawah kalender HANYA menampilkan bulan yang terlihat di
+    // kalender atas (3 Des 2026, perintah owner — seperti kalender biasa):
+    // ganti bulan -> daftar ikut ganti. Dirender ulang tiap ganti bulan.
+    const monthName = () => { const [y, mo] = state.calMonth.split("-").map(Number); return MONTHS[mo - 1] + " " + y; };
+    const inMonth = (d) => (d || "").slice(0, 7) === state.calMonth;
+    const drawMonthLists = () => {
+      const evEl = $("#ev-list-wrap", box), calEl = $("#cal-list-wrap", box), holEl = $("#hol-list-wrap", box);
+      if (evEl) {
+        const list = evList.filter(m => inMonth(m.date));
+        evEl.innerHTML = list.length ? list.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.title) + "</b> " +
+          '<span class="pill gray">' + esc(KIND_LABEL[m.kind]) + "</span>" +
+          '<div class="muted small">' + esc(m.date) + (m.note ? " · " + esc(m.note) : "") + " · Sumber: " + esc(m.source || "—") + "</div></div>" +
+          ((m.source === "owner" || m.source === "leader") ? '<button class="btn ghost sm" style="color:var(--red)" data-del-ev="' + esc(m.id) + '">Delete</button>' : "") + "</div></div>").join("")
+          : '<p class="empty">Belum ada event di ' + esc(monthName()) + ".</p>";
+        $$("[data-del-ev]", evEl).forEach(b => b.onclick = async () => {
+          try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar-events/" + encodeURIComponent(b.dataset.delEv)); toast("Event dihapus.", "ok"); refresh(); }
+          catch (e) { apiErrorToast(e); }
+        });
+      }
+      if (calEl) {
+        const list = items.filter(c => inMonth(c.date));
+        calEl.innerHTML = list.length ? list.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.title) + "</b> " +
+          (c.kind ? '<span class="kbd-tag">' + esc(c.kind) + "</span>" : "") + (c.status ? ' <span class="pill blue">' + esc(c.status) + "</span>" : "") +
+          '<div class="muted small">' + fmtDateOnly(c.date) + "</div></div>" +
+          '<button class="btn ghost sm" style="color:var(--red)" data-del-cal="' + esc(c.id) + '">Delete</button></div></div>').join("")
+          : '<p class="empty">Belum ada konten terjadwal di ' + esc(monthName()) + ".</p>";
+        $$("[data-del-cal]", calEl).forEach(b => b.onclick = async () => {
+          try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar/" + encodeURIComponent(b.dataset.delCal)); toast("Item kalender dihapus.", "ok"); refresh(); }
+          catch (e) { apiErrorToast(e); }
+        });
+      }
+      if (holEl) {
+        const list = hols.filter(x => inMonth(x.date));
+        holEl.innerHTML = list.length ? list.map(x => '<div class="list-item"><div class="space-between"><div><b>' + esc(x.name) + "</b><div class=\"muted small\">" + fmtDateOnly(x.date) + "</div></div>" +
+          '<button class="btn ghost sm" style="color:var(--red)" data-del-hol="' + esc(x.id) + '">Delete</button></div></div>').join("")
+          : '<p class="empty">Belum ada hari libur di ' + esc(monthName()) + ".</p>";
+        $$("[data-del-hol]", holEl).forEach(b => b.onclick = async () => {
+          try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/holidays/" + encodeURIComponent(b.dataset.delHol)); toast("Hari libur dihapus.", "ok"); refresh(); }
+          catch (e) { apiErrorToast(e); }
+        });
+      }
+    };
     box.innerHTML =
       '<div class="card"><h3>Kalender Bulanan</h3><p class="muted small">12 bulan ke depan — libur nasional + event belanja sudah diisi (tanggal nyata, disusun leader). Klik tanggal untuk detail.</p>' +
       '<div id="cal-grid-wrap"></div>' +
       '<div class="cal-legend-row">' + Object.keys(KIND_LABEL).map(k =>
         '<label class="cal-legend"><input type="checkbox" data-cal-kind="' + k + '"' + (state.calHidden[k] ? "" : " checked") + '> <span class="cal-dot" style="background:' + KIND_COLOR[k] + '"></span> ' + esc(KIND_LABEL[k]) + "</label>").join("") + "</div></div>" +
       '<div class="card"><h3>Event Kalender</h3><p class="muted small">Event seed (tanggal tetap, sumber seed) tidak bisa dihapus — tanggalnya akan muncul lagi saat kalender dibuka. Event owner/leader bisa dihapus.</p>' +
-      (evList.length ? evList.map(m => '<div class="list-item"><div class="space-between"><div><b>' + esc(m.title) + "</b> " +
-        '<span class="pill gray">' + esc(KIND_LABEL[m.kind]) + "</span>" +
-        '<div class="muted small">' + esc(m.date) + (m.note ? " · " + esc(m.note) : "") + " · Sumber: " + esc(m.source || "—") + "</div></div>" +
-        ((m.source === "owner" || m.source === "leader") ? '<button class="btn ghost sm" style="color:var(--red)" data-del-ev="' + esc(m.id) + '">Delete</button>' : "") + "</div></div>").join("") : '<p class="empty">Belum ada event.</p>') +
+      '<div id="ev-list-wrap"></div>' +
       '<h3 class="mt16 mb8">Tambah Event</h3><div class="form-grid"><div class="field"><label>Date</label><input id="ev-date" type="date"></div>' +
       '<div class="field"><label>Jenis</label><select id="ev-kind"><option value="event">Event</option><option value="priority">Prioritas eksekusi lebih</option><option value="low">Minat pelanggan rendah</option></select></div>' +
       '<div class="field"><label>Judul</label><input id="ev-title" placeholder="Judul event"></div>' +
       '<div class="field"><label>Keterangan</label><input id="ev-note" placeholder="Keterangan (opsional)"></div></div>' +
       '<button class="btn" id="ev-add">Tambah Event</button></div>' +
       '<div class="card"><h3>Content Calendar</h3>' +
-      (items.length ? items.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.title) + "</b> " +
-        (c.kind ? '<span class="kbd-tag">' + esc(c.kind) + "</span>" : "") + (c.status ? ' <span class="pill blue">' + esc(c.status) + "</span>" : "") +
-        '<div class="muted small">' + fmtDateOnly(c.date) + "</div></div>" +
-        '<button class="btn ghost sm" style="color:var(--red)" data-del-cal="' + esc(c.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada konten terjadwal.</p>') +
+      '<div id="cal-list-wrap"></div>' +
       '<h3 class="mt16 mb8">Add Content</h3><div class="form-grid"><div class="field"><label>Date</label><input id="cal-date" type="date"></div>' +
       '<div class="field"><label>Title</label><input id="cal-title" placeholder="Judul konten"></div>' +
       '<div class="field"><label>Kind (opsional)</label><input id="cal-kind" placeholder="mis. post, video"></div>' +
       '<div class="field"><label>Status (opsional)</label><input id="cal-status" placeholder="mis. draft, scheduled"></div></div>' +
       '<button class="btn" id="cal-add">Add to Calendar</button></div>' +
       '<div class="card"><h3>Holidays</h3><p class="muted small">Hari libur project — scheduler tidak menjalankan tugas di tanggal ini.</p>' +
-      (hols.length ? hols.map(x => '<div class="list-item"><div class="space-between"><div><b>' + esc(x.name) + "</b><div class=\"muted small\">" + fmtDateOnly(x.date) + "</div></div>" +
-        '<button class="btn ghost sm" style="color:var(--red)" data-del-hol="' + esc(x.id) + '">Delete</button></div></div>').join("") : '<p class="empty">Belum ada hari libur.</p>') +
+      '<div id="hol-list-wrap"></div>' +
       '<h3 class="mt16 mb8">Add Holiday</h3><div class="form-grid"><div class="field"><label>Date</label><input id="hol-date" type="date"></div>' +
       '<div class="field"><label>Name</label><input id="hol-name" placeholder="Nama hari libur"></div></div>' +
       '<button class="btn" id="hol-add">Add Holiday</button></div>';
     drawCal();
+    drawMonthLists();
     $$("[data-cal-kind]", box).forEach(cb => cb.onchange = () => { state.calHidden[cb.dataset.calKind] = !cb.checked; drawCal(); });
     $("#ev-add", box).onclick = async () => {
       const date = $("#ev-date", box).value, title = $("#ev-title", box).value.trim();
@@ -2166,30 +2204,20 @@ async function pageProject(page, id) {
       try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/calendar-events", { date, kind: $("#ev-kind", box).value, title, note: $("#ev-note", box).value.trim() }); toast("Event ditambahkan.", "ok"); refresh(); }
       catch (e) { apiErrorToast(e); }
     };
-    $$("[data-del-ev]", box).forEach(b => b.onclick = async () => {
-      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar-events/" + encodeURIComponent(b.dataset.delEv)); toast("Event dihapus.", "ok"); refresh(); }
-      catch (e) { apiErrorToast(e); }
-    });
+    // (tombol Delete event/konten/libur diikat di dalam drawMonthLists —
+    // daftar di-render ulang tiap ganti bulan)
     $("#cal-add", box).onclick = async () => {
       const date = $("#cal-date", box).value, title = $("#cal-title", box).value.trim();
       if (!date || !title) { toast("Isi tanggal dan judul.", "error"); return; }
       try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/calendar", { date, title, kind: $("#cal-kind", box).value.trim() || undefined, status: $("#cal-status", box).value.trim() || undefined }); toast("Konten ditambahkan ke kalender.", "ok"); refresh(); }
       catch (e) { apiErrorToast(e); }
     };
-    $$("[data-del-cal]", box).forEach(b => b.onclick = async () => {
-      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/calendar/" + encodeURIComponent(b.dataset.delCal)); toast("Item kalender dihapus.", "ok"); refresh(); }
-      catch (e) { apiErrorToast(e); }
-    });
     $("#hol-add", box).onclick = async () => {
       const date = $("#hol-date", box).value, name = $("#hol-name", box).value.trim();
       if (!date || !name) { toast("Isi tanggal dan nama.", "error"); return; }
       try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/holidays", { date, name }); toast("Hari libur ditambahkan.", "ok"); refresh(); }
       catch (e) { apiErrorToast(e); }
     };
-    $$("[data-del-hol]", box).forEach(b => b.onclick = async () => {
-      try { await apiDel("/api/projects/" + encodeURIComponent(id) + "/holidays/" + encodeURIComponent(b.dataset.delHol)); toast("Hari libur dihapus.", "ok"); refresh(); }
-      catch (e) { apiErrorToast(e); }
-    });
   }
 
   if (tab === "ab") {

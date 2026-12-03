@@ -814,3 +814,19 @@ Perintah owner 11:40 dan 11:43 WIB; keduanya frontend saja (`app/static/app.js`)
 | `node --check app/static/app.js` | ✅ lolos |
 | Full suite (bersama aturan leader 7) | ✅ **223 passed** |
 | Live: cek isi `app.js` yang disajikan server sesudah redeploy mengandung `data-onb-toggle` + `_linkedConns` | (diisi saat verifikasi live) |
+
+## Tambahan 3 Desember 2026 — Enter di chat jadi baris baru
+
+Perintah owner 11:51 WIB (chatroom/Prompts).
+
+- Kotak tulis pesan di chatroom diubah dari `<input>` satu baris menjadi `<textarea rows="2">` (bisa ditarik lebih tinggi); handler lama "Enter = kirim" dihapus — Enter kini memasukkan baris baru seperti biasa, pesan hanya terkirim lewat tombol **Send**.
+- Pesan multi-baris tampil benar: `.msg` sudah `white-space:pre-wrap` di `style.css` (tidak diubah). Keterangan "Enter = baris baru; kirim pakai tombol Send." ditambahkan di teks bantuan bawah kotak chat.
+- Tidak mengubah login (Enter di kolom kode/email tetap submit — itu perilaku yang benar di sana) dan tidak mengubah backend/pengiriman pesan.
+
+## Tambahan 3 Desember 2026 — daftar kalender mengikuti bulan yang terlihat
+
+Perintah owner 11:56 WIB (tab Calendar project).
+
+- Tiga daftar di bawah kalender bulanan — Event Kalender, Content Calendar, Holidays — kini HANYA menampilkan item yang tanggalnya ada di bulan yang terlihat di kalender atas (`state.calMonth`). Ganti bulan dengan Prev/Next → ketiga daftar ikut ganti (seperti kalender biasa).
+- Implementasi frontend saja (`app/static/app.js`, tab calendar): ketiga daftar dipindah ke wadah `ev-list-wrap` / `cal-list-wrap` / `hol-list-wrap` dan dirender fungsi `drawMonthLists()` (filter `(tanggal).slice(0,7) === state.calMonth`); tombol Prev/Next memanggilnya sesudah `drawCal()`; tombol Delete diikat di dalam `drawMonthLists()` supaya tetap terikat tiap render ulang.
+- Bila bulan yang terlihat kosong: "Belum ada event di <Bulan Tahun>." / "Belum ada konten terjadwal di <Bulan Tahun>." / "Belum ada hari libur di <Bulan Tahun>." Form Tambah Event / Add Content / Add Holiday tidak berubah dan tetap di tempatnya. Legenda show/hide jenis tetap hanya memengaruhi titik di grid, bukan daftar (perilaku lama dipertahankan).
