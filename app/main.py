@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .db import init_db
-from .routers import auth, owner, projects, prompts, resources
+from .routers import auth, browser, owner, projects, prompts, resources
 from .services import poll_media_jobs, tick_all_automation
 
 app = FastAPI(title="HAFIZTECH", version="3.0.0")
@@ -73,6 +73,7 @@ app.include_router(owner.router)
 app.include_router(resources.router)
 app.include_router(projects.router)
 app.include_router(prompts.router)
+app.include_router(browser.router)
 
 
 if os.path.isdir(STATIC_DIR):

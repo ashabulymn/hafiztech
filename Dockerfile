@@ -2,6 +2,13 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# Browser lokal (3 Des 2026): Playwright + Chromium ARM64 untuk panel
+# browser di chatroom. Chromium jalan sebagai root -> --no-sandbox dipakai
+# saat launch (lihat app/browser_local.py). Browser disimpan di dalam
+# image (/ms-playwright), BUKAN di volume — profil per akun yang persisten
+# tinggal di /app/data/browser_profiles.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN python -m playwright install-deps chromium && python -m playwright install chromium
 COPY . .
 ENV HAFIZTECH_DB=/app/data/hafiztech.db
 ENV HAFIZTECH_HOST=0.0.0.0

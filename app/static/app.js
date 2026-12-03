@@ -1203,19 +1203,27 @@ async function pageChatroom(page, id) {
     }
     return html;
   }).join("") : '<p class="empty">Belum ada pesan. Mulai percakapan di bawah.</p>';
-  const browserUrl = (typeof localStorage !== "undefined" && localStorage.getItem("hafiztech_browser_url")) || "https://firefox.masyamin.biz.id";
   page.innerHTML =
     pageHead(room.name || "Chatroom", "Kind: " + (room.kind || "general") + (room.project_id ? " · Project: " + room.project_id : ""), '<button class="btn secondary" onclick="go(\'prompts\')">← Back to Prompts</button>') +
     (room.kind === "root" ? '<div class="notice mb16">Root chatroom (owner only). Perintah <span class="mono">/change &lt;teks&gt;</span> akan dicatat sebagai system change.</div>' : "") +
-    // Panel Browser (2 Des 2026): browser Firefox asli di server, tampil di
-    // dalam chatroom — dipakai owner untuk login sendiri (mis. YouTube).
-    // Leader TIDAK bisa membuka browser; ia hanya mengarahkan ke panel ini.
+    // Panel Browser Lokal (3 Des 2026): Chromium (Playwright) di dalam
+    // container HAFIZTECH — terhubung ke sistem, profil per akun.
+    // Menggantikan iframe Firefox eksternal (tidak terhubung ke sistem).
     '<div class="card mb16"><div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
-    '<b>Browser</b><div class="row" style="flex-wrap:wrap;gap:8px"><input id="browser-url" style="width:280px" value="' + esc(browserUrl) + '" autocomplete="off">' +
-    '<button class="btn secondary sm" id="browser-toggle">Buka browser</button>' +
-    '<a class="btn ghost sm" id="browser-external" href="' + esc(browserUrl) + '" target="_blank" rel="noopener">Buka di tab baru</a></div></div>' +
-    '<p class="muted small mt8">Browser Firefox asli di server — tampil di dalam chatroom ini. Login (mis. YouTube) dilakukan sendiri oleh kamu di browser ini; bila diminta password VNC, masukkan password VNC Firefox. Jangan kirim password atau kode ke chat.</p>' +
-    '<div id="browser-panel" style="display:none" class="mt12"><iframe id="browser-frame" style="width:100%;height:60vh;border:1px solid var(--border);border-radius:8px" title="Browser"></iframe></div></div>' +
+    '<b>Browser Lokal</b><div class="row" style="flex-wrap:wrap;gap:8px"><input id="lb-url" style="width:280px" placeholder="https://..." autocomplete="off">' +
+    '<button class="btn secondary sm" id="lb-go">Go</button>' +
+    '<button class="btn ghost sm" id="lb-back" title="Kembali">←</button>' +
+    '<button class="btn ghost sm" id="lb-fwd" title="Maju">→</button>' +
+    '<button class="btn ghost sm" id="lb-reload" title="Muat ulang">Reload</button>' +
+    '<button class="btn ghost sm" id="lb-close" title="Tutup browser">Tutup</button></div></div>' +
+    '<p class="muted small mt8">Browser Chromium di dalam server HAFIZTECH — terhubung ke sistem; login tersimpan di profil akun ini. Klik pada gambar untuk mengklik halaman; ketik di bawah lalu tekan Enter. Browser tidak akan login, membayar, atau mengirim pesan sendiri tanpa perintah eksplisit kamu di chat. Perintah chat: “browser: buka &lt;url&gt;”.</p>' +
+    '<div id="lb-status" class="muted small mt8">Memeriksa browser lokal…</div>' +
+    '<div id="lb-view" style="display:none" class="mt12"><img id="lb-shot" style="width:100%;border:1px solid var(--border);border-radius:8px;cursor:pointer" alt="Tampilan browser lokal">' +
+    '<div class="row mt8"><input id="lb-type" style="flex:1" placeholder="Ketik teks ke halaman… (Enter = ketik + tekan Enter)" autocomplete="off"><button class="btn secondary sm" id="lb-send-type">Ketik + Enter</button></div>' +
+    '<p class="muted small mt8" id="lb-title"></p></div>' +
+    '<div class="row mt12" style="flex-wrap:wrap;gap:8px"><select id="lb-platform" style="min-width:160px"></select>' +
+    '<button class="btn secondary sm" id="lb-save-session">Simpan sesi ke Connection</button></div>' +
+    '<p class="muted small mt8" id="lb-save-result">Login dulu di browser lokal, lalu pilih platform dan simpan sesinya — cookie hanya diambil untuk platform yang dipilih, nilainya tidak pernah ditampilkan.</p></div>' +
     '<div class="card"><div id="chat-video-indicator" class="alert amber mt8" style="display:' + ((room.media_jobs || []).length ? "block" : "none") + '">Membuat video… video akan dikirim di sini bila selesai.</div>' +
     '<div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
     '<div class="row mt16"><textarea id="chat-input" rows="2" style="flex:1;resize:vertical" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off"></textarea>' +
@@ -1227,31 +1235,104 @@ async function pageChatroom(page, id) {
 
   const box = $("#chat-box", page);
   box.scrollTop = box.scrollHeight;
-  // Panel Browser: iframe dimuat hanya saat dibuka (hemat resource + tidak
-  // memuat halaman VNC di setiap buka chatroom).
-  const browserPanel = $("#browser-panel", page);
-  const browserFrame = $("#browser-frame", page);
-  const browserToggle = $("#browser-toggle", page);
-  const browserUrlInput = $("#browser-url", page);
-  const browserExternal = $("#browser-external", page);
-  const saveBrowserUrl = () => {
-    const u = (browserUrlInput.value || "").trim() || "https://firefox.masyamin.biz.id";
-    try { localStorage.setItem("hafiztech_browser_url", u); } catch (e) {}
-    browserExternal.href = u;
-    if (browserPanel.style.display !== "none") browserFrame.src = u;
+  // Panel Browser Lokal (3 Des 2026): screenshot polling tiap 2 detik
+  // selama panel terbuka — tampilan live berupa gambar (bukan video).
+  // Klik pada gambar = klik di browser (koordinat relatif 0..1).
+  const lbStatus = $("#lb-status", page);
+  const lbView = $("#lb-view", page);
+  const lbShot = $("#lb-shot", page);
+  const lbTitle = $("#lb-title", page);
+  const lbUrl = $("#lb-url", page);
+  let lbPoll = null;
+  let lbSeq = -1;
+  let lbAvailable = false;
+  const lbStop = () => { if (lbPoll) { clearInterval(lbPoll); lbPoll = null; } };
+  const lbRefresh = async () => {
+    if (!document.contains(box)) { lbStop(); return; }
+    try {
+      const st = await apiGet("/api/browser/state");
+      if (st.open) {
+        lbView.style.display = "block";
+        if (st.url) lbUrl.value = st.url;
+        lbTitle.textContent = (st.title ? st.title + " — " : "") + (st.url || "");
+        if (st.shot_seq !== lbSeq) {
+          lbSeq = st.shot_seq;
+          lbShot.src = "/api/browser/screenshot?t=" + st.shot_seq;
+        }
+      } else {
+        lbView.style.display = "none";
+        lbSeq = -1;
+        lbStop();
+      }
+    } catch (e) { /* poll gagal diam-diam — coba lagi 2 detik berikutnya */ }
   };
-  browserUrlInput.addEventListener("change", saveBrowserUrl);
-  browserToggle.onclick = () => {
-    const open = browserPanel.style.display === "none";
-    if (open) {
-      saveBrowserUrl();
-      browserFrame.src = (browserUrlInput.value || "").trim() || "https://firefox.masyamin.biz.id";
-      browserPanel.style.display = "block";
-      browserToggle.textContent = "Tutup browser";
+  const lbStart = () => { lbStop(); lbPoll = setInterval(lbRefresh, 2000); lbRefresh(); };
+  const lbAct = async (body) => {
+    try { await apiPost("/api/browser/act", body); lbRefresh(); }
+    catch (e) { apiErrorToast(e); }
+  };
+  apiGet("/api/browser/health").then(h => {
+    lbAvailable = !!h.available;
+    if (h.available) {
+      lbStatus.textContent = "Browser lokal tersedia (Playwright " + (h.playwright_version || "?") + ").";
+      lbRefresh();
     } else {
-      browserPanel.style.display = "none";
-      browserToggle.textContent = "Buka browser";
+      lbStatus.textContent = "Browser lokal belum tersedia: " + (h.reason || "tidak diketahui") + ".";
     }
+  }).catch(() => { lbStatus.textContent = "Browser lokal belum tersedia: tidak bisa memeriksa status."; });
+  $("#lb-go", page).onclick = async () => {
+    const u = (lbUrl.value || "").trim();
+    if (!u) { toast("Isi URL dulu.", "error"); return; }
+    if (!lbAvailable) { toast("Browser lokal belum tersedia.", "error"); return; }
+    try {
+      lbStatus.textContent = "Membuka " + u + "…";
+      await apiPost("/api/browser/open", { url: u });
+      lbStatus.textContent = "Browser lokal tersedia.";
+      lbStart();
+    } catch (e) { apiErrorToast(e); }
+  };
+  $("#lb-back", page).onclick = () => lbAct({ action: "back" });
+  $("#lb-fwd", page).onclick = () => lbAct({ action: "forward" });
+  $("#lb-reload", page).onclick = () => lbAct({ action: "reload" });
+  $("#lb-close", page).onclick = async () => {
+    try { await apiPost("/api/browser/close", {}); lbStop(); lbView.style.display = "none"; lbSeq = -1; }
+    catch (e) { apiErrorToast(e); }
+  };
+  lbShot.onclick = (ev) => {
+    const r = lbShot.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    lbAct({ action: "click", x: (ev.clientX - r.left) / r.width, y: (ev.clientY - r.top) / r.height });
+  };
+  const lbTypeSend = async () => {
+    const inp = $("#lb-type", page);
+    const t = (inp.value || "").trim();
+    if (!t) return;
+    inp.value = "";
+    try {
+      await apiPost("/api/browser/act", { action: "type", text: t });
+      await apiPost("/api/browser/act", { action: "key", key: "Enter" });
+      lbRefresh();
+    } catch (e) { apiErrorToast(e); }
+  };
+  $("#lb-send-type", page).onclick = lbTypeSend;
+  $("#lb-type", page).addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); lbTypeSend(); } });
+  // Simpan sesi ke Connection (3 Des 2026): daftar platform dari
+  // /api/connections/platforms — hanya yang metodenya memuat "cookie".
+  // Hanya jalan bila user mengklik tombol ini (perintah eksplisit).
+  const lbPlatform = $("#lb-platform", page);
+  const lbSaveResult = $("#lb-save-result", page);
+  apiGet("/api/connections/platforms").then(d => {
+    const opts = (d.platforms || []).filter(p => (p.methods || []).includes("cookie"));
+    lbPlatform.innerHTML = opts.map(p => '<option value="' + esc(p.key) + '">' + esc(p.label || p.key) + "</option>").join("");
+  }).catch(() => { lbPlatform.innerHTML = ""; });
+  $("#lb-save-session", page).onclick = async () => {
+    const platform = lbPlatform.value;
+    if (!platform) { toast("Pilih platform dulu.", "error"); return; }
+    try {
+      const s = await apiPost("/api/browser/cookies/save", { platform });
+      lbSaveResult.textContent = "Sesi " + (s.label || platform) + " disimpan (" + s.cookies_count + " cookie) — " + s.status + ": " + (s.detail || "");
+      toast("Sesi " + (s.label || platform) + " disimpan: " + s.status + ".", "ok");
+    } catch (e) { apiErrorToast(e); }
   };
   // Attachment (3 Des 2026): pilih file -> chip preview (nama + ukuran
   // + hapus) sebelum kirim; pesan boleh file-saja (teks kosong).

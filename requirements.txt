@@ -3,3 +3,6 @@ uvicorn[standard]==0.38.0
 httpx==0.29.0
 pytest==8.3.4
 python-multipart==0.0.34
+# Browser lokal (3 Des 2026): pin eksak 1.62.1 — versi ini terverifikasi
+# menyediakan Chromium native Linux ARM64 (butuh 1.57+).
+playwright==1.62.1

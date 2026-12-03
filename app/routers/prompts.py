@@ -174,18 +174,33 @@ OPENAI_COMPATIBLE_TYPES = ("openai", "deepseek")
 
 # Aturan anti-halusinasi browser (2 Des 2026): Leader adalah jawaban teks
 # model saja — ia TIDAK punya browser dan TIDAK boleh mengaku membukanya.
-# Sebelum aturan ini, Leader mengaku "Browser sudah saya buka ke YouTube"
-# dan menulis baris palsu seperti "Open browserBrowser" / "Browser Working",
-# padahal tidak ada browser apa pun yang dibuka di mana pun.
+# Browser LOKAL (3 Des 2026) menggantikan aturan lama: HAFIZTECH kini
+# punya Chromium sendiri di dalam container (Playwright), yang TERHUBUNG
+# ke sistem. Aturan lama lahir karena Leader mengaku "Browser sudah saya
+# buka ke YouTube" dan menulis baris palsu seperti "Open browserBrowser" /
+# "Browser Working", padahal tidak ada browser apa pun yang dibuka.
+# Yang berubah: klaim membuka browser HANYA boleh untuk browser LOKAL,
+# dan HANYA bila owner memerintahkannya lewat chat ("browser: buka ...")
+# atau panel Browser Lokal. Firefox eksternal (firefox.masyamin.biz.id)
+# TIDAK terhubung ke sistem — jangan pernah mengaku membukanya.
+# Browser TIDAK login / bayar / kirim pesan sendiri tanpa perintah
+# eksplisit owner; jangan pernah minta password atau kode verifikasi
+# dikirim ke chat.
 NO_BROWSER_RULE = (
-    "BATAS KEMAMPUAN — PENTING: Kamu TIDAK bisa membuka browser, mengklik "
-    "tombol, atau login ke situs apa pun. Jangan pernah mengaku sudah membuka "
-    "browser, sudah login, atau sedang membuka halaman. Jangan pernah menulis "
-    "baris seperti 'Open browser', 'Browser Working', atau 'Opening the ... "
-    "page'. Kalau owner minta buka browser, arahkan ke panel Browser di "
-    "chatroom ini (tombol 'Buka browser' di atas chat) — login dilakukan "
-    "sendiri oleh owner di panel itu, dan jangan pernah minta password atau "
-    "kode verifikasi dikirim ke chat.")
+    "BROWSER LOKAL — Kamu punya browser Chromium sendiri di dalam server "
+    "HAFIZTECH (panel Browser Lokal di chatroom ini). Kamu BOLEH memakai "
+    "browser lokal itu HANYA bila owner memerintahkannya lewat chat "
+    "(perintah 'browser: buka <url>') atau lewat panel Browser Lokal. "
+    "Jangan pernah mengaku sudah membuka browser, sudah login, atau sedang "
+    "membuka halaman, KECUALI itu benar-benar dilakukan browser lokal atas "
+    "perintah owner. Jangan pernah menulis baris seperti 'Open browser', "
+    "'Browser Working', atau 'Opening the ... page' tanpa tindakan nyata. "
+    "Firefox eksternal (firefox.masyamin.biz.id) TIDAK terhubung ke sistem — "
+    "jangan pernah mengaku membukanya. Kalau owner minta login, arahkan ke "
+    "panel Browser Lokal (login dilakukan sendiri oleh owner di sana, profil "
+    "tersimpan per akun); browser TIDAK BOLEH login, membayar, atau mengirim "
+    "pesan sendiri tanpa perintah eksplisit owner. Jangan pernah minta "
+    "password atau kode verifikasi dikirim ke chat.")
 
 
 def _leader_system_prompt(conn, room: dict) -> str:
@@ -388,6 +403,18 @@ def _assistant_reply(conn, chatroom_id: int, body: str, attachments: list | None
         "VALUES (?, ?, 'assistant', ?, ?, ?)",
         (chatroom_id, None, body, now_iso(), json.dumps(attachments or [])))
     return cur.lastrowid
+
+
+def _browser_screenshot_attachment(account_id: int) -> list:
+    """Screenshot browser lokal terbaru sebagai lampiran chat (gambar).
+    Kembalikan [] bila belum ada screenshot (jangan gagalkan balasan)."""
+    from ..browser_local import screenshot_path
+    try:
+        path = screenshot_path(account_id)
+        with open(path, "rb") as f:
+            return [store_bytes(f.read(), "browser-screenshot.png")]
+    except Exception:
+        return []
 
 
 def _generate_image(account_id: int, prompt: str):
@@ -657,6 +684,53 @@ async def send_chat_message(chatroom_id: int, request: Request,
         return reply_with(
             "Video sedang dibuat — nanti ana kirim di sini bila selesai.",
             media="video", media_job_id=job["id"])
+
+    # Browser lokal: "browser: simpan sesi <platform>" — ambil cookie sesi
+    # dari browser lokal, pasang ke Connection, verifikasi. Dicek SEBELUM
+    # perintah "buka" di bawah (kalau tidak, kata "simpan" akan dibaca
+    # sebagai URL). Hanya jalan atas perintah eksplisit ini; nilai cookie
+    # tidak pernah ditampilkan di balasan.
+    sm = re.match(r"browser\s*:\s*simpan\s+sesi\s+(\w+)", text, re.IGNORECASE)
+    if sm:
+        from ..browser_local import BrowserNotOpen
+        from ..routers.browser import save_session_cookies
+        try:
+            saved = await save_session_cookies(account["id"],
+                                               sm.group(1).lower())
+        except BrowserNotOpen as e:
+            return reply_with(f"Belum bisa menyimpan sesi: {e}")
+        except ValueError as e:
+            return reply_with(f"Belum bisa menyimpan sesi: {e}")
+        except Exception as e:
+            return reply_with(f"Gagal menyimpan sesi: {str(e)[:150]}")
+        return reply_with(
+            f"Sesi {saved['label']} disimpan ke Connection "
+            f"({saved['cookies_count']} cookie, nilainya tidak ditampilkan).\n"
+            f"Status: {saved['status']} — {saved['detail']}",
+            browser_cookies=True)
+
+    # Browser lokal (3 Des 2026): "browser: buka <url>" — navigasi lewat
+    # Chromium di dalam container, balasan berisi judul halaman +
+    # screenshot sebagai lampiran. Dicek SETELAH intent media, supaya
+    # perintah gambar/video tetap menang. Perintah eksplisit owner ini
+    # adalah izin membuka URL itu — bukan izin login/bayar/kirim pesan.
+    bm = re.match(r"browser\s*:\s*(?:buka\s+)?(\S+)", text, re.IGNORECASE)
+    if bm:
+        from ..browser_local import BrowserNotAvailable, open_url
+        try:
+            st = await open_url(account["id"], bm.group(1))
+        except BrowserNotAvailable as e:
+            return reply_with(f"Browser lokal belum tersedia: {e}")
+        except ValueError as e:
+            return reply_with(f"URL tidak valid: {e}")
+        except Exception as e:
+            return reply_with(
+                f"Browser lokal gagal membuka halaman: {str(e)[:150]}")
+        atts = _browser_screenshot_attachment(account["id"])
+        return reply_with(
+            f"Browser lokal membuka {st['url']}\n"
+            f"Judul: {st['title'] or '(tanpa judul)'}",
+            attachments=atts, browser=True)
 
     # Project chatroom: store the owner's answers as project memory,
     # then let the configured chat model actually answer (2 Des 2026:

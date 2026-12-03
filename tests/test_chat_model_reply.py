@@ -104,9 +104,12 @@ def test_provider_http_error_falls_back(client, owner, monkeypatch):
 
 
 def test_system_prompt_forbids_browser_claims(client, owner, monkeypatch):
-    """Regresi 2 Des 2026: Leader pernah mengaku 'Browser sudah saya buka'
-    + menulis baris palsu 'Open browserBrowser' — system prompt harus
-    melarangnya, di room project maupun umum."""
+    """Regresi 2 Des 2026 (diperbarui 3 Des 2026, browser lokal): Leader
+    pernah mengaku 'Browser sudah saya buka' + menulis baris palsu
+    'Open browserBrowser'. Aturan baru: klaim membuka browser HANYA boleh
+    untuk browser LOKAL atas perintah eksplisit owner; Firefox eksternal
+    TIDAK terhubung ke sistem — system prompt harus melarang klaim itu,
+    di room project maupun umum."""
     _provider_with_model(client, owner)
     pid, rid = _project_room(client, owner)
     seen = {}
@@ -117,13 +120,17 @@ def test_system_prompt_forbids_browser_claims(client, owner, monkeypatch):
 
     monkeypatch.setattr(pr.httpx, "post", fake_post)
     _send(client, owner, rid, "Buka browser disini")
-    assert "TIDAK bisa membuka browser" in seen["system"]
-    assert "panel Browser" in seen["system"]
+    assert "Jangan pernah mengaku sudah membuka browser" in seen["system"]
+    assert "Firefox eksternal" in seen["system"]
+    assert "TIDAK terhubung ke sistem" in seen["system"]
+    assert "HANYA bila owner memerintahkannya" in seen["system"]
+    assert "panel Browser Lokal" in seen["system"]
 
     r = client.post("/api/chatrooms", json={"name": "Umum2", "kind": "general"},
                     headers=owner)
     _send(client, owner, r.json()["id"], "Buka browser disini")
-    assert "TIDAK bisa membuka browser" in seen["system"]
+    assert "Jangan pernah mengaku sudah membuka browser" in seen["system"]
+    assert "Firefox eksternal" in seen["system"]
 
 
 def test_generic_room_gets_model_reply(client, owner, monkeypatch):
