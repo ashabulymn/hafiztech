@@ -7,6 +7,7 @@ const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtDate = (v) => { if (!v) return "—"; const d = new Date(v); return isNaN(d) ? esc(v) : d.toLocaleString("id-ID", {day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"}); };
 const fmtDateOnly = (v) => { if (!v) return "—"; const d = new Date(v); return isNaN(d) ? esc(v) : d.toLocaleDateString("id-ID", {day:"2-digit",month:"short",year:"numeric"}); };
+const fmtSize = (n) => { n = Number(n) || 0; if (n < 1024) return n + " B"; if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB"; return (n / (1024 * 1024)).toFixed(1) + " MB"; };
 const initials = (email) => (email || "?").trim().slice(0, 2).toUpperCase();
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
@@ -39,6 +40,24 @@ async function api(path, opts = {}) {
 }
 const apiGet = (p) => api(p);
 const apiPost = (p, body) => api(p, { method: "POST", body: JSON.stringify(body || {}) });
+/* POST multipart (attachment chatroom): JANGAN set Content-Type — browser
+   yang mengisi boundary-nya. */
+const apiPostForm = async (p, formData) => {
+  const res = await fetch(p, {
+    method: "POST",
+    body: formData,
+    headers: { ...(state.token ? { Authorization: "Bearer " + state.token } : {}) },
+  });
+  if (res.status === 401) { logout(true); throw new Error("Unauthorized"); }
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = {}; }
+  if (!res.ok) {
+    const msg = data.detail || data.message || ("Request failed (" + res.status + ")");
+    const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    err.status = res.status; err.data = data; throw err;
+  }
+  return data;
+};
 const apiPut = (p, body) => api(p, { method: "PUT", body: JSON.stringify(body || {}) });
 const apiDel = (p) => api(p, { method: "DELETE" });
 
@@ -157,6 +176,17 @@ async function render() {
     history.replaceState({}, "", location.pathname);
     if (yt === "connected") toast("YouTube terhubung.", "ok");
     else toast("Gagal menghubungkan YouTube: " + (ytParams.get("reason") || "unknown") + ".", "error");
+    state.route = { page: "connection", id: null };
+  }
+  // OAuth generik (Google gdrive/calendar/email, GitHub): ?connection=
+  // connected|error&platform=<platform> (redirect dari Google/GitHub).
+  const connState = ytParams.get("connection");
+  if (connState && !state._connDone) {
+    state._connDone = true;
+    history.replaceState({}, "", location.pathname);
+    const plat = ytParams.get("platform") || "Platform";
+    if (connState === "connected") toast(plat + " terhubung.", "ok");
+    else toast("Gagal menghubungkan " + plat + ": " + (ytParams.get("reason") || "unknown") + ".", "error");
     state.route = { page: "connection", id: null };
   }
   await Promise.all([loadProjects(), loadUnread(), loadPromptsUnread()]);
@@ -684,6 +714,16 @@ const YT_GUIDE_HTML =
   '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
   '<p class="muted small">Cookie = kunci akun penuh, jangan dibagikan. Bila logout/ganti password, cookie mati — tempel ulang dan verifikasi lagi.</p></div>';
 
+/* Panduan Cookie GENERIK (3 Des 2026): dipakai semua platform selain
+   YouTube — panduan khusus YouTube tetap di YT_GUIDE_HTML. */
+const COOKIE_GUIDE_HTML =
+  '<div class="mt12"><b>Cara mendapatkan Cookie</b><ol class="small mt8" style="padding-left:20px">' +
+  '<li>Di browser yang sudah login ke platform ini, buka halaman platform.</li>' +
+  '<li>Pasang ekstensi <b>Get cookies.txt LOCALLY</b> → klik ekstensi → Export → salin seluruh isi file.<br>' +
+  '<span class="muted">— atau lewat DevTools: F12 → Network → refresh → klik request ke domain platform → Headers → salin seluruh isi "Cookie".</span></li>' +
+  '<li>Tempel di atas → Simpan &amp; Verifikasi.</li></ol>' +
+  '<p class="muted small">Cookie = kunci akun penuh, jangan dibagikan. Bila logout/ganti password, cookie mati — tempel ulang dan verifikasi lagi.</p></div>';
+
 /* Alur + Add New Connection (3 Des 2026): LANGKAH 1 pilih platform
    (dari GET /api/connections/platforms, lengkap dengan methods),
    LANGKAH 2 pilih metode yang berlaku untuk platform itu. Hanya metode
@@ -712,22 +752,40 @@ function openAddConnectionStep2(p) {
     openModal(body);
     return;
   }
+  // Label + URL per platform (3 Des 2026): OAuth Google untuk youtube
+  // (alur lama, dipertahankan) + gdrive/calendar/email (alur generik);
+  // OAuth GitHub untuk github. Blok kunci: email memakai App Password
+  // SMTP (Gmail API tidak menerima API key), platform lain API Key.
+  const oauthUrl = p.key === "youtube" ? "/api/connections/youtube/oauth/start"
+    : p.key === "github" ? "/api/connections/github/oauth/start"
+    : "/api/connections/google/oauth/start?platform=" + encodeURIComponent(p.key);
+  const oauthLabel = p.key === "github" ? "Hubungkan dengan GitHub" : "Hubungkan dengan Google";
+  const oauthDesc = p.key === "github" ? "Login dengan GitHub — membaca profil akun. Butuh GitHub OAuth App yang sudah dikonfigurasi di server."
+    : p.key === "email" ? "Login dengan Google — membaca Gmail (hanya baca; kirim email belum termasuk). Butuh client OAuth yang sudah dikonfigurasi di server."
+    : p.key === "gdrive" ? "Login dengan Google — membaca Drive (hanya baca). Butuh client OAuth yang sudah dikonfigurasi di server."
+    : p.key === "calendar" ? "Login dengan Google — membaca Kalender (hanya baca). Butuh client OAuth yang sudah dikonfigurasi di server."
+    : "Login dengan Google — bisa baca channel + upload. Butuh client OAuth yang sudah dikonfigurasi di server.";
+  const apiTitle = p.key === "email" ? "App Password (SMTP)" : "API Key";
+  const apiLabel = p.key === "email" ? "App Password" : "API Key";
+  const apiPlaceholder = p.key === "email" ? "App password Gmail (16 karakter)" : "API key";
+  const apiHint = p.key === "email" ? '<p class="muted small mt8">App password dibuat di myaccount.google.com/apppasswords — bukan password utama Gmail. Dipakai untuk login SMTP.</p>' : "";
+  const namePlaceholder = p.key === "email" ? "alamat@gmail.com" : "Nama akun";
   body += '<p class="muted small mt8">Pilih metode koneksi:</p>';
   if (methods.includes("cookie")) {
     body += '<div class="card mt12"><h3>Cookie</h3>' +
-      '<div class="field mt8"><label>Nama akun</label><input id="ac2-name-cookie" placeholder="Nama akun"></div>' +
+      '<div class="field mt8"><label>Nama akun</label><input id="ac2-name-cookie" placeholder="' + esc(namePlaceholder) + '"></div>' +
       '<div class="field"><label>Cookie (cookies.txt / header Cookie)</label><textarea id="ac2-cookie" rows="3" placeholder="Tempel isi cookies.txt atau header Cookie"></textarea></div>' +
-      (p.key === "youtube" ? '<div class="mb8"><button class="btn ghost sm" id="ac2-guide-toggle">Panduan koneksi Cookie</button><div id="ac2-guide" style="display:none">' + YT_GUIDE_HTML + '</div></div>' : "") +
+      '<div class="mb8"><button class="btn ghost sm" id="ac2-guide-toggle">Panduan koneksi Cookie</button><div id="ac2-guide" style="display:none">' + (p.key === "youtube" ? YT_GUIDE_HTML : COOKIE_GUIDE_HTML) + '</div></div>' +
       '<button class="btn" id="ac2-save-cookie">Simpan &amp; Verifikasi</button><div id="ac2-msg-cookie" class="mt8"></div></div>';
   }
   if (methods.includes("oauth")) {
-    body += '<div class="card mt12"><h3>OAuth</h3><p class="muted small">Login dengan Google — bisa baca channel + upload. Butuh client OAuth yang sudah dikonfigurasi di server.</p>' +
-      '<div class="row mt8"><button class="btn" id="ac2-oauth">Hubungkan dengan Google</button></div><div id="ac2-msg-oauth" class="mt8"></div></div>';
+    body += '<div class="card mt12"><h3>OAuth</h3><p class="muted small">' + oauthDesc + '</p>' +
+      '<div class="row mt8"><button class="btn" id="ac2-oauth">' + oauthLabel + '</button></div><div id="ac2-msg-oauth" class="mt8"></div></div>';
   }
   if (methods.includes("api")) {
-    body += '<div class="card mt12"><h3>API Key</h3>' +
-      '<div class="field mt8"><label>Nama akun</label><input id="ac2-name-api" placeholder="Nama akun"></div>' +
-      '<div class="field"><label>API Key</label><input id="ac2-key" type="password" placeholder="API key"></div>' +
+    body += '<div class="card mt12"><h3>' + apiTitle + '</h3>' + apiHint +
+      '<div class="field mt8"><label>Nama akun</label><input id="ac2-name-api" placeholder="' + esc(namePlaceholder) + '"></div>' +
+      '<div class="field"><label>' + apiLabel + '</label><input id="ac2-key" type="password" placeholder="' + esc(apiPlaceholder) + '"></div>' +
       '<button class="btn" id="ac2-save-api">Simpan &amp; Verifikasi</button><div id="ac2-msg-api" class="mt8"></div></div>';
   }
   body += '<div class="row mt16" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Batal</button></div>';
@@ -754,13 +812,13 @@ function openAddConnectionStep2(p) {
   };
   const oauthBtn = $("#ac2-oauth");
   if (oauthBtn) oauthBtn.onclick = async () => {
-    try { const d = await apiGet("/api/connections/youtube/oauth/start"); if (d.auth_url) window.location.href = d.auth_url; }
+    try { const d = await apiGet(oauthUrl); if (d.auth_url) window.location.href = d.auth_url; }
     catch (e) { const m = $("#ac2-msg-oauth"); if (m) m.innerHTML = '<div class="alert red">' + esc(e.message) + "</div>"; }
   };
   const saveApi = $("#ac2-save-api");
   if (saveApi) saveApi.onclick = async () => {
     const key = $("#ac2-key").value.trim();
-    if (!key) { toast("Isi API Key.", "error"); return; }
+    if (!key) { toast("Isi " + apiLabel + ".", "error"); return; }
     await saveVerify("api", $("#ac2-name-api").value.trim(), { api_key: key }, $("#ac2-msg-api"));
   };
 }
@@ -1125,9 +1183,19 @@ async function pagePrompts(page, chatId) {
 async function pageChatroom(page, id) {
   const room = await apiGet("/api/chatrooms/" + encodeURIComponent(id));
   const msgs = room.messages || [];
+  // Render attachment pesan (3 Des 2026): gambar inline (klik -> buka
+  // penuh), video/audio dengan controls, file lain tautan unduh.
+  const attHtml = (atts, msgId) => (atts || []).map(a => {
+    const url = "/api/chatrooms/" + encodeURIComponent(id) + "/messages/" + encodeURIComponent(msgId) + "/attachment/" + encodeURIComponent(a.stored_name);
+    const label = esc(a.original_name || a.stored_name) + " (" + fmtSize(a.size) + ")";
+    if (a.kind === "image") return '<div class="mt8"><a href="' + url + '" target="_blank" rel="noopener"><img src="' + url + '" alt="' + esc(a.original_name || "") + '" style="max-width:100%;max-height:320px;border-radius:8px"></a><div class="muted small">' + label + '</div></div>';
+    if (a.kind === "video") return '<div class="mt8"><video src="' + url + '" controls style="max-width:100%;max-height:320px;border-radius:8px"></video><div class="muted small">' + label + '</div></div>';
+    if (a.kind === "audio") return '<div class="mt8"><audio src="' + url + '" controls style="max-width:100%"></audio><div class="muted small">' + label + '</div></div>';
+    return '<div class="mt8"><a href="' + url + '" target="_blank" rel="noopener">' + label + '</a></div>';
+  }).join("");
   const msgsHtml = msgs.length ? msgs.map(m => {
     const isUser = m.role === "user" || m.sender === "user";
-    let html = '<div class="msg ' + (isUser ? "user" : "assistant") + '">' + esc(m.body || m.text || m.content || "") +
+    let html = '<div class="msg ' + (isUser ? "user" : "assistant") + '">' + esc(m.body || m.text || m.content || "") + attHtml(m.attachments || [], m.id) +
       (m.created_at ? '<div class="meta">' + fmtDate(m.created_at) + "</div>" : "") + "</div>";
     if (m.approval) {
       html += '<div class="approval"><b>Approval Request</b><p class="small mt8">' + esc(m.approval.action || m.approval.detail || JSON.stringify(m.approval)) + '</p>' +
@@ -1149,10 +1217,14 @@ async function pageChatroom(page, id) {
     '<a class="btn ghost sm" id="browser-external" href="' + esc(browserUrl) + '" target="_blank" rel="noopener">Buka di tab baru</a></div></div>' +
     '<p class="muted small mt8">Browser Firefox asli di server — tampil di dalam chatroom ini. Login (mis. YouTube) dilakukan sendiri oleh kamu di browser ini; bila diminta password VNC, masukkan password VNC Firefox. Jangan kirim password atau kode ke chat.</p>' +
     '<div id="browser-panel" style="display:none" class="mt12"><iframe id="browser-frame" style="width:100%;height:60vh;border:1px solid var(--border);border-radius:8px" title="Browser"></iframe></div></div>' +
-    '<div class="card"><div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
+    '<div class="card"><div id="chat-video-indicator" class="alert amber mt8" style="display:' + ((room.media_jobs || []).length ? "block" : "none") + '">Membuat video… video akan dikirim di sini bila selesai.</div>' +
+    '<div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
     '<div class="row mt16"><input id="chat-input" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off">' +
+    '<button class="btn secondary" id="chat-attach" title="Lampirkan file">Attach</button>' +
     '<button class="btn" id="chat-send">Send</button></div>' +
-    '<p class="muted small mt8">Kata berisiko akan memicu approval request. Jawaban di chatroom project disimpan sebagai project memory.</p></div>';
+    '<input type="file" id="chat-files" multiple style="display:none">' +
+    '<div id="chat-chips" class="mt8"></div>' +
+    '<p class="muted small mt8">Lampirkan gambar/video/audio/dokumen (maks 20 MB per file, maks 5 file). Kata berisiko akan memicu approval request. Jawaban di chatroom project disimpan sebagai project memory.</p></div>';
 
   const box = $("#chat-box", page);
   box.scrollTop = box.scrollHeight;
@@ -1182,16 +1254,45 @@ async function pageChatroom(page, id) {
       browserToggle.textContent = "Buka browser";
     }
   };
+  // Attachment (3 Des 2026): pilih file -> chip preview (nama + ukuran
+  // + hapus) sebelum kirim; pesan boleh file-saja (teks kosong).
+  let pickedFiles = [];
+  const chipsEl = $("#chat-chips", page);
+  const renderChips = () => {
+    chipsEl.innerHTML = pickedFiles.map((f, i) =>
+      '<span class="pill">' + esc(f.name) + " (" + fmtSize(f.size) + ') <button class="btn ghost sm" data-unpick="' + i + '" style="padding:0 4px">✕</button></span>').join(" ");
+    $$("[data-unpick]", chipsEl).forEach(b => b.onclick = () => { pickedFiles.splice(Number(b.dataset.unpick), 1); renderChips(); });
+  };
+  const fileInput = $("#chat-files", page);
+  $("#chat-attach", page).onclick = () => fileInput.click();
+  fileInput.addEventListener("change", () => {
+    const added = Array.from(fileInput.files || []);
+    if (pickedFiles.length + added.length > 5) { toast("Maks 5 file per pesan.", "error"); fileInput.value = ""; return; }
+    const tooBig = added.find(f => f.size > 20 * 1024 * 1024);
+    if (tooBig) { toast("File '" + tooBig.name + "' melebihi 20 MB.", "error"); fileInput.value = ""; return; }
+    pickedFiles = pickedFiles.concat(added);
+    fileInput.value = "";
+    renderChips();
+  });
   const send = async () => {
     const input = $("#chat-input", page);
     const body = input.value.trim();
-    if (!body) return;
+    if (!body && !pickedFiles.length) return;
     input.value = "";
-    box.innerHTML += '<div class="msg user">' + esc(body) + "</div>";
+    const filesToSend = pickedFiles; pickedFiles = []; renderChips();
+    box.innerHTML += '<div class="msg user">' + esc(body) + (filesToSend.length ? '<div class="muted small mt8">' + filesToSend.map(f => esc(f.name)).join(", ") + "</div>" : "") + "</div>";
     box.scrollTop = box.scrollHeight;
     try {
-      const d = await apiPost("/api/chatrooms/" + encodeURIComponent(id) + "/messages", { body });
-      if (d.reply) box.innerHTML += '<div class="msg assistant">' + esc(d.reply) + "</div>";
+      let d;
+      if (filesToSend.length) {
+        const fd = new FormData();
+        fd.append("body", body);
+        filesToSend.forEach(f => fd.append("files", f));
+        d = await apiPostForm("/api/chatrooms/" + encodeURIComponent(id) + "/messages", fd);
+      } else {
+        d = await apiPost("/api/chatrooms/" + encodeURIComponent(id) + "/messages", { body });
+      }
+      if (d.reply) box.innerHTML += '<div class="msg assistant">' + esc(d.reply) + attHtml(d.attachments || [], d.message_id) + "</div>";
       if (d.approval) {
         box.innerHTML += '<div class="approval"><b>Approval Request</b><p class="small mt8">' + esc(d.approval.action || d.approval.detail || JSON.stringify(d.approval)) + '</p>' +
           '<div class="row mt8"><button class="btn sm" data-appr2="' + esc(d.approval.id) + '" data-decide="true">Approve</button>' +
@@ -1206,6 +1307,37 @@ async function pageChatroom(page, id) {
       refreshNavBadges();
     } catch (e) { apiErrorToast(e); }
   };
+  // Poll pesan baru tiap 5 detik selama halaman terbuka (3 Des 2026):
+  // video yang selesai + balasan leader muncul tanpa refresh manual.
+  // Berhenti sendiri bila chat box sudah tidak ada di dokumen.
+  let lastMsgId = msgs.length ? msgs[msgs.length - 1].id : 0;
+  let lastJobsCount = (room.media_jobs || []).length;
+  const renderMsgs = (list, jobs) => {
+    box.innerHTML = list.length ? list.map(m => {
+      const isUser = m.role === "user" || m.sender === "user";
+      return '<div class="msg ' + (isUser ? "user" : "assistant") + '">' + esc(m.body || m.text || m.content || "") + attHtml(m.attachments || [], m.id) +
+        (m.created_at ? '<div class="meta">' + fmtDate(m.created_at) + "</div>" : "") + "</div>";
+    }).join("") : '<p class="empty">Belum ada pesan. Mulai percakapan di bawah.</p>';
+    const ind = $("#chat-video-indicator", page);
+    if (ind) ind.style.display = (jobs && jobs.length) ? "block" : "none";
+    bindApprovals();
+  };
+  const pollTimer = setInterval(async () => {
+    if (!document.contains(box)) { clearInterval(pollTimer); return; }
+    try {
+      const r = await apiGet("/api/chatrooms/" + encodeURIComponent(id));
+      const list = r.messages || [];
+      const jobs = r.media_jobs || [];
+      const last = list.length ? list[list.length - 1].id : 0;
+      if (last !== lastMsgId || jobs.length !== lastJobsCount) {
+        lastMsgId = last;
+        lastJobsCount = jobs.length;
+        const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+        renderMsgs(list, jobs);
+        if (nearBottom) box.scrollTop = box.scrollHeight;
+      }
+    } catch (e) { /* poll gagal diam-diam — coba lagi 5 detik berikutnya */ }
+  }, 5000);
   const bindApprovals = () => $$("[data-appr2]", page).forEach(b => b.onclick = async () => {
     try { const d = await apiPost("/api/approvals/" + encodeURIComponent(b.dataset.appr2) + "/decide", { approve: b.dataset.decide === "true" }); toast("Approval " + (d.status || "diputuskan") + ".", "ok"); renderPage(); }
     catch (e) { apiErrorToast(e); }
@@ -1533,6 +1665,21 @@ async function pageProject(page, id) {
     const agentRows = (agents.agents || []).map(a =>
       "<tr><td><b>" + esc(a.name) + "</b></td><td>" + esc(a.role || "—") + "</td><td>" + esc(a.jobdesk || "—") + "</td><td>" + esc(a.status || "—") + "</td><td>" + fmtDate(a.last_worked_at) + "</td>" +
       '<td><button class="btn ghost sm" data-edit-job="' + esc(a.id) + '" data-job="' + esc(a.jobdesk || "") + '">Edit Jobdesk</button></td></tr>').join("");
+    // Koneksi Platform — daftar + Hubungkan/Lepas (tetap) + form Tambah via
+    // dropdown koneksi 'connected' + tombol Edit per baris tertaut.
+    const _conns = projConns.connections || [];
+    const _connectedConns = _conns.filter(c => c.status === "connected");
+    const _connRows = _conns.map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.platform) + '</b> — ' + esc(c.account_name || "—") + ' <span class="pill ' + (c.status === "connected" ? "green" : c.status === "error" ? "red" : "gray") + '">' + esc(c.status || "—") + "</span>" + (c.linked ? ' <span class="pill blue">Tertaut</span>' : "") + "</div>" +
+      '<div class="row"><button class="btn ghost sm" data-conn-link="' + esc(c.id) + '" data-linked="' + (c.linked ? "true" : "false") + '" title="Lepas tautan dari project ini saja — koneksi tetap ada di akun">' + (c.linked ? "Lepas" : "Hubungkan") + "</button>" +
+      (c.linked ? '<button class="btn ghost sm" data-conn-edit="' + esc(c.id) + '" data-platform="' + esc(c.platform) + '">Edit</button>' : "") +
+      '<button class="btn ghost sm" style="color:var(--red)" data-conn-del="' + esc(c.id) + '" data-platform="' + esc(c.platform) + '" data-name="' + esc(c.account_name || "—") + '" title="Hapus koneksi ini dari AKUN — bukan hanya lepas dari project ini">Hapus</button></div></div></div>').join("");
+    const _connAdd = !_conns.length
+      ? '<p class="muted small">Belum ada koneksi di akun ini — tambah di menu Connection.</p>'
+      : !_connectedConns.length
+        ? '<p class="muted small">Belum ada platform yang terkoneksi — hubungkan dulu di menu Connection.</p>'
+        : '<div class="form-grid mt12"><div class="field"><label>Tambah koneksi</label><select id="pc-add-select">' +
+          _connectedConns.map(c => '<option value="' + esc(c.id) + '">' + esc(c.platform) + " — " + esc(c.account_name || "—") + "</option>").join("") +
+          '</select></div></div><div class="row"><button class="btn" id="pc-add">Tambah</button></div><div id="pc-add-msg" class="mt8"></div>';
     box.innerHTML =
       '<div class="grid grid2">' +
       '<div class="card"><h3>Description</h3><p class="muted small">' + esc(p.description || "Tidak ada deskripsi.") + '</p>' +
@@ -1559,8 +1706,7 @@ async function pageProject(page, id) {
       (agentRows || '<tr><td colspan="6"><p class="empty">Belum ada agent.</p></td></tr>') + "</tbody></table></div>" +
       (leader ? '<button class="btn secondary mt12" id="decide-agents">Decide Agents (Leader)</button>' : "") + "</div>" +
       '<div class="card mt16"><h3>Koneksi Platform</h3><p class="muted small">Koneksi tanpa project = bisa dipakai semua project; bila project ini sudah punya koneksi tertaut untuk satu platform, hanya koneksi tertaut itu yang dipakai.</p>' +
-      ((projConns.connections || []).length ? (projConns.connections || []).map(c => '<div class="list-item"><div class="space-between"><div><b>' + esc(c.platform) + '</b> — ' + esc(c.account_name || "—") + ' <span class="pill ' + (c.status === "connected" ? "green" : c.status === "error" ? "red" : "gray") + '">' + esc(c.status || "—") + "</span>" + (c.linked ? ' <span class="pill blue">Tertaut</span>' : "") + "</div>" +
-        '<button class="btn ghost sm" data-conn-link="' + esc(c.id) + '" data-linked="' + (c.linked ? "true" : "false") + '">' + (c.linked ? "Lepas" : "Hubungkan") + "</button></div></div>").join("") : '<p class="muted small">Belum ada koneksi di akun ini — tambah di menu Connection.</p>') + "</div>";
+      _connRows + _connAdd + "</div>";
 
     // Edit project lewat modal (3 Des 2026): semua field (name,
     // description, niche, timezone) diedit di sini; kartu hanya read-only.
@@ -1650,6 +1796,56 @@ async function pageProject(page, id) {
         else await apiPost("/api/projects/" + encodeURIComponent(id) + "/connections/" + encodeURIComponent(cid), {});
         toast(b.dataset.linked === "true" ? "Tautan dilepas." : "Koneksi ditautkan.", "ok"); refresh();
       } catch (e) { apiErrorToast(e); }
+    });
+    // Tambah koneksi via dropdown (hanya yang 'connected'); bila yang
+    // dipilih sudah tertaut, beri tahu tanpa memanggil API.
+    const pcAddBtn = $("#pc-add", box);
+    if (pcAddBtn) pcAddBtn.onclick = async () => {
+      const cid = $("#pc-add-select", box).value;
+      const already = (projConns.connections || []).find(c => String(c.id) === String(cid));
+      if (already && already.linked) {
+        $("#pc-add-msg", box).innerHTML = '<div class="alert amber">Koneksi itu sudah tertaut ke project ini.</div>';
+        return;
+      }
+      try { await apiPost("/api/projects/" + encodeURIComponent(id) + "/connections/" + encodeURIComponent(cid), {}); toast("Koneksi ditautkan.", "ok"); refresh(); }
+      catch (e) { apiErrorToast(e); }
+    };
+    // Edit koneksi tertaut: ganti dengan koneksi 'connected' lain yang
+    // platform-nya sama (modal, seperti Edit Project).
+    $$("[data-conn-edit]", box).forEach(b => b.onclick = () => {
+      const oldId = b.dataset.connEdit;
+      const platform = b.dataset.connPlatform;
+      const candidates = (projConns.connections || []).filter(c => c.platform === platform && c.status === "connected" && String(c.id) !== String(oldId));
+      if (!candidates.length) {
+        openModal('<h3>Edit Koneksi</h3><p class="muted mt12">Tidak ada koneksi ' + esc(platform) + ' lain yang terkoneksi untuk diganti.</p>' +
+          '<div class="row mt16" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Batal</button></div>');
+        return;
+      }
+      openModal('<h3>Edit Koneksi</h3><div class="field mt12"><label>Ganti dengan</label><select id="pc-edit-select">' +
+        candidates.map(c => '<option value="' + esc(c.id) + '">' + esc(c.platform) + " — " + esc(c.account_name || "—") + "</option>").join("") +
+        '</select></div>' +
+        '<div class="row mt16" style="justify-content:flex-end"><button class="btn secondary" onclick="closeModal()">Batal</button><button class="btn" id="pc-edit-save">Simpan</button></div>');
+      $("#pc-edit-save").onclick = async () => {
+        try {
+          await apiPut("/api/projects/" + encodeURIComponent(id) + "/connections/" + encodeURIComponent(oldId), { new_connection_id: parseInt($("#pc-edit-select").value, 10) });
+          closeModal(); toast("Koneksi diganti.", "ok"); refresh();
+        } catch (e) { apiErrorToast(e); }
+      };
+    });
+    // Hapus koneksi dari AKUN (bukan sekadar Lepas dari project ini):
+    // konfirmasi ganda dua langkah di halaman — klik pertama menampilkan
+    // peringatan, klik "Yakin hapus?" baru menghapus.
+    $$("[data-conn-del]", box).forEach(b => b.onclick = () => {
+      const item = b.closest(".list-item");
+      const cid = b.dataset.connDel;
+      const label = esc(b.dataset.platform) + " (" + esc(b.dataset.name || "—") + ")";
+      item.innerHTML = '<div class="alert red">Menghapus koneksi <b>' + label + '</b> dari AKUN — bukan hanya dari project ini. Project lain yang memakai koneksi ini juga kehilangan aksesnya; token OAuth dicabut.</div>' +
+        '<div class="row mt8"><button class="btn sm" style="color:var(--red)" data-conn-confirm="' + esc(cid) + '">Yakin hapus?</button><button class="btn ghost sm" data-conn-cancel>Batal</button></div>';
+      $("[data-conn-confirm]", item).onclick = async () => {
+        try { await apiDel("/api/connections/" + encodeURIComponent(cid) + "?confirm=true"); toast("Koneksi dihapus.", "ok"); refresh(); }
+        catch (e) { apiErrorToast(e); }
+      };
+      $("[data-conn-cancel]", item).onclick = () => refresh();
     });
   }
 

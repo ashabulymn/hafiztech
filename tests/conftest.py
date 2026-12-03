@@ -12,6 +12,8 @@ os.environ["OWNER_EMAIL"] = ""
 # Loop leader latar dimatikan di tes — putaran loop diuji langsung lewat
 # tick_all_automation(), bukan lewat loop tak berujung.
 os.environ["HAFIZTECH_LEADER_LOOP"] = "0"
+# Poller media juga dimatikan — dipanggil langsung lewat poll_media_jobs().
+os.environ["HAFIZTECH_MEDIA_POLLER"] = "0"
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 

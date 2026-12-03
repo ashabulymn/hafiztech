@@ -30,10 +30,15 @@ def _methods(client, owner):
 def test_platforms_methods_map(client, owner):
     m = _methods(client, owner)
     assert m["youtube"] == ["cookie", "oauth", "api"]
-    assert m["github"] == ["api"]
-    for key in ("fb", "ig", "x", "pinterest", "thread", "shopee",
-                "tiktok", "email", "gdrive", "calendar"):
-        assert m[key] == [], key
+    assert m["gdrive"] == ["cookie", "oauth", "api"]
+    assert m["calendar"] == ["cookie", "oauth", "api"]
+    assert m["email"] == ["cookie", "oauth", "api"]
+    assert m["github"] == ["cookie", "oauth", "api"]
+    for key in ("fb", "ig", "x", "pinterest", "thread", "tiktok"):
+        assert m[key] == ["cookie", "api"], key
+    assert m["shopee"] == ["cookie"]  # API Shopee butuh partner_id +
+    # partner_key + shop_id + signature — satu field kunci tidak mungkin
+    # lolos verifikasi, jadi 'api' sengaja tidak ditawarkan.
 
 
 def test_post_rejects_unsupported_method(client, owner):
@@ -43,11 +48,18 @@ def test_post_rejects_unsupported_method(client, owner):
         headers=owner)
     assert r.status_code == 400
     assert "belum tersedia" in r.json()["detail"]
-    # cookie untuk github: hanya api yang diizinkan
+    # api untuk shopee: tidak ditawarkan (butuh kredensial partner + signing)
+    r = client.post("/api/connections", json={
+        "platform": "shopee", "account_name": "shop", "api_key": "k",
+        "auth_method": "api"}, headers=owner)
+    assert r.status_code == 400
+    assert "belum tersedia" in r.json()["detail"]
+    # cookie untuk github: sekarang diizinkan (3 Des 2026)
     r = client.post("/api/connections", json={
         "platform": "github", "account_name": "gh", "cookie": "c",
         "auth_method": "cookie"}, headers=owner)
-    assert r.status_code == 400
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "unverified"
     # browser tidak lagi ditawarkan di mana pun
     r = client.post("/api/connections", json={
         "platform": "youtube", "account_name": "yt", "auth_method": "browser"},

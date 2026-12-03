@@ -391,7 +391,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     account_id INTEGER,
     role TEXT NOT NULL,
     body TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    attachments TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -403,6 +404,22 @@ CREATE TABLE IF NOT EXISTS approvals (
     status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL,
     decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS media_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chatroom_id INTEGER NOT NULL REFERENCES chatrooms(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    kind TEXT NOT NULL DEFAULT 'video',
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    provider_id INTEGER,
+    model TEXT,
+    provider_job_id TEXT,
+    result_message_id INTEGER,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS skills (
@@ -687,6 +704,11 @@ def init_db(db_path: str = None):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(owner_messages)").fetchall()}
         if "read_at" not in cols:
             conn.execute("ALTER TABLE owner_messages ADD COLUMN read_at TEXT")
+        # 3 Des 2026 (tambahan 6): attachment di pesan chatroom — JSON
+        # array [{stored_name, original_name, mime, size, kind}].
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
+        if "attachments" not in cols:
+            conn.execute("ALTER TABLE chat_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)

@@ -463,6 +463,57 @@ def unlink_project_connection(project_id: int, conn_id: int, account: dict = Cur
     return {"linked": False, "project_id": project_id, "connection_id": conn_id}
 
 
+class ReplaceConnectionIn(BaseModel):
+    new_connection_id: int
+
+
+@router.put("/{project_id}/connections/{conn_id}")
+def replace_project_connection(project_id: int, conn_id: int, body: ReplaceConnectionIn,
+                               account: dict = CurrentAccount):
+    """Ganti koneksi yang tertaut ke project dengan koneksi lain yang
+    platform-nya sama dan sudah 'connected'. Satu transaksi: lepas tautan
+    lama + tautkan yang baru + tulis log penggantian."""
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        # (a) koneksi lama HARUS sedang tertaut ke project ini
+        old = conn.execute(
+            "SELECT pc.connection_id, c.platform FROM project_connections pc "
+            "LEFT JOIN connections c ON c.id = pc.connection_id "
+            "WHERE pc.project_id = ? AND pc.connection_id = ?",
+            (project_id, conn_id)).fetchone()
+        if not old:
+            raise HTTPException(status_code=404, detail="Koneksi tidak tertaut ke project ini")
+        # (b) pengganti harus milik akun ini
+        new = conn.execute(
+            "SELECT id, platform, status FROM connections WHERE id = ? AND account_id = ?",
+            (body.new_connection_id, account["id"])).fetchone()
+        if not new:
+            raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+        # (e) pengganti sama dengan yang lama -> no-op
+        if body.new_connection_id == conn_id:
+            return {"linked": True, "replaced": False,
+                    "old_connection_id": conn_id, "new_connection_id": conn_id}
+        # (c) pengganti harus platform yang sama dengan yang lama
+        if old["platform"] and old["platform"] != new["platform"]:
+            raise HTTPException(status_code=400, detail="Koneksi pengganti harus platform yang sama")
+        # (d) pengganti harus sudah 'connected'
+        if new["status"] != "connected":
+            raise HTTPException(status_code=400, detail="Koneksi pengganti belum connected")
+        conn.execute(
+            "DELETE FROM project_connections WHERE project_id = ? AND connection_id = ?",
+            (project_id, conn_id))
+        conn.execute(
+            "INSERT OR IGNORE INTO project_connections (project_id, connection_id, created_at) "
+            "VALUES (?, ?, ?)",
+            (project_id, body.new_connection_id, now_iso()))
+        conn.execute(
+            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+            (project_id, now_iso(), "info",
+             f"Koneksi #{conn_id} diganti dengan #{body.new_connection_id} untuk project."))
+    return {"linked": True, "replaced": True, "old_connection_id": conn_id,
+            "new_connection_id": body.new_connection_id}
+
+
 @router.post("/{project_id}/leader/working")
 def leader_working(project_id: int, body: dict, account: dict = CurrentAccount):
     """Leader working indicator (live status on the project dashboard)."""

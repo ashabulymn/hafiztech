@@ -27,6 +27,13 @@ class Settings:
     google_client_secret: str = os.environ.get("GOOGLE_CLIENT_SECRET", "")
     app_url: str = os.environ.get("APP_URL", "http://127.0.0.1:8000")
 
+    # Koneksi GitHub via OAuth (3 Des 2026): client dari GitHub OAuth App
+    # milik owner — dibuat di GitHub (Settings > Developer settings >
+    # OAuth Apps), lalu diisi ke Dokploy sebagai env. Sampai terisi,
+    # tombol OAuth GitHub memberi 503 yang jujur.
+    github_client_id: str = os.environ.get("GITHUB_CLIENT_ID", "")
+    github_client_secret: str = os.environ.get("GITHUB_CLIENT_SECRET", "")
+
     # Registration contact shown to unlisted emails (agreed text)
     registration_contact: str = os.environ.get(
         "REGISTRATION_CONTACT", "ashabulymn@gmail.com atau wa.me/6289655455661"
@@ -55,6 +62,10 @@ class Settings:
     @property
     def oauth_configured(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)
+
+    @property
+    def github_oauth_configured(self) -> bool:
+        return bool(self.github_client_id and self.github_client_secret)
 
 
 settings = Settings()

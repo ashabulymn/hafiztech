@@ -7,11 +7,17 @@ import socket
 import urllib.parse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..auth import CurrentAccount
 from ..db import connect, now_iso, row_to_dict
+from ..media_store import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    attachment_path,
+    store_bytes,
+)
 from ..services import (
     active_rules,
     assigned_bibles,
@@ -101,9 +107,47 @@ def get_chatroom(chatroom_id: int, account: dict = CurrentAccount):
         messages = [dict(r) for r in conn.execute(
             "SELECT * FROM chat_messages WHERE chatroom_id = ? ORDER BY id",
             (chatroom_id,)).fetchall()]
+        jobs = [dict(r) for r in conn.execute(
+            "SELECT * FROM media_jobs WHERE chatroom_id = ? "
+            "AND status IN ('pending', 'running') ORDER BY id",
+            (chatroom_id,)).fetchall()]
     room = _chatroom_view(room)
+    for m in messages:
+        try:
+            m["attachments"] = json.loads(m.get("attachments") or "[]")
+        except Exception:
+            m["attachments"] = []
     room["messages"] = messages
+    room["media_jobs"] = jobs
     return room
+
+
+@router.get("/chatrooms/{chatroom_id}/messages/{msg_id}/attachment/{stored_name}")
+def download_attachment(chatroom_id: int, msg_id: int, stored_name: str,
+                        account: dict = CurrentAccount):
+    """Unduh attachment — hanya pemilik chatroom (akun lain -> 404).
+    Media (gambar/video/audio) disajikan inline, file lain sebagai unduhan."""
+    with connect() as conn:
+        _get_chatroom(conn, chatroom_id, account["id"])
+        msg = row_to_dict(conn.execute(
+            "SELECT attachments FROM chat_messages WHERE id = ? AND chatroom_id = ?",
+            (msg_id, chatroom_id)).fetchone())
+    if not msg:
+        raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
+    try:
+        atts = json.loads(msg.get("attachments") or "[]")
+    except Exception:
+        atts = []
+    att = next((a for a in atts if a.get("stored_name") == stored_name), None)
+    if not att:
+        raise HTTPException(status_code=404, detail="Attachment tidak ditemukan")
+    path = attachment_path(stored_name)
+    if not path:
+        raise HTTPException(status_code=404, detail="File attachment tidak ditemukan")
+    disp = "inline" if att.get("kind") in ("image", "video", "audio") else "attachment"
+    return FileResponse(path, media_type=att.get("mime") or "application/octet-stream",
+                        filename=att.get("original_name") or stored_name,
+                        content_disposition_type=disp)
 
 
 @router.post("/chatrooms/{chatroom_id}/pin")
@@ -270,18 +314,47 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
             (model["provider_id"], account_id)).fetchone())
         system = _leader_system_prompt(conn, room)
         history = [dict(r) for r in conn.execute(
-            "SELECT role, body FROM chat_messages WHERE chatroom_id = ? "
+            "SELECT role, body, attachments FROM chat_messages WHERE chatroom_id = ? "
             "ORDER BY id DESC LIMIT 10", (room["id"],)).fetchall()][::-1]
     if not prov or not prov.get("api_key"):
         return None, f"provider '{model.get('provider_name')}' belum punya API key"
+    # Attachment: leader hanya menerima METADATA file (nama, jenis, ukuran)
+    # — TIDAK dikirim sebagai image_url, karena sistem tidak punya penanda
+    # model mana yang mendukung vision; mengklaim bisa melihat gambar
+    # tanpa bukti berarti berbohong. Bila owner bertanya isi gambar/file,
+    # leader menjawab jujur hanya dari info file-nya.
+    latest_atts = []
+    for h in reversed(history):
+        if h["role"] == "user":
+            try:
+                latest_atts = json.loads(h.get("attachments") or "[]")
+            except Exception:
+                latest_atts = []
+            break
+    if latest_atts:
+        system += ("\n\nLAMPIRAN PESAN TERAKHIR OWNER — kamu hanya menerima info "
+                   "file ini, kamu TIDAK bisa melihat isi gambar/file-nya:\n" +
+                   "\n".join(f"- {a.get('original_name')} ({a.get('kind')}, "
+                             f"{a.get('size')} byte)" for a in latest_atts) +
+                   "\nBila owner bertanya isi gambar/file, katakan jujur kamu "
+                   "hanya melihat info file-nya — jangan mengarang isinya.")
     base_url = (prov.get("base_url") or model.get("base_url") or "").rstrip("/")
     messages = [{"role": "system", "content": system}]
     for h in history:
         # Hygiene history: potong tiap body jadi maks 600 karakter supaya
         # pesan loop yang sudah tersimpan di DB tidak mendominasi prompt
         # balasan berikutnya (loop itu menular lewat history).
+        content = (h["body"] or "")[:600]
+        try:
+            atts = json.loads(h.get("attachments") or "[]")
+        except Exception:
+            atts = []
+        if atts:
+            content += "\n[lampiran: " + "; ".join(
+                f"{a.get('original_name')} ({a.get('kind')}, {a.get('size')} byte)"
+                for a in atts) + "]"
         messages.append({"role": "assistant" if h["role"] == "assistant" else "user",
-                         "content": (h["body"] or "")[:600]})
+                         "content": content})
     payload = {"model": model["model"], "messages": messages, "temperature": 0.7,
                "max_tokens": 800, "frequency_penalty": 0.6, "presence_penalty": 0.3}
     headers = {"Authorization": f"Bearer {prov['api_key']}"}
@@ -309,11 +382,86 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
         return None, f"gagal menghubungi provider: {str(e)[:120]}"
 
 
-def _assistant_reply(conn, chatroom_id: int, body: str):
-    conn.execute(
-        "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at) "
-        "VALUES (?, ?, 'assistant', ?, ?)",
-        (chatroom_id, None, body, now_iso()))
+def _assistant_reply(conn, chatroom_id: int, body: str, attachments: list | None = None):
+    cur = conn.execute(
+        "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at, attachments) "
+        "VALUES (?, ?, 'assistant', ?, ?, ?)",
+        (chatroom_id, None, body, now_iso(), json.dumps(attachments or [])))
+    return cur.lastrowid
+
+
+def _generate_image(account_id: int, prompt: str):
+    """Generate gambar lewat model image router (OpenAI-compatible
+    POST {base_url}/images/generations; tangani respons URL maupun base64,
+    unduh byte-nya di server, simpan sebagai attachment).
+    Kembalikan (attachments, note): attachments None bila gagal."""
+    picked = router_pick(account_id, "image")
+    model = picked.get("model")
+    if not model:
+        return None, "belum ada model gambar yang terdaftar di Provider"
+    if model.get("provider_type") not in OPENAI_COMPATIBLE_TYPES:
+        return None, (f"provider '{model.get('provider_name')}' bertipe "
+                      f"{model.get('provider_type')} — belum didukung untuk gambar")
+    with connect() as conn:
+        prov = row_to_dict(conn.execute(
+            "SELECT api_key, base_url FROM providers WHERE id = ? AND account_id = ?",
+            (model["provider_id"], account_id)).fetchone())
+    if not prov or not prov.get("api_key"):
+        return None, f"provider '{model.get('provider_name')}' belum punya API key"
+    base_url = (prov.get("base_url") or model.get("base_url") or "").rstrip("/")
+    try:
+        resp = httpx.post(base_url + "/images/generations",
+                          headers={"Authorization": f"Bearer {prov['api_key']}"},
+                          json={"model": model["model"], "prompt": prompt, "n": 1},
+                          timeout=120)
+        if resp.status_code != 200:
+            return None, f"provider menjawab HTTP {resp.status_code}"
+        data = (resp.json().get("data") or [{}])[0]
+        raw = None
+        ext = ".png"
+        if data.get("b64_json"):
+            import base64
+            raw = base64.b64decode(data["b64_json"])
+        elif data.get("url"):
+            dl = httpx.get(data["url"], timeout=120)
+            dl.raise_for_status()
+            raw = dl.content
+            low = data["url"].split("?")[0].lower()
+            ext = ".jpg" if low.endswith((".jpg", ".jpeg")) else \
+                ".webp" if low.endswith(".webp") else ".png"
+        if not raw:
+            return None, "provider mengembalikan gambar kosong"
+        return [store_bytes(raw, f"generated-image{ext}")], None
+    except Exception as e:
+        return None, f"gagal menghubungi provider: {str(e)[:120]}"
+
+
+def _start_video_job(account_id: int, chatroom_id: int, prompt: str):
+    """Buat media_jobs video (ASYNC — poller latar yang mengerjakannya).
+    Kembalikan (job, note): job None bila tidak bisa dibuat (job TIDAK
+    dibuat bila tidak ada model video)."""
+    picked = router_pick(account_id, "video")
+    model = picked.get("model")
+    if not model:
+        return None, "belum ada model video yang terdaftar di Provider"
+    if model.get("provider_type") not in OPENAI_COMPATIBLE_TYPES:
+        return None, (f"provider '{model.get('provider_name')}' bertipe "
+                      f"{model.get('provider_type')} — belum didukung untuk video")
+    with connect() as conn:
+        prov = row_to_dict(conn.execute(
+            "SELECT api_key FROM providers WHERE id = ? AND account_id = ?",
+            (model["provider_id"], account_id)).fetchone())
+    if not prov or not prov.get("api_key"):
+        return None, f"provider '{model.get('provider_name')}' belum punya API key"
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO media_jobs (chatroom_id, account_id, kind, prompt, status, "
+            "provider_id, model, created_at, updated_at) VALUES (?, ?, 'video', ?, "
+            "'pending', ?, ?, ?, ?)",
+            (chatroom_id, account_id, prompt, model["provider_id"], model["model"],
+             now_iso(), now_iso()))
+        job = {"id": cur.lastrowid}
+    return job, None
 
 
 class MessageIn(BaseModel):
@@ -321,24 +469,51 @@ class MessageIn(BaseModel):
 
 
 @router.post("/chatrooms/{chatroom_id}/messages")
-def send_chat_message(chatroom_id: int, body: MessageIn, account: dict = CurrentAccount):
-    """Send a chat message. The chatroom works like Muse: it executes,
-    interacts, and generates media/files — with approval for risky actions
-    unless the account said 'semua accept dan otomatis'.
+async def send_chat_message(chatroom_id: int, request: Request,
+                            account: dict = CurrentAccount):
+    """Send a chat message. Terima JSON text-only (jalur lama, tetap jalan)
+    atau multipart/form-data: field teks (opsional) + 1-5 file per pesan,
+    maks 20 MB per file (lihat media_store). Pesan boleh file-saja (teks
+    kosong bila ada file). File adalah DATA — tidak pernah dieksekusi.
 
     Each DB step uses its own short connection: helpers like
     create_project_record open their own connections, so nothing here may
     call them from inside an open transaction.
     """
-    text = body.body.strip()
-    if not text:
+    content_type = request.headers.get("content-type", "")
+    text = ""
+    attachments = []
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        raw_body = form.get("body")
+        text = raw_body.strip() if isinstance(raw_body, str) else ""
+        files = form.getlist("files")
+        if len(files) > MAX_ATTACHMENTS_PER_MESSAGE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Maks {MAX_ATTACHMENTS_PER_MESSAGE} file per pesan.")
+        for up in files:
+            if not getattr(up, "filename", None):
+                continue
+            data = await up.read()
+            try:
+                attachments.append(store_bytes(data, up.filename))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+    else:
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Pesan kosong")
+        text = ((payload or {}).get("body") or "").strip()
+    if not text and not attachments:
         raise HTTPException(status_code=400, detail="Pesan kosong")
     with connect() as conn:
         room = _get_chatroom(conn, chatroom_id, account["id"])
         conn.execute(
-            "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at) "
-            "VALUES (?, ?, 'user', ?, ?)",
-            (chatroom_id, account["id"], text, now_iso()))
+            "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at, attachments) "
+            "VALUES (?, ?, 'user', ?, ?, ?)",
+            (chatroom_id, account["id"], text, now_iso(), json.dumps(attachments)))
         # Jawaban owner menghapus badge lama: semua pesan assistant yang
         # masih unread di room ini ditandai read — SEBELUM balasan leader
         # dibuat (balasan baru itu sendiri tetap unread, read_at NULL).
@@ -350,9 +525,13 @@ def send_chat_message(chatroom_id: int, body: MessageIn, account: dict = Current
     room = dict(room)
 
     def reply_with(reply: str, **extra):
+        atts = extra.pop("attachments", None)
         with connect() as conn:
-            _assistant_reply(conn, chatroom_id, reply)
-        return {"reply": reply, **extra}
+            mid = _assistant_reply(conn, chatroom_id, reply, atts)
+        out = {"reply": reply, "message_id": mid, **extra}
+        if atts:
+            out["attachments"] = atts
+        return out
 
     # Keyword: auto-accept everything from now on.
     if AUTO_ACCEPT_KEYWORD in text.lower():
@@ -447,16 +626,44 @@ def send_chat_message(chatroom_id: int, body: MessageIn, account: dict = Current
             "Atau ucapkan 'semua accept dan otomatis' untuk melewati persetujuan ke depannya.",
             approval=approval)
 
+    # Chatroom project: jawaban owner disimpan sebagai project memory —
+    # SEBELUM balasan apa pun (termasuk media), supaya permintaan gambar/
+    # video juga tercatat.
+    if room.get("project_id") and text:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO project_memory (project_id, content, kind, created_at) VALUES (?, ?, 'fact', ?)",
+                (room["project_id"], text, now_iso()))
+
+    # Media: gambar / video yang diminta owner — generate lewat model
+    # image/video yang terdaftar di router (bukan lewat chat model).
+    # Dicek SETELAH jalur keyword/approval di atas, supaya "hapus gambar"
+    # tetap memicu approval dan "buatkan project" tetap membuat project.
+    image_m = re.search(
+        r"(buat(?:kan)?|generate|gambarkan|lukis(?:kan)?|desain(?:kan)?)\s+"
+        r"(?:sebuah\s+)?(gambar|foto|ilustrasi|poster|logo)\b", lowered)
+    video_m = re.search(
+        r"(buat(?:kan)?|generate)\s+(?:sebuah\s+)?(video|klip|film|animasi)\b", lowered)
+    if image_m or video_m:
+        if image_m:
+            atts, note = _generate_image(account["id"], text)
+            if atts is None:
+                return reply_with(f"Belum bisa membuat gambar: {note}.")
+            return reply_with(f"Gambar selesai — {text[:120]}",
+                              attachments=atts, media="image")
+        job, note = _start_video_job(account["id"], chatroom_id, text)
+        if job is None:
+            return reply_with(f"Belum bisa membuat video: {note}.")
+        return reply_with(
+            "Video sedang dibuat — nanti ana kirim di sini bila selesai.",
+            media="video", media_job_id=job["id"])
+
     # Project chatroom: store the owner's answers as project memory,
     # then let the configured chat model actually answer (2 Des 2026:
     # sebelumnya semua pesan dijawab kalimat baku "Dicatat ke memory
     # project" tanpa pernah memanggil model — itu sebabnya chat selalu
     # terlihat sama).
     if room.get("project_id"):
-        with connect() as conn:
-            conn.execute(
-                "INSERT INTO project_memory (project_id, content, kind, created_at) VALUES (?, ?, 'fact', ?)",
-                (room["project_id"], text, now_iso()))
         reply_text, note = _leader_model_reply(account["id"], room, text)
         if reply_text:
             return reply_with(reply_text, model_reply=True)

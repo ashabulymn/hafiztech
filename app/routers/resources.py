@@ -28,13 +28,29 @@ PLATFORM_URLS = {
 
 # Metode koneksi yang BENAR-BENAR terverifikasi per platform (3 Des 2026)
 # — SATU-SATUNYA sumber kebenaran untuk UI modal +Add New Connection dan
-# untuk penolakan POST /api/connections. Platform lain: [] — TIDAK ADA
-# probe verifikasi yang bekerja untuk mereka saat ini, jadi tidak ada
-# metode yang ditawarkan (bukan disembunyikan: UI menampilkan catatan
-# jujur). Metode 'browser' tidak lagi ditawarkan di UI mana pun.
+# untuk penolakan POST /api/connections. Setiap metode di sini WAJIB punya
+# cabang nyata di _verify_connection (bukan stub): kredensial valid ->
+# 'connected', tidak valid -> 'error'/tetap 'unverified' + pesan jujur.
+# Metode 'browser' tidak lagi ditawarkan di UI mana pun. OAuth hanya
+# untuk platform Google (client Google yang sama) + GitHub (client GitHub
+# sendiri). API Shopee TIDAK ditawarkan: Shopee Open API butuh
+# partner_id + partner_key + shop_id + access_token + signature HMAC —
+# satu field kunci tidak mungkin lolos verifikasi, jadi menawarkannya
+# berarti berbohong; cookie Shopee pun tidak punya penanda login yang
+# andal di HTML-nya (lihat _verify_connection).
 PLATFORM_METHODS = {
     "youtube": ["cookie", "oauth", "api"],
-    "github": ["api"],
+    "gdrive": ["cookie", "oauth", "api"],
+    "calendar": ["cookie", "oauth", "api"],
+    "email": ["cookie", "oauth", "api"],  # 'api' di sini = App Password SMTP Gmail
+    "github": ["cookie", "oauth", "api"],
+    "fb": ["cookie", "api"],
+    "ig": ["cookie", "api"],
+    "x": ["cookie", "api"],
+    "pinterest": ["cookie", "api"],
+    "thread": ["cookie", "api"],
+    "tiktok": ["cookie", "api"],
+    "shopee": ["cookie"],
 }
 
 
@@ -140,6 +156,179 @@ def add_connection(body: ConnectionIn, account: dict = CurrentAccount):
 YOUTUBE_PROBE_VIDEO_ID = "dQw4w9WgXcQ"  # video publik — hanya untuk cek validitas API key
 
 
+GOOGLE_API_BASES = {
+    "gdrive": "https://www.googleapis.com/drive/v3",
+    "calendar": "https://www.googleapis.com/calendar/v3",
+    "email": "https://gmail.googleapis.com/gmail/v1",
+}
+GOOGLE_LABELS = {"youtube": "YouTube", "gdrive": "Drive",
+                 "calendar": "Kalender", "email": "Gmail"}
+GOOGLE_PROFILE_PATHS = {"gdrive": "/about", "calendar": "/users/me/calendarList",
+                        "email": "/users/me/profile"}
+GOOGLE_PROFILE_PARAMS = {"gdrive": {"fields": "user"}, "calendar": {}, "email": {}}
+GOOGLE_KEY_PROBE_PATHS = {"gdrive": "/files", "calendar": "/users/me/calendarList"}
+GOOGLE_KEY_PROBE_PARAMS = {"gdrive": {"pageSize": 1}, "calendar": {}}
+GOOGLE_COOKIE_URLS = {"gdrive": "https://drive.google.com/",
+                      "calendar": "https://calendar.google.com/",
+                      "email": "https://mail.google.com/"}
+
+SOCIAL_LABELS = {"fb": "Facebook", "ig": "Instagram", "x": "X",
+                 "pinterest": "Pinterest", "thread": "Threads",
+                 "tiktok": "TikTok", "shopee": "Shopee"}
+SOCIAL_API = {
+    # (url, params, jalur nama di JSON respons)
+    "fb": ("https://graph.facebook.com/me", {"fields": "id,name"}, ("name",)),
+    "ig": ("https://graph.instagram.com/me", {"fields": "id,username"}, ("username",)),
+    "x": ("https://api.twitter.com/2/users/me", {}, ("data", "username")),
+    "pinterest": ("https://api.pinterest.com/v5/user_account", {}, ("username",)),
+    "thread": ("https://graph.threads.net/v1.0/me", {"fields": "id,username"}, ("username",)),
+    "tiktok": ("https://open.tiktokapis.com/v2/user/info/",
+               {"fields": "open_id,display_name"}, ("data", "user", "display_name")),
+}
+SOCIAL_COOKIE_URLS = {
+    "fb": "https://www.facebook.com/", "ig": "https://www.instagram.com/",
+    "x": "https://x.com/", "pinterest": "https://www.pinterest.com/",
+    "thread": "https://www.threads.net/", "shopee": "https://shopee.co.id/",
+    "tiktok": "https://www.tiktok.com/",
+}
+_COOKIE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+
+def _google_profile_name(platform: str, data: dict) -> str:
+    """Nama akun dari respons profil Google per platform."""
+    if platform == "gdrive":
+        user = data.get("user") or {}
+        return user.get("displayName") or user.get("emailAddress") or ""
+    if platform == "calendar":
+        items = data.get("items") or []
+        primary = next((i for i in items if i.get("primary")),
+                       items[0] if items else None)
+        return (primary or {}).get("summary") or (primary or {}).get("id") \
+            or f"{len(items)} kalender"
+    if platform == "email":
+        return data.get("emailAddress") or ""
+    return ""
+
+
+def _verify_smtp_gmail(row: dict):
+    """Probe 'api' untuk email: login SMTP Gmail dengan app password.
+    Password TIDAK PERNAH masuk ke pesan/log."""
+    import smtplib
+    addr = (row.get("account_name") or "").strip()
+    if not addr.lower().endswith("@gmail.com"):
+        return False, "SMTP hanya mendukung Gmail untuk saat ini.", False
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
+            server.starttls()
+            server.login(addr, row["api_key"])
+        return True, "Login SMTP Gmail berhasil.", False
+    except smtplib.SMTPAuthenticationError:
+        return False, "Gmail menolak app password (periksa kembali).", True
+    except Exception as e:
+        return False, f"Gagal menghubungi SMTP Gmail: {e}", False
+
+
+def _verify_google_cookie(platform: str, cookie: str):
+    """Probe cookie layanan Google. Pengguna logout DIARAHKAN ke
+    accounts.google.com (diverifikasi 3 Des 2026 dari curl) — itu penanda
+    logout yang andal. Tidak ada penanda login positif yang bisa dipin
+    dari HTML, jadi cookie yang tidak mengarah ke halaman login dilaporkan
+    JUJUR sebagai tidak bisa dipastikan, bukan ditebak valid."""
+    resp = httpx.get(GOOGLE_COOKIE_URLS[platform],
+                     headers={"Cookie": cookie, "User-Agent": _COOKIE_UA},
+                     timeout=20, follow_redirects=True)
+    if "accounts.google.com" in str(getattr(resp, "url", "")):
+        return False, "Cookie tidak valid / sudah logout — tempel cookie baru.", True
+    return False, (f"Tidak bisa memastikan status login dari jawaban "
+                    f"{GOOGLE_LABELS[platform]}."), False
+
+
+def _verify_github_cookie(cookie: str):
+    """Probe cookie GitHub. Halaman utama memuat
+    <meta name="user-login" content="..."> — content KOSONG = logout
+    (diverifikasi 3 Des 2026 dari HTML logged-out), berisi nama = login."""
+    resp = httpx.get("https://github.com/",
+                     headers={"Cookie": cookie, "User-Agent": _COOKIE_UA},
+                     timeout=20, follow_redirects=True)
+    html = resp.text or ""
+    m = re.search(r'name="user-login" content="([^"]*)"', html)
+    if m:
+        if m.group(1):
+            return True, f"Cookie GitHub valid — login terdeteksi (akun {m.group(1)}).", False
+        return False, "Cookie tidak valid / sudah logout — tempel cookie baru.", True
+    return False, "Tidak bisa memastikan status login dari jawaban GitHub.", False
+
+
+def _verify_social_api(platform: str, api_key: str):
+    """Probe 'api' platform sosial: GET endpoint /me user platform itu
+    dengan token. Token ditolak (400/401/403) -> auth_failed."""
+    url, params, name_path = SOCIAL_API[platform]
+    resp = httpx.get(url, params=params,
+                     headers={"Authorization": f"Bearer {api_key}"}, timeout=20)
+    if resp.status_code in (400, 401, 403):
+        extra = ""
+        if platform == "x" and resp.status_code == 403:
+            extra = " — token aplikasi tidak cukup, butuh token pengguna OAuth 2.0."
+        return False, (f"{SOCIAL_LABELS[platform]} menolak token "
+                       f"(HTTP {resp.status_code}).{extra}"), True
+    resp.raise_for_status()
+    data = resp.json()
+    if platform == "tiktok":
+        err = data.get("error") or {}
+        if err:
+            return False, (f"TikTok menolak token "
+                           f"({err.get('message') or err.get('code') or 'token tidak valid'})."), True
+    name = data
+    for key in name_path:
+        name = (name or {}).get(key) if isinstance(name, dict) else None
+    return True, f"Token {SOCIAL_LABELS[platform]} valid (akun {name or ''}).", False
+
+
+def _verify_social_cookie(platform: str, cookie: str):
+    """Probe cookie platform sosial — verified HANYA bila ada penanda login
+    NYATA dari struktur halaman itu (diriset 3 Des 2026 dari HTML
+    logged-out masing-masing):
+    - fb/ig/thread (infra Meta): CurrentUserInitialData USER_ID "0" =
+      logout; USER_ID angka lain = login.
+    - x: link onboarding login = logout; pbs.twimg.com/profile_images
+      (avatar pengguna) = login.
+    - pinterest: "is_authenticated":true/false di data awal halaman.
+    - shopee/tiktok: TIDAK ADA penanda andal (Shopee tidak punya flag
+      isLogin; TikTok hanya config A/B tanpa flag viewer) — probe tetap
+      memanggil halaman nyata, tapi hasilnya SELALU "tidak bisa
+      memastikan", bukan tebak-tebakan."""
+    label = SOCIAL_LABELS[platform]
+    if platform in ("shopee", "tiktok"):
+        httpx.get(SOCIAL_COOKIE_URLS[platform],
+                  headers={"Cookie": cookie, "User-Agent": _COOKIE_UA},
+                  timeout=20, follow_redirects=True)
+        return False, f"Tidak bisa memastikan status login dari jawaban {label}.", False
+    resp = httpx.get(SOCIAL_COOKIE_URLS[platform],
+                     headers={"Cookie": cookie, "User-Agent": _COOKIE_UA},
+                     timeout=20, follow_redirects=True)
+    html = resp.text or ""
+    if platform in ("fb", "ig", "thread"):
+        if '"USER_ID":"0"' in html:
+            return False, "Cookie tidak valid / sudah logout — tempel cookie baru.", True
+        if re.search(r'"USER_ID":"[1-9][0-9]*"', html):
+            return True, f"Cookie {label} valid — login terdeteksi.", False
+        return False, f"Tidak bisa memastikan status login dari jawaban {label}.", False
+    if platform == "x":
+        if "/i/jf/onboarding/web?mode=login" in html:
+            return False, "Cookie tidak valid / sudah logout — tempel cookie baru.", True
+        if "pbs.twimg.com/profile_images" in html:
+            return True, f"Cookie {label} valid — login terdeteksi.", False
+        return False, f"Tidak bisa memastikan status login dari jawaban {label}.", False
+    if platform == "pinterest":
+        if '"is_authenticated":true' in html:
+            return True, f"Cookie {label} valid — login terdeteksi.", False
+        if '"is_authenticated":false' in html:
+            return False, "Cookie tidak valid / sudah logout — tempel cookie baru.", True
+        return False, f"Tidak bisa memastikan status login dari jawaban {label}.", False
+    return False, f"Tidak bisa memastikan status login dari jawaban {label}.", False
+
+
 def _verify_connection(row: dict):
     """Uji nyata apakah koneksi bisa dipakai.
     Kembalikan (ok, detail, auth_failed). Platform tanpa probe otomatis
@@ -188,6 +377,61 @@ def _verify_connection(row: dict):
             if "consent.youtube.com" in str(getattr(resp, "url", "")):
                 return False, "YouTube meminta halaman persetujuan — coba lagi nanti.", False
             return False, "Tidak bisa memastikan status login dari jawaban YouTube.", False
+        # Google OAuth (gdrive/calendar/email): probe profil dengan Bearer
+        # access token — pola yang sama seperti _youtube_get (refresh
+        # otomatis bila token tinggal <5 menit).
+        if platform in ("gdrive", "calendar", "email") and method == "oauth":
+            data = _google_api_get(row, GOOGLE_API_BASES[platform],
+                                   GOOGLE_PROFILE_PATHS[platform],
+                                   GOOGLE_PROFILE_PARAMS[platform])
+            name = _google_profile_name(platform, data)
+            return True, f"{GOOGLE_LABELS[platform]} terjangkau ({name}).", False
+        # GitHub OAuth: probe /user dengan access token (sama seperti api).
+        if platform == "github" and method == "oauth" and row.get("access_token"):
+            resp = httpx.get("https://api.github.com/user",
+                             headers={"Authorization": f"Bearer {row['access_token']}",
+                                      "Accept": "application/vnd.github+json"},
+                             timeout=20)
+            if resp.status_code in (401, 403):
+                return False, f"GitHub menolak token (HTTP {resp.status_code}).", True
+            resp.raise_for_status()
+            login = resp.json().get("login") or ""
+            return True, f"Token GitHub (OAuth) valid (akun {login}).", False
+        # Google API key (gdrive/calendar): probe dengan ?key= — key hanya
+        # melihat data publik, dan detailnya berkata jujur soal itu.
+        if platform in ("gdrive", "calendar") and method == "api" and row.get("api_key"):
+            resp = httpx.get(GOOGLE_API_BASES[platform] + GOOGLE_KEY_PROBE_PATHS[platform],
+                             params={"key": row["api_key"],
+                                     **GOOGLE_KEY_PROBE_PARAMS[platform]},
+                             timeout=20)
+            if resp.status_code in (400, 401, 403):
+                return False, (f"{GOOGLE_LABELS[platform]} API menolak key "
+                               f"(HTTP {resp.status_code}) — key hanya melihat data publik, "
+                               f"bukan file akun."), True
+            resp.raise_for_status()
+            return True, (f"API key {GOOGLE_LABELS[platform]} valid — "
+                          f"key hanya melihat data publik."), False
+        # Email 'api' = App Password SMTP Gmail (Gmail API tidak menerima
+        # API key untuk mailbox — users.getProfile wajib OAuth).
+        if platform == "email" and method == "api" and row.get("api_key"):
+            return _verify_smtp_gmail(row)
+        # Cookie layanan Google (gdrive/calendar/email).
+        if platform in ("gdrive", "calendar", "email") and method == "cookie" and row.get("cookie"):
+            return _verify_google_cookie(platform, row["cookie"])
+        # Cookie GitHub.
+        if platform == "github" and method == "cookie" and row.get("cookie"):
+            return _verify_github_cookie(row["cookie"])
+        # API token platform sosial (fb/ig/x/pinterest/thread/tiktok).
+        if platform in SOCIAL_API and method == "api" and row.get("api_key"):
+            return _verify_social_api(platform, row["api_key"])
+        # Cookie platform sosial (fb/ig/x/pinterest/thread/shopee/tiktok).
+        if platform in SOCIAL_COOKIE_URLS and method == "cookie" and row.get("cookie"):
+            return _verify_social_cookie(platform, row["cookie"])
+    except HTTPException as e:
+        # _google_api_get / _youtube_get melempar HTTPException dengan
+        # detail "… menjawab HTTP 401/403" — token yang ditolak = auth_failed.
+        detail = str(e.detail)
+        return False, detail, ("HTTP 401" in detail or "HTTP 403" in detail)
     except httpx.HTTPStatusError as e:
         return False, f"Platform menjawab HTTP {e.response.status_code}.", \
             e.response.status_code in (401, 403)
@@ -252,11 +496,22 @@ def delete_connection(conn_id: int, confirm: bool = False, account: dict = Curre
             (conn_id, account["id"])).fetchone())
         if not row:
             raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
-        # Koneksi OAuth: cabut token di Google (best-effort, kegagalan diabaikan).
-        if row.get("auth_method") == "oauth" and row.get("refresh_token"):
+        # Koneksi OAuth: cabut token di provider (best-effort, kegagalan
+        # diabaikan). GitHub: DELETE /applications/{client_id}/token
+        # (Basic auth client_id:client_secret); Google: revoke endpoint.
+        if row.get("auth_method") == "oauth":
             try:
-                httpx.post("https://oauth2.googleapis.com/revoke",
-                           data={"token": row["refresh_token"]}, timeout=10)
+                if row.get("platform") == "github" and row.get("access_token") \
+                        and settings.github_oauth_configured:
+                    httpx.request(
+                        "DELETE",
+                        "https://api.github.com/applications/"
+                        f"{settings.github_client_id}/token",
+                        auth=(settings.github_client_id, settings.github_client_secret),
+                        json={"access_token": row["access_token"]}, timeout=10)
+                elif row.get("refresh_token"):
+                    httpx.post("https://oauth2.googleapis.com/revoke",
+                               data={"token": row["refresh_token"]}, timeout=10)
             except Exception:
                 pass
         conn.execute("DELETE FROM connections WHERE id = ?", (conn_id,))
@@ -311,12 +566,18 @@ def _youtube_oauth_conn(row: dict) -> dict:
     return row
 
 
-def _youtube_refresh_tokens(row: dict) -> dict:
-    """Tukar refresh_token -> access_token baru; simpan ke DB."""
+def _google_refresh_tokens(row: dict) -> dict:
+    """Tukar refresh_token -> access_token baru; simpan ke DB. Dipakai
+    semua koneksi OAuth Google (youtube/gdrive/calendar/email)."""
+    platform = row.get("platform") or "youtube"
     if not row.get("refresh_token"):
-        raise HTTPException(
-            status_code=400,
-            detail="Koneksi YouTube ini tidak punya refresh token — hubungkan ulang lewat tombol Hubungkan YouTube.")
+        if platform == "youtube":
+            detail = ("Koneksi YouTube ini tidak punya refresh token — hubungkan ulang "
+                      "lewat tombol Hubungkan YouTube.")
+        else:
+            detail = (f"Koneksi {GOOGLE_LABELS.get(platform, platform)} ini tidak punya "
+                      f"refresh token — hubungkan ulang lewat OAuth.")
+        raise HTTPException(status_code=400, detail=detail)
     try:
         resp = httpx.post(YOUTUBE_TOKEN_URL, data={
             "client_id": settings.google_client_id,
@@ -327,7 +588,9 @@ def _youtube_refresh_tokens(row: dict) -> dict:
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Refresh token YouTube gagal: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Refresh token {GOOGLE_LABELS.get(platform, platform)} gagal: {e}")
     access = data.get("access_token")
     if not access:
         raise HTTPException(status_code=400, detail="Google tidak mengembalikan access token baru.")
@@ -338,7 +601,11 @@ def _youtube_refresh_tokens(row: dict) -> dict:
     return {**row, "access_token": access, "expires_at": expires_at}
 
 
-def _youtube_valid_row(row: dict) -> dict:
+# Nama lama tetap bisa diimpor (owner.py + services.py mengimpornya).
+_youtube_refresh_tokens = _google_refresh_tokens
+
+
+def _google_valid_row(row: dict) -> dict:
     """Access token masih berlaku? Bila tinggal <5 menit, refresh dulu."""
     exp = row.get("expires_at")
     try:
@@ -346,8 +613,11 @@ def _youtube_valid_row(row: dict) -> dict:
     except Exception:
         left = 0
     if left < 300:
-        return _youtube_refresh_tokens(row)
+        return _google_refresh_tokens(row)
     return row
+
+
+_youtube_valid_row = _google_valid_row
 
 
 def _youtube_get(row: dict, path: str, params: dict) -> dict:
@@ -363,6 +633,23 @@ def _youtube_get(row: dict, path: str, params: dict) -> dict:
         raise HTTPException(status_code=400, detail=f"YouTube API menjawab HTTP {e.response.status_code}")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Gagal menghubungi YouTube API: {e}")
+
+
+def _google_api_get(row: dict, base_url: str, path: str, params: dict) -> dict:
+    """GET ke Google API apa pun dengan token yang masih berlaku
+    (pola _youtube_get, digeneralisasi untuk Drive/Calendar/Gmail)."""
+    row = _google_valid_row(row)
+    label = GOOGLE_LABELS.get(row.get("platform"), "Google")
+    try:
+        resp = httpx.get(base_url + path, params=params,
+                         headers={"Authorization": f"Bearer {row['access_token']}"},
+                         timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=400, detail=f"{label} API menjawab HTTP {e.response.status_code}")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Gagal menghubungi {label} API: {e}")
 
 
 def _youtube_get_key(api_key: str, path: str, params: dict) -> dict:
@@ -519,6 +806,272 @@ def youtube_oauth_callback(code: str = None, state: str = None, error: str = Non
                 (st["account_id"], channel_title, expires_at, now_iso(), access, refresh,
                  channel_id, channel_title, YOUTUBE_SCOPES))
     return RedirectResponse(base + "/?youtube=connected", status_code=302)
+
+
+# ---------------------------------------------------------------- Google OAuth (generik)
+# Alur YouTube lama (endpoint /youtube/oauth/* di atas) DIPERTAHANKAN
+# apa adanya — koneksi YouTube live id 5 + refresh-nya tidak disentuh.
+# Alur generik ini melayani gdrive/calendar/email (dan youtube bila
+# dipanggil dengan platform=youtube). Redirect URI generik
+# /api/connections/google/oauth/callback HARUS didaftarkan di Google
+# Cloud Console pada client "hafiztech" (LANGKAH PARENT — sampai
+# terdaftar Google menolak dengan redirect_uri_mismatch).
+GOOGLE_SCOPES = {
+    "youtube": YOUTUBE_SCOPES,
+    "gdrive": ("openid email profile "
+               "https://www.googleapis.com/auth/drive.readonly"),
+    "calendar": ("openid email profile "
+                 "https://www.googleapis.com/auth/calendar.readonly"),
+    "email": ("openid email profile "
+              "https://www.googleapis.com/auth/gmail.readonly"),
+}
+
+
+def _google_redirect_uri() -> str:
+    return settings.app_url.rstrip("/") + "/api/connections/google/oauth/callback"
+
+
+@router.get("/connections/google/oauth/start")
+def google_oauth_start(platform: str = "youtube", account: dict = CurrentAccount):
+    """Langkah 1 (generik): URL persetujuan Google untuk platform Google
+    apa pun (youtube/gdrive/calendar/email)."""
+    if platform not in GOOGLE_SCOPES:
+        raise HTTPException(status_code=400, detail="Platform Google tidak dikenal")
+    if not settings.oauth_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Google OAuth belum dikonfigurasi — atur GOOGLE_CLIENT_ID dan GOOGLE_CLIENT_SECRET di server.")
+    state = secrets.token_urlsafe(32)
+    with connect() as conn:
+        conn.execute("DELETE FROM oauth_states WHERE account_id = ? AND platform = ?",
+                     (account["id"], platform))
+        conn.execute(
+            "INSERT INTO oauth_states (state, account_id, platform, created_at) VALUES (?, ?, ?, ?)",
+            (state, account["id"], platform, now_iso()))
+    params = {
+        "client_id": settings.google_client_id,
+        "redirect_uri": _google_redirect_uri(),
+        "response_type": "code",
+        "scope": GOOGLE_SCOPES[platform],
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+    }
+    return {"auth_url": "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)}
+
+
+def _google_oauth_profile(platform: str, access: str) -> tuple[str, str]:
+    """Ambil profil sesuai platform -> (external_id, external_name)."""
+    if platform == "youtube":
+        ch = httpx.get(YOUTUBE_API_BASE + "/channels",
+                       params={"part": "snippet", "mine": "true"},
+                       headers={"Authorization": f"Bearer {access}"}, timeout=20)
+        ch.raise_for_status()
+        items = ch.json().get("items") or []
+        if not items:
+            raise ValueError("channel_tidak_ditemukan")
+        channel = items[0]
+        return channel["id"], (channel.get("snippet") or {}).get("title") or channel["id"]
+    # Token baru saja didapat — jangan refresh: beri expires_at 1 jam ke depan.
+    row = {"platform": platform, "access_token": access,
+           "expires_at": (utcnow() + timedelta(hours=1)).isoformat()}
+    data = _google_api_get(row, GOOGLE_API_BASES[platform],
+                           GOOGLE_PROFILE_PATHS[platform],
+                           GOOGLE_PROFILE_PARAMS[platform])
+    if platform == "gdrive":
+        user = data.get("user") or {}
+        email = user.get("emailAddress") or ""
+        return email, user.get("displayName") or email
+    if platform == "calendar":
+        items = data.get("items") or []
+        primary = next((i for i in items if i.get("primary")),
+                       items[0] if items else None)
+        if not primary:
+            raise ValueError("calendar_tidak_ditemukan")
+        return primary.get("id") or "", primary.get("summary") or primary.get("id") or ""
+    email = data.get("emailAddress") or ""
+    if not email:
+        raise ValueError("email_tidak_ditemukan")
+    return email, email
+
+
+@router.get("/connections/google/oauth/callback")
+def google_oauth_callback(code: str = None, state: str = None, error: str = None):
+    """Langkah 2 (generik, tanpa auth — Google yang me-redirect browser):
+    tukar code -> token, ambil profil platform, simpan koneksi."""
+    base = settings.app_url.rstrip("/")
+
+    def fail(reason: str, platform: str = ""):
+        loc = base + "/?connection=error&reason=" + urllib.parse.quote(reason)
+        if platform:
+            loc += "&platform=" + urllib.parse.quote(platform)
+        return RedirectResponse(loc, status_code=302)
+
+    if error:
+        return fail("akses_ditolak")
+    if not code or not state:
+        return fail("parameter_tidak_lengkap")
+    with connect() as conn:
+        st = row_to_dict(conn.execute(
+            "SELECT * FROM oauth_states WHERE state = ?", (state,)).fetchone())
+        if not st:
+            return fail("state_tidak_valid")
+        conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+    platform = st.get("platform") or "youtube"
+    if platform not in GOOGLE_SCOPES:
+        return fail("platform_tidak_dikenal", platform)
+    try:
+        age = (utcnow() - datetime.fromisoformat(st["created_at"])).total_seconds()
+    except Exception:
+        age = 99999
+    if age > 900:
+        return fail("state_kedaluwarsa", platform)
+    try:
+        resp = httpx.post(YOUTUBE_TOKEN_URL, data={
+            "code": code,
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "redirect_uri": _google_redirect_uri(),
+            "grant_type": "authorization_code",
+        }, timeout=20)
+        resp.raise_for_status()
+        tok = resp.json()
+        access, refresh = tok.get("access_token"), tok.get("refresh_token")
+        if not access:
+            return fail("token_kosong", platform)
+        external_id, external_name = _google_oauth_profile(platform, access)
+    except ValueError as e:
+        return fail(str(e) or "oauth_gagal", platform)
+    except Exception:
+        return fail("oauth_gagal", platform)
+    expires_at = (utcnow() + timedelta(seconds=int(tok.get("expires_in") or 3600))).isoformat()
+    with connect() as conn:
+        existing = row_to_dict(conn.execute(
+            "SELECT id, refresh_token FROM connections WHERE account_id = ? AND platform = ? "
+            "AND auth_method = 'oauth'", (st["account_id"], platform)).fetchone())
+        refresh = refresh or (existing or {}).get("refresh_token")
+        if existing:
+            conn.execute(
+                "UPDATE connections SET account_name = ?, access_token = ?, refresh_token = ?, "
+                "external_id = ?, external_name = ?, scopes = ?, status = 'connected', expires_at = ? WHERE id = ?",
+                (external_name, access, refresh, external_id, external_name,
+                 GOOGLE_SCOPES[platform], expires_at, existing["id"]))
+        else:
+            conn.execute(
+                "INSERT INTO connections (account_id, platform, account_name, api_key, auth_method, status, "
+                "expires_at, created_at, access_token, refresh_token, external_id, external_name, scopes) "
+                "VALUES (?, ?, ?, NULL, 'oauth', 'connected', ?, ?, ?, ?, ?, ?, ?)",
+                (st["account_id"], platform, external_name, expires_at, now_iso(), access, refresh,
+                 external_id, external_name, GOOGLE_SCOPES[platform]))
+    return RedirectResponse(base + "/?connection=connected&platform=" + urllib.parse.quote(platform),
+                            status_code=302)
+
+
+# ---------------------------------------------------------------- GitHub OAuth
+# OAuth GitHub memakai client GitHub OAuth App SENDIRI (bukan Google).
+# Pembuatan OAuth App di akun owner + pengisian GITHUB_CLIENT_ID/SECRET
+# di Dokploy adalah LANGKAH PARENT (browser). Scope minimal: read:user.
+# Token GitHub tidak kedaluwarsa (expires_at NULL, tanpa refresh token).
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_SCOPES = "read:user"
+
+
+def _github_redirect_uri() -> str:
+    return settings.app_url.rstrip("/") + "/api/connections/github/oauth/callback"
+
+
+@router.get("/connections/github/oauth/start")
+def github_oauth_start(account: dict = CurrentAccount):
+    """Langkah 1: URL persetujuan GitHub (scope minimal read:user)."""
+    if not settings.github_oauth_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub OAuth belum dikonfigurasi — buat GitHub OAuth App lalu atur GITHUB_CLIENT_ID dan GITHUB_CLIENT_SECRET di server.")
+    state = secrets.token_urlsafe(32)
+    with connect() as conn:
+        conn.execute("DELETE FROM oauth_states WHERE account_id = ? AND platform = 'github'",
+                     (account["id"],))
+        conn.execute(
+            "INSERT INTO oauth_states (state, account_id, platform, created_at) VALUES (?, ?, 'github', ?)",
+            (state, account["id"], now_iso()))
+    params = {
+        "client_id": settings.github_client_id,
+        "redirect_uri": _github_redirect_uri(),
+        "scope": GITHUB_SCOPES,
+        "state": state,
+    }
+    return {"auth_url": "https://github.com/login/oauth/authorize?" + urllib.parse.urlencode(params)}
+
+
+@router.get("/connections/github/oauth/callback")
+def github_oauth_callback(code: str = None, state: str = None, error: str = None):
+    """Langkah 2 (tanpa auth — GitHub yang me-redirect browser): tukar code
+    -> token, ambil /user, simpan koneksi."""
+    base = settings.app_url.rstrip("/")
+
+    def fail(reason: str):
+        return RedirectResponse(base + "/?connection=error&reason=" + urllib.parse.quote(reason)
+                                + "&platform=github", status_code=302)
+
+    if error:
+        return fail("akses_ditolak")
+    if not code or not state:
+        return fail("parameter_tidak_lengkap")
+    with connect() as conn:
+        st = row_to_dict(conn.execute(
+            "SELECT * FROM oauth_states WHERE state = ? AND platform = 'github'",
+            (state,)).fetchone())
+        if not st:
+            return fail("state_tidak_valid")
+        conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+    try:
+        age = (utcnow() - datetime.fromisoformat(st["created_at"])).total_seconds()
+    except Exception:
+        age = 99999
+    if age > 900:
+        return fail("state_kedaluwarsa")
+    try:
+        resp = httpx.post(GITHUB_TOKEN_URL, data={
+            "client_id": settings.github_client_id,
+            "client_secret": settings.github_client_secret,
+            "code": code,
+            "redirect_uri": _github_redirect_uri(),
+        }, headers={"Accept": "application/json"}, timeout=20)
+        resp.raise_for_status()
+        tok = resp.json()
+        access = tok.get("access_token")
+        if not access:
+            return fail("token_kosong")
+        me = httpx.get(GITHUB_API_BASE + "/user",
+                       headers={"Authorization": f"Bearer {access}",
+                                "Accept": "application/vnd.github+json"}, timeout=20)
+        me.raise_for_status()
+        user = me.json()
+        login = user.get("login") or ""
+        if not login:
+            return fail("profil_kosong")
+    except Exception:
+        return fail("oauth_gagal")
+    with connect() as conn:
+        existing = row_to_dict(conn.execute(
+            "SELECT id FROM connections WHERE account_id = ? AND platform = 'github' "
+            "AND auth_method = 'oauth'", (st["account_id"],)).fetchone())
+        if existing:
+            conn.execute(
+                "UPDATE connections SET account_name = ?, access_token = ?, "
+                "external_id = ?, external_name = ?, scopes = ?, status = 'connected', "
+                "expires_at = NULL WHERE id = ?",
+                (login, access, str(user.get("id") or ""), login, GITHUB_SCOPES, existing["id"]))
+        else:
+            conn.execute(
+                "INSERT INTO connections (account_id, platform, account_name, api_key, auth_method, status, "
+                "expires_at, created_at, access_token, refresh_token, external_id, external_name, scopes) "
+                "VALUES (?, 'github', ?, NULL, 'oauth', 'connected', NULL, ?, ?, NULL, ?, ?, ?)",
+                (st["account_id"], login, now_iso(), access,
+                 str(user.get("id") or ""), login, GITHUB_SCOPES))
+    return RedirectResponse(base + "/?connection=connected&platform=github", status_code=302)
 
 
 @router.post("/connections/{conn_id}/youtube/refresh")

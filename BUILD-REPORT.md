@@ -6,8 +6,10 @@ dari `hafiztech-repo`, `hafiztech-rebuild`, maupun ASY Company.
 
 ## Hasil tes
 
-- **173 pytest — SEMUA HIJAU** (`tests/`, ±303 detik, full suite dari kondisi
-  bersih 3 Des 2026; `node --check app/static/app.js` lolos).
+- **218 pytest — SEMUA HIJAU** (`tests/`, ±592 detik, full suite dari kondisi
+  bersih 3 Des 2026 (setelah perbaikan tes `test_reauth_no_probe_stays_unverified`:
+  tiktok/api kini punya probe nyata, jadi baris legacy tanpa probe yang diuji
+  diganti ke tiktok/oauth); `node --check app/static/app.js` lolos).
   Cakupan: auth + isolasi multi-tenant, Owner Space, Connection, Provider +
   Router, Bible + wrapper + QC, Template, Project (leader, checklist,
   otomatisasi, tasks, scheduler, Other, galeri/statistik/kalender/A-B/libur),
@@ -529,3 +531,200 @@ mengerjakan tugasnya sampai otomatisasi berjalan. Build ini TIDAK di-deploy
   bible/aturan lain, resolve mengembalikan 'verified' palsu. Sekarang
   resolve conflict- mengambil `bible_id` dari baris aturan itu dulu,
   baru memverifikasi bible yang benar.
+
+## Tambahan 3 Desember 2026 — koneksi project edit/tambah/hapus + metode semua platform + attachment & media chatroom
+
+Perintah owner 3 Des 2026 09:15–09:27 WIB, dikerjakan dalam satu commit.
+Total tes: 218 pytest (173 + 45 baru: edit/hapus koneksi project 10,
+Google/GitHub 14, sosial 13, attachment & media 8). Full suite dari
+kondisi bersih HIJAU; `node --check app/static/app.js` lolos.
+
+### 1. Koneksi project bisa diedit & ditambah via dropdown + dihapus
+
+- `PUT /api/projects/{id}/connections/{conn_id}` `{"new_connection_id": N}`
+  (ganti koneksi tertaut): lama harus tertaut (tidak → 404 "Koneksi tidak
+  tertaut ke project ini"); N harus milik akun ini (tidak → 404); N harus
+  platform yang SAMA (beda → 400); N harus status 'connected' (belum →
+  400 jujur); N == lama → no-op `{"linked": true, "replaced": false}`;
+  sukses → satu transaksi (hapus tautan lama + tambah baru + project_log
+  "Koneksi #lama diganti dengan #baru untuk project."). Endpoint
+  link/unlink lama tidak diubah.
+- Frontend kartu "Koneksi Platform" (halaman project): form "Tambah
+  koneksi" — dropdown HANYA koneksi akun yang status-nya 'connected'
+  (label "platform — account_name"; data dari GET yang sudah diambil
+  halaman, tanpa endpoint baru) + tombol "Tambah" → POST link; bila yang
+  dipilih sudah tertaut → pesan jujur "Koneksi itu sudah tertaut ke
+  project ini." tanpa memanggil API; bila tidak ada koneksi connected →
+  "Belum ada platform yang terkoneksi — hubungkan dulu di menu
+  Connection." (teks lama "Belum ada koneksi di akun ini" bila akun
+  memang belum punya koneksi apa pun). Tombol "Edit" per baris tertaut →
+  modal (openModal/closeModal) berisi koneksi 'connected' platform yang
+  SAMA (tidak termasuk yang sedang tertaut) + Simpan/Batal; bila tidak
+  ada pengganti → "Tidak ada koneksi {platform} lain yang terkoneksi
+  untuk diganti." (tanpa tombol Simpan).
+- Tombol "Hapus" (merah) per baris koneksi — menghapus KONEKSI ITU
+  SENDIRI dari akun (bukan sekadar Lepas): konfirmasi dua langkah di
+  halaman ("Yakin hapus?" + peringatan "Menghapus koneksi {platform}
+  ({account_name}) dari AKUN — bukan hanya dari project ini. Project
+  lain yang memakai koneksi ini juga kehilangan aksesnya; token OAuth
+  dicabut.") → `DELETE /api/connections/{id}?confirm=true` (endpoint
+  yang sudah ada). "Lepas" tetap hanya unlink. Cascade
+  `project_connections` (ON DELETE CASCADE + foreign_keys=ON)
+  terverifikasi lewat tes: tautan ikut hilang, tidak ada orphan.
+
+### 2–5. Metode Cookie/OAuth/API Key untuk semua 12 platform + verifikasi yang benar-benar jalan
+
+- `PLATFORM_METHODS` (satu-satunya sumber kebenaran modal + validasi
+  backend): youtube/gdrive/calendar/email/github = `["cookie","oauth","api"]`;
+  fb/ig/x/pinterest/thread/tiktok = `["cookie","api"]`; shopee =
+  `["cookie"]` saja.
+- OAuth Google generik: `GET /api/connections/google/oauth/start?platform=...`
+  + `GET /api/connections/google/oauth/callback`. Scope per platform:
+  youtube seperti lama; gdrive `drive.readonly`; calendar
+  `calendar.readonly`; email `gmail.readonly` (HANYA BACA — kirim email
+  belum termasuk). Profil per platform: youtube channels.list mine;
+  gdrive Drive about.get; calendar calendarList.list (primary);
+  email Gmail users.getProfile. Alur YouTube lama
+  (`/youtube/oauth/*`) DIPERTAHANKAN apa adanya — koneksi live id 5 +
+  refresh-nya tidak disentuh. Helper refresh digeneralisasi
+  (`_google_refresh_tokens`; nama lama `_youtube_refresh_tokens` tetap
+  bisa diimpor — dipakai owner.py + services.py). Tick leader
+  me-refresh token OAuth youtube/gdrive/calendar/email yang hampir habis
+  (GitHub tidak masuk: tokennya tidak kedaluwarsa).
+- OAuth GitHub: `GET /api/connections/github/oauth/start` +
+  `/callback` (scope minimal `read:user`; token tidak kedaluwarsa,
+  `expires_at` NULL, tanpa refresh token). Env baru
+  `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (`settings.github_oauth_configured`;
+  BELUM diisi — tombol memberi 503 jujur). Hapus koneksi OAuth GitHub
+  mencabut token di GitHub (`DELETE /applications/{client_id}/token`,
+  Basic auth; best-effort).
+- Email: metode kunci BUKAN "API Key" melainkan "App Password (SMTP)" —
+  Gmail API tidak menerima API key untuk mailbox (users.getProfile wajib
+  OAuth). Probe SMTP login ke smtp.gmail.com:587 (STARTTLS) dengan
+  (account_name sebagai alamat email + api_key sebagai app password);
+  sukses → "Login SMTP Gmail berhasil."; gagal auth → "Gmail menolak app
+  password (periksa kembali)."; bukan gmail.com → "SMTP hanya mendukung
+  Gmail untuk saat ini." (status tidak berubah). Password TIDAK PERNAH
+  masuk log/pesan error.
+- API Shopee TIDAK ditawarkan: Shopee Open API butuh partner_id +
+  partner_key + shop_id + access_token + signature HMAC — satu field
+  kunci tidak mungkin lolos verifikasi, jadi menawarkannya berarti
+  berbohong.
+- Probe cookie memakai penanda login NYATA dari riset HTML logged-out
+  3 Des 2026 (curl dari VM): YouTube `"isLoggedIn":true/false`; GitHub
+  `<meta name="user-login" content="...">` (kosong = logout); Meta
+  (fb/ig/thread) `CurrentUserInitialData` `USER_ID:"0"` = logout,
+  `USER_ID` angka lain = login; X link onboarding login =
+  logout, `pbs.twimg.com/profile_images` (avatar) = login; Pinterest
+  `"is_authenticated":true/false`; Google (drive/calendar/gmail) redirect
+  ke accounts.google.com = logout.
+- Cookie yang TIDAK BISA diverifikasi otomatis (tidak ada penanda login
+  yang andal di HTML-nya): Cookie Shopee, Cookie TikTok, Cookie Drive,
+  Cookie Kalender, Cookie Gmail. Probe tetap memanggil halaman nyata,
+  tapi hasilnya SELALU "Tidak bisa memastikan status login dari jawaban
+  X." dan status tetap 'unverified'. Bukan ditebak valid, bukan ditebak
+  mati. Penanda positif untuk ketiganya belum ditemukan — bila nanti
+  ditemukan, probe bisa ditingkatkan.
+
+### Matriks verifikasi (tes dua arah, mock HTTP/SMTP — tanpa jaringan)
+
+| platform | api valid → connected? | api tidak valid → ditolak jujur? | cookie valid → connected? | cookie tidak valid → ditolak jujur? | catatan |
+|---|---|---|---|---|---|
+| youtube | Ya | Ya (HTTP 400) | Ya (`isLoggedIn`) | Ya (`false` → error) | oauth: Ya (channel) |
+| gdrive | Ya | Ya (HTTP 400) | TIDAK BISA | Ya (redirect accounts.google.com → error) | oauth: Ya (about); key hanya data publik |
+| calendar | Ya | Ya (HTTP 400) | TIDAK BISA | Ya (redirect → error) | oauth: Ya (calendarList) |
+| email | Ya (SMTP login) | Ya (auth gagal → error) | TIDAK BISA | Ya (redirect → error) | oauth: Ya (getProfile, readonly); kunci = App Password SMTP |
+| github | Ya | Ya (HTTP 401) | Ya (`user-login` berisi nama) | Ya (kosong → error) | oauth: Ya (/user, read:user) |
+| fb | Ya | Ya (HTTP 401) | Ya (`USER_ID` non-nol) | Ya (`"0"` → error) | — |
+| ig | Ya | Ya (HTTP 401) | Ya (`USER_ID` non-nol) | Ya (`"0"` → error) | — |
+| x | Ya | Ya (401; 403 = token aplikasi tidak cukup, butuh token pengguna) | Ya (avatar `profile_images`) | Ya (link login → error) | — |
+| pinterest | Ya | Ya (HTTP 401) | Ya (`is_authenticated:true`) | Ya (`false` → error) | — |
+| thread | Ya | Ya (HTTP 401) | Ya (`USER_ID` non-nol) | Ya (`"0"` → error) | — |
+| tiktok | Ya | Ya (HTTP 401) | TIDAK BISA | TIDAK BISA (selalu "tidak bisa memastikan") | — |
+| shopee | TIDAK DITAWARKAN | — | TIDAK BISA | TIDAK BISA (selalu "tidak bisa memastikan") | API butuh partner + signature HMAC |
+
+Pembuktian penuh tiap metode di live butuh kredensial asli owner
+("butuh kredensial asli owner") — tes mock membuktikan jalur kodenya,
+bukan platform live-nya. Parent memverifikasi live dengan kredensial
+dummy sesudah deploy memakai matriks ini.
+
+### 6. Attachment & media chatroom
+
+- `POST /api/chatrooms/{id}/messages` menerima multipart/form-data:
+  field teks (opsional) + 1–5 file per pesan, maks 20 MB per file.
+  Allowlist: gambar (jpg/png/gif/webp), video (mp4/webm/mov), audio
+  (mp3/wav/ogg), dokumen (pdf/txt/md); executable (.exe/.sh/.bat/.js/
+  .py/dll) ditolak 400 jujur. File adalah DATA — tidak pernah
+  dieksekusi; leader tidak boleh auto-run/install dari attachment.
+  Simpan di `<parent-direktori-DB>/chat_uploads` (env `CHAT_UPLOADS_DIR`;
+  di Docker `/app/data/chat_uploads`, persisten lewat volume). Nama
+  server = UUID + ekstensi aman; path dari user tidak pernah dipercaya
+  (proteksi path traversal). Kolom baru `chat_messages.attachments`
+  (JSON array `{stored_name, original_name, mime, size, kind}`; migrasi
+  PRAGMA). Jalur JSON text-only tetap jalan (pesan tanpa file tidak
+  berubah).
+- `GET /api/chatrooms/{id}/messages/{msg_id}/attachment/{stored_name}` —
+  hanya pemilik chatroom (akun lain → 404); Content-Type benar;
+  inline untuk media, attachment untuk unduhan.
+- Gambar: intent "buatkan/generate/gambarkan/lukis/desain + gambar/foto/
+  ilustrasi/poster/logo" → model image router (`POST {base_url}/
+  images/generations`; tangani respons URL maupun base64; byte diunduh
+  server, disimpan sebagai attachment pada balasan assistant). Tidak ada
+  model gambar terdaftar → balasan jujur "belum ada model gambar yang
+  terdaftar" (jangan pernah mengarang). Gagal → catatan jujur kenapa.
+  Intent dicek SETELAH jalur keyword/approval yang sudah ada, supaya
+  "hapus gambar" tetap memicu approval.
+- Video (ASYNC): intent "buatkan/generate + video/klip/film/animasi" →
+  tabel baru `media_jobs` (id, chatroom_id, account_id, kind 'video',
+  prompt, status pending/running/done/failed, provider_id, model,
+  provider_job_id, result_message_id, error, created_at, updated_at) +
+  balasan langsung "Video sedang dibuat — nanti ana kirim di sini bila
+  selesai." Poller latar baru di main.py tiap 60 detik (env
+  `HAFIZTECH_MEDIA_POLLER=0` mematikan): submit `POST /v1/videos`
+  (alur muse2api — model, prompt, duration 6, aspect_ratio 16:9; lihat
+  muse2api-video.mjs) → poll `GET /v1/videos/{id}` → selesai: unduh mp4,
+  simpan attachment, pesan follow-up ASSISTANT di chatroom yang sama
+  (unread → badge Prompts menghitungnya); gagal / melewati 30 menit →
+  pesan follow-up assistant dengan alasan gagal yang jujur. TIDAK PERNAH
+  video palsu. Tidak ada model video terdaftar → balasan jujur, job TIDAK
+  dibuat.
+- Leader hanya menerima METADATA attachment (nama, jenis, ukuran) di
+  system prompt + history — TIDAK dikirim sebagai image_url, karena
+  sistem tidak punya penanda model mana yang mendukung vision; mengklaim
+  bisa melihat gambar tanpa bukti berarti berbohong. Bila owner bertanya
+  isi gambar/file, leader menjawab jujur hanya dari info file-nya.
+- Frontend (pageChatroom): tombol Attach + chip preview (nama + ukuran +
+  tombol hapus) sebelum kirim; pesan boleh file-saja; render gambar
+  inline (klik → buka penuh), `<video controls>`, `<audio controls>`,
+  file lain tautan unduh; hint "maks 20 MB per file". Poll pesan tiap 5
+  detik selama halaman terbuka (video selesai + balasan leader muncul
+  tanpa refresh manual; berhenti sendiri bila halaman ditinggalkan);
+  indikator "Membuat video…" selama ada media job pending (dari
+  `media_jobs` di respons `GET /api/chatrooms/{id}`).
+- Dependensi baru: `python-multipart==0.0.34` (requirements.txt;
+  dibutuhkan `request.form()`).
+
+### Langkah parent yang tertunda (butuh browser/keputusan owner)
+
+1. Daftarkan redirect URI baru di Google Cloud Console pada client
+   "hafiztech":
+   `https://hafiztech.masyamin.biz.id/api/connections/google/oauth/callback`
+   (untuk OAuth gdrive/calendar/email; alur YouTube lama tidak butuh
+   ini). Sampai terdaftar, Google menolak dengan `redirect_uri_mismatch`.
+2. Buat GitHub OAuth App di akun owner (GitHub → Settings → Developer
+   settings → OAuth Apps; Authorization callback URL:
+   `https://hafiztech.masyamin.biz.id/api/connections/github/oauth/callback`)
+   lalu isi `GITHUB_CLIENT_ID` + `GITHUB_CLIENT_SECRET` di env Dokploy
+   aplikasi hafiztech, lalu redeploy.
+3. Verifikasi live dengan kredensial dummy sesudah deploy (pakai matriks
+   di atas); bukti penuh tiap metode butuh kredensial asli owner.
+
+### Keterbatasan yang jujur (tambahan ini)
+
+- Cookie Shopee, TikTok, Drive, Kalender, Gmail: belum bisa diverifikasi
+  otomatis (tidak ada penanda login yang andal di HTML-nya) — lihat §2.
+- API Shopee belum ditawarkan (butuh kredensial partner + signing HMAC).
+- Vision: leader tidak melihat isi gambar (hanya metadata file) — lihat §6.
+- Kirim email lewat koneksi Gmail belum termasuk (OAuth gmail.readonly).
+- Video chatroom selalu 16:9, durasi 6 detik (default muse-video);
+  durasi/aspect-ratio belum bisa dipilih owner dari chat.

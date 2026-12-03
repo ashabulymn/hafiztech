@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import settings
 from .db import init_db
 from .routers import auth, owner, projects, prompts, resources
-from .services import tick_all_automation
+from .services import poll_media_jobs, tick_all_automation
 
 app = FastAPI(title="HAFIZTECH", version="3.0.0")
 
@@ -34,6 +34,10 @@ async def startup():
     # env HAFIZTECH_LEADER_LOOP=0.
     if os.environ.get("HAFIZTECH_LEADER_LOOP", "1") != "0":
         asyncio.create_task(_leader_loop())
+    # Poller video job chatroom (3 Des 2026): tiap 60 detik. Matikan
+    # dengan env HAFIZTECH_MEDIA_POLLER=0.
+    if os.environ.get("HAFIZTECH_MEDIA_POLLER", "1") != "0":
+        asyncio.create_task(_media_loop())
 
 
 async def _leader_loop():
@@ -43,6 +47,16 @@ async def _leader_loop():
         await asyncio.sleep(300)
         try:
             await asyncio.to_thread(tick_all_automation)
+        except Exception:
+            pass
+
+
+async def _media_loop():
+    """Background media poller — never crashes the app."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await asyncio.to_thread(poll_media_jobs)
         except Exception:
             pass
 

@@ -934,13 +934,15 @@ def leader_tick(project_id: int, account_id: int) -> dict:
             else:
                 failed_executions += 1
 
-        # (e) YouTube token refresh — hanya koneksi YouTube EFEKTIF project
-        # yang hampir habis; gagal refresh = error + lapor urgent, dan
-        # koneksi TIDAK pernah ditandai sehat bila refresh gagal.
+        # (e) Refresh token OAuth — koneksi OAuth EFEKTIF project (youtube,
+        # gdrive, calendar, email) yang hampir habis; gagal refresh = error
+        # + lapor urgent, dan koneksi TIDAK pernah ditandai sehat bila
+        # refresh gagal. GitHub tidak masuk: tokennya tidak kedaluwarsa.
         with connect() as conn:
-            yt = [c for c in project_connections_for(conn, project_id, account_id, platform="youtube")
-                  if c.get("auth_method") == "oauth" and c.get("status") == "connected"]
-        for row in yt:
+            oauth_rows = [c for c in project_connections_for(conn, project_id, account_id)
+                          if c.get("auth_method") == "oauth" and c.get("status") == "connected"
+                          and c.get("platform") in ("youtube", "gdrive", "calendar", "email")]
+        for row in oauth_rows:
             exp = row.get("expires_at")
             try:
                 left = (datetime.fromisoformat(exp) - utcnow()).total_seconds() if exp else 0
@@ -948,18 +950,21 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                 left = 0
             if left > 600:
                 continue
+            label = {"youtube": "YouTube", "gdrive": "Drive",
+                     "calendar": "Kalender", "email": "Gmail"}.get(row.get("platform"),
+                                                                   row.get("platform"))
             try:
-                from .routers.resources import _youtube_refresh_tokens  # local import: avoid cycle
-                _youtube_refresh_tokens(row)
+                from .routers.resources import _google_refresh_tokens  # local import: avoid cycle
+                _google_refresh_tokens(row)
                 _leader_log(project_id,
-                            f"Token YouTube '{row.get('account_name')}' di-refresh (sisa {int(left)} dtk).")
+                            f"Token {label} '{row.get('account_name')}' di-refresh (sisa {int(left)} dtk).")
             except Exception as e:
                 detail = getattr(e, "detail", str(e))
                 with connect() as conn:
                     conn.execute("UPDATE connections SET status = 'error' WHERE id = ?",
                                  (row["id"],))
                 leader_error_report(account_id, project_id,
-                                    f"Refresh token YouTube gagal: {detail}")
+                                    f"Refresh token {label} gagal: {detail}")
                 counts["escalated"] += 1
 
         # (g) Persiapan kalender — event 7 hari ke depan: satu task
@@ -1612,3 +1617,141 @@ def connection_usable_for_project(conn, connection_id: int, project_id: int) -> 
         "WHERE pc.project_id = ? AND c.platform = ?",
         (project_id, row["platform"])).fetchone()[0]
     return n == 0
+
+
+# ---------------------------------------------------------------- media jobs (chatroom)
+# Poller video job chatroom (3 Des 2026, tambahan 6): job 'pending'
+# di-submit ke provider video (POST {base}/videos, alur muse2api — lihat
+# muse2api-video.mjs), job 'running' di-poll (GET /v1/videos/{id}).
+# Selesai -> mp4 diunduh, disimpan sebagai attachment, pesan follow-up
+# ASSISTANT di chatroom yang sama (unread -> badge Prompts menghitungnya).
+# Gagal / melewati 30 menit -> pesan follow-up jujur. TIDAK PERNAH video
+# palsu. Dipanggil tiap 60 detik oleh loop di main.py (env
+# HAFIZTECH_MEDIA_POLLER=0 mematikan).
+MEDIA_JOB_TIMEOUT_SECONDS = 30 * 60
+
+
+def poll_media_jobs() -> dict:
+    """Proses semua media_jobs pending/running. Mengembalikan ringkasan."""
+    counts = {"submitted": 0, "completed": 0, "failed": 0, "waiting": 0}
+    with connect() as conn:
+        jobs = [dict(r) for r in conn.execute(
+            "SELECT * FROM media_jobs WHERE status IN ('pending', 'running') "
+            "ORDER BY id").fetchall()]
+    for job in jobs:
+        try:
+            _poll_one_media_job(job, counts)
+        except Exception:
+            continue
+    return counts
+
+
+def _media_job_fail(job: dict, reason: str, counts: dict):
+    """Tandai job gagal + pesan follow-up assistant yang jujur."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at, attachments) "
+            "VALUES (?, ?, 'assistant', ?, ?, '[]')",
+            (job["chatroom_id"], None,
+             f"Video gagal dibuat: {reason}. Prompt tidak hilang — coba lagi dengan perintah yang sama.",
+             now_iso()))
+        conn.execute("UPDATE media_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                     (reason, now_iso(), job["id"]))
+    counts["failed"] += 1
+
+
+def _poll_one_media_job(job: dict, counts: dict):
+    with connect() as conn:
+        prov = row_to_dict(conn.execute(
+            "SELECT api_key, base_url FROM providers WHERE id = ? AND account_id = ?",
+            (job["provider_id"], job["account_id"])).fetchone())
+    if not prov or not prov.get("api_key"):
+        _media_job_fail(job, "provider video tidak punya API key lagi", counts)
+        return
+    base_url = (prov.get("base_url") or "").rstrip("/")
+    now = utcnow()
+    try:
+        created = datetime.fromisoformat(job["created_at"])
+    except Exception:
+        created = now
+    if (now - created).total_seconds() > MEDIA_JOB_TIMEOUT_SECONDS:
+        _media_job_fail(job, "pembuatan video melewati batas waktu 30 menit", counts)
+        return
+    if job["status"] == "pending":
+        try:
+            resp = httpx.post(base_url + "/videos",
+                              headers={"Authorization": f"Bearer {prov['api_key']}",
+                                       "Content-Type": "application/json"},
+                              json={"model": job["model"], "prompt": job["prompt"],
+                                    "duration": 6, "aspect_ratio": "16:9"},
+                              timeout=60)
+            if resp.status_code != 200:
+                _media_job_fail(job, f"provider menjawab HTTP {resp.status_code} saat submit", counts)
+                return
+            payload = resp.json() or {}
+            task_id = payload.get("task_id") or payload.get("id")
+            if not task_id:
+                _media_job_fail(job, "provider tidak mengembalikan task id", counts)
+                return
+        except Exception:
+            # Transport error: biarkan job tetap pending — poller berikutnya
+            # mencoba lagi (belum tentu gagal permanen).
+            counts["waiting"] += 1
+            return
+        with connect() as conn:
+            conn.execute("UPDATE media_jobs SET status = 'running', provider_job_id = ?, "
+                         "updated_at = ? WHERE id = ?",
+                         (task_id, now_iso(), job["id"]))
+        counts["submitted"] += 1
+        return
+    # running: poll status.
+    task_id = job.get("provider_job_id")
+    if not task_id:
+        _media_job_fail(job, "job berjalan tanpa provider_job_id", counts)
+        return
+    try:
+        resp = httpx.get(base_url + "/videos/" + str(task_id),
+                         headers={"Authorization": f"Bearer {prov['api_key']}"}, timeout=30)
+    except Exception:
+        counts["waiting"] += 1
+        return
+    if resp.status_code == 404:
+        _media_job_fail(job, "provider tidak menemukan task video (404)", counts)
+        return
+    if resp.status_code != 200:
+        counts["waiting"] += 1
+        return
+    data = resp.json() or {}
+    status = data.get("status")
+    if status == "completed":
+        raw_url = data.get("url") or (data.get("result") or {}).get("url") \
+            or (data.get("video") or {}).get("url")
+        if not raw_url or not str(raw_url).startswith("https://"):
+            _media_job_fail(job, "provider menyatakan selesai tapi tidak memberi URL video", counts)
+            return
+        try:
+            dl = httpx.get(raw_url, timeout=180)
+            dl.raise_for_status()
+            video_bytes = dl.content
+        except Exception:
+            counts["waiting"] += 1
+            return
+        from .media_store import store_bytes
+        att = store_bytes(video_bytes, "generated-video.mp4")
+        with connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (chatroom_id, account_id, role, body, created_at, attachments) "
+                "VALUES (?, ?, 'assistant', ?, ?, ?)",
+                (job["chatroom_id"], None, f"Video selesai — {job['prompt'][:200]}",
+                 now_iso(), json.dumps([att])))
+            conn.execute("UPDATE media_jobs SET status = 'done', result_message_id = ?, "
+                         "updated_at = ? WHERE id = ?",
+                         (cur.lastrowid, now_iso(), job["id"]))
+        counts["completed"] += 1
+        return
+    if status == "failed":
+        err = data.get("error") if isinstance(data.get("error"), str) \
+            else "provider menyatakan video gagal"
+        _media_job_fail(job, err, counts)
+        return
+    counts["waiting"] += 1

@@ -83,9 +83,11 @@ def test_reauth_and_open(client, owner, monkeypatch):
 
 def test_reauth_no_probe_stays_unverified(client, owner):
     # Platform tanpa probe otomatis: reauth TIDAK BOLEH menandai connected.
-    # 3 Des 2026: tiktok/api sudah tidak bisa dibuat lewat POST
-    # (PLATFORM_METHODS) — baris legacy disisipkan langsung ke DB untuk
-    # menguji jalur "tanpa probe" di _verify_connection.
+    # 3 Des 2026: tiktok/api SUDAH punya probe (tambahan 5) — baris legacy
+    # yang dipakai di sini adalah tiktok/oauth, metode yang tidak
+    # ditawarkan untuk tiktok sehingga tidak ada cabang probe-nya di
+    # _verify_connection. Baris disisipkan langsung ke DB (POST menolak
+    # metode yang tidak ada di PLATFORM_METHODS).
     import sqlite3
     from app.config import settings
     account_id = client.get("/api/auth/me", headers=owner).json()["id"]
@@ -93,7 +95,7 @@ def test_reauth_no_probe_stays_unverified(client, owner):
     cur = conn.execute(
         "INSERT INTO connections (account_id, platform, account_name, api_key, "
         "auth_method, status, expires_at, created_at) "
-        "VALUES (?, 'tiktok', 'akun2', 'k', 'api', 'unverified', NULL, ?)",
+        "VALUES (?, 'tiktok', 'akun2', 'k', 'oauth', 'unverified', NULL, ?)",
         (account_id, "2026-12-03T00:00:00+00:00"))
     cid = cur.lastrowid
     conn.commit()

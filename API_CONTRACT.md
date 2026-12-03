@@ -39,12 +39,12 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/owner/system-changes` → `{system_changes}` (root chatroom log)
 
 ## Connections — `/api/connections`
-- `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url,methods}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar). `connected` = HANYA yang statusnya `connected` terverifikasi (2 Des 2026). `methods` = metode koneksi terverifikasi: youtube `["cookie","oauth","api"]`, github `["api"]`, lainnya `[]` (belum ada probe verifikasi yang bekerja — 3 Des 2026).
+- `GET /api/connections/platforms` → `{platforms:[{key,label,connected,open_url,methods}]}` (12 platforms: fb, ig, x, pinterest, thread, youtube, shopee, tiktok, github, email, gdrive, calendar). `connected` = HANYA yang statusnya `connected` terverifikasi (2 Des 2026). `methods` (3 Des 2026): youtube/gdrive/calendar/email/github `["cookie","oauth","api"]`, fb/ig/x/pinterest/thread/tiktok `["cookie","api"]`, shopee `["cookie"]` (API Shopee tidak ditawarkan — butuh partner_id + partner_key + shop_id + signature HMAC; 'api' email = App Password SMTP, bukan API key).
 - `GET /api/connections` → `{connections:[{id,platform,account_name,api_key_masked,auth_method,status,expires_at,days_left,health}]}` (token OAuth tidak pernah dikirim)
 - `POST /api/connections` `{platform,account_name,api_key?,cookie?,auth_method:api|browser|cookie}` → connection, status awal SELALU `unverified`, `expires_at` NULL (2 Des 2026: tidak ada lagi `connected` + 90 hari karangan). 400 `"Metode X belum tersedia untuk platform Y"` bila auth_method tidak ada di `methods` platform itu (3 Des 2026).
-- `POST /api/connections/{id}/verify` → `{verified,detail,...connection}` — probe nyata (YouTube OAuth: channel; YouTube API key: video publik; YouTube Cookie: halaman utama, `isLoggedIn`; GitHub: /user). `connected` hanya bila probe berhasil; gagal auth → status `error`; tanpa probe → tetap `unverified` + penjelasan jujur
+- `POST /api/connections/{id}/verify` → `{verified,detail,...connection}` — probe nyata per platform × metode (lihat matriks verifikasi di BUILD-REPORT.md). `connected` hanya bila probe berhasil; gagal auth → status `error`; tanpa penanda login yang andal (cookie Shopee/TikTok/Drive/Kalender/Gmail) → tetap `unverified` + "Tidak bisa memastikan status login dari jawaban X."
 - `POST /api/connections/{id}/reauth` → verifikasi ulang nyata (YouTube OAuth: refresh token + cek channel). TIDAK PERNAH menandai `connected` tanpa bukti.
-- `DELETE /api/connections/{id}?confirm=true` → `{deleted}` (confirm=false → `{requires_double_confirm:true}`; koneksi OAuth ikut dicabut tokennya di Google, best-effort)
+- `DELETE /api/connections/{id}?confirm=true` → `{deleted}` (confirm=false → `{requires_double_confirm:true}`; koneksi OAuth ikut dicabut tokennya di provider, best-effort — Google revoke endpoint; GitHub `DELETE /applications/{client_id}/token`)
 - `GET /api/connections/{id}/open` → `{platform,account_name,open_url,browser:"internal"}`
 - YouTube OAuth (2 Des 2026, client Google yang sama dengan login — `GOOGLE_CLIENT_ID/SECRET`):
   - `GET /api/connections/youtube/oauth/start` → `{auth_url}` (scope: openid email profile + youtube.readonly + youtube.upload; 503 bila OAuth belum dikonfigurasi)
@@ -56,6 +56,13 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
   - `POST /api/connections` `{platform:"youtube", account_name, api_key, auth_method:"api"}` atau `{..., cookie, auth_method:"cookie"}` → status awal `unverified`; cookie ter-mask, tidak pernah dikirim utuh
   - Verify API key → `videos.list` video publik; verify Cookie → halaman utama YouTube (`isLoggedIn`)
   - `GET /api/connections/youtube/check-video?video=<id|url>` → `{found,title,channel_title,privacy_status,published_at,upload_status}` — API key: Data API (hanya Publik/Tidak publik; video Pribadi → `found:false` + catatan pakai Cookie); Cookie: Innertube player (bisa video Pribadi milik sendiri)
+- OAuth Google generik (3 Des 2026, client Google yang sama — `GOOGLE_CLIENT_ID/SECRET`):
+  - `GET /api/connections/google/oauth/start?platform=youtube|gdrive|calendar|email` → `{auth_url}` (scope per platform: youtube seperti lama; gdrive `drive.readonly`; calendar `calendar.readonly`; email `gmail.readonly` — HANYA BACA; 503 bila OAuth belum dikonfigurasi; 400 bila platform tidak dikenal)
+  - `GET /api/connections/google/oauth/callback?code&state` → tukar code → token, ambil profil platform, simpan koneksi `connected`; redirect ke `/?connection=connected&platform=<platform>` (gagal → `/?connection=error&reason=...&platform=<platform>`). Redirect URI generik `https://hafiztech.masyamin.biz.id/api/connections/google/oauth/callback` HARUS didaftarkan di Console client "hafiztech" (langkah parent yang tertunda).
+- OAuth GitHub (3 Des 2026, client GitHub sendiri — `GITHUB_CLIENT_ID/SECRET`, belum diisi):
+  - `GET /api/connections/github/oauth/start` → `{auth_url}` (scope `read:user`; 503 bila belum dikonfigurasi)
+  - `GET /api/connections/github/oauth/callback?code&state` → tukar code → token, ambil /user, simpan koneksi `connected` (token tidak kedaluwarsa, `expires_at` NULL); redirect ke `/?connection=connected&platform=github`
+- Email (3 Des 2026): metode kunci = App Password SMTP (bukan API key — Gmail API tidak menerima API key untuk mailbox). Verify `api` → login SMTP smtp.gmail.com:587 (STARTTLS); verify `oauth` → Gmail users.getProfile (readonly); verify `cookie` → mail.google.com (redirect accounts.google.com = logout; tanpa penanda positif → "tidak bisa memastikan").
 
 ## Providers — `/api/providers`
 - `GET /api/providers/types` → `{types:[{type,label,base_url,models:[{model,modality}]}]}` (openai, gemini, claude, deepseek)
@@ -125,6 +132,7 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `GET /api/projects/{id}/readiness` → `{project_id,score,ready,open_actions,stuck_tasks,checklist_gaps,checked_at}` (dihitung LIVE dari state nyata)
 - `GET /api/projects/{id}/connections` → `{connections:[{..._conn_view,linked}]}` (koneksi akun + flag tertaut ke project ini)
 - `POST /api/projects/{id}/connections/{conn_id}` → `{linked}` (idempotent)
+- `PUT /api/projects/{id}/connections/{conn_id}` `{"new_connection_id": N}` → `{linked,replaced,old_connection_id,new_connection_id}` (3 Des 2026: ganti koneksi tertaut — lama harus tertaut 404; N milik akun ini 404; platform SAMA 400; N 'connected' 400; N == lama → no-op `{linked:true,replaced:false}`; sukses = satu transaksi + project_log)
 - `DELETE /api/projects/{id}/connections/{conn_id}` → `{unlinked}` (lepas tautan saja)
 - `POST /api/projects/{id}/leader/decide-agents` → `{agents_created}`
 - `POST /api/projects/{id}/leader/check` → `{project_id,findings,proposals}`
@@ -177,10 +185,13 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 ## Prompts / Chatrooms / Inbox / Search — `/api`
 - `GET /api/chatrooms?include_archived=` → `{chatrooms:[{id,name,kind,project_id,pinned,archived,unread_leader}],unread_total}` (`unread_leader` = pesan leader/assistant belum dibaca di room itu; room terarsip tidak dihitung)
 - `POST /api/chatrooms` `{name,kind:general|project|root,project_id?}` → `{id,name,kind}` (root = owner only, one only)
-- `GET /api/chatrooms/{id}` → chatroom + `messages`
+- `GET /api/chatrooms/{id}` → chatroom + `messages` (tiap pesan membawa `attachments: [{stored_name,original_name,mime,size,kind}]`) + `media_jobs` (job video pending/running di room itu; 3 Des 2026)
 - `POST /api/chatrooms/{id}/pin` `{pinned}` → `{pinned}`
 - `POST /api/chatrooms/{id}/archive` `{archived}` → `{archived}`
-- `POST /api/chatrooms/{id}/messages` `{body}` → `{reply,auto_accept?,approval?,project_id?,risk_note?,reachable?}` — understands: keyword "semua accept dan otomatis"; "buatkan project <nama>"; "buatkan bible baru, salin <nama>..."; install links; risky words → approval request; project chatrooms store answers as project memory; root: `/change <teks>` logs a system change. Jawaban owner menandai pesan leader lama sebagai dibaca SEBELUM balasan baru dibuat (badge Prompts hilang lalu muncul lagi untuk balasan baru). Balasan model: max_tokens=800 + frequency/presence penalty; bila model mengulang (loop), balasan dibuang dan balasan baku yang jujur yang disimpan.
+- `POST /api/chatrooms/{id}/messages` `{body}` → `{reply,message_id,auto_accept?,approval?,project_id?,risk_note?,reachable?,attachments?,media?,media_job_id?}` — understands: keyword "semua accept dan otomatis"; "buatkan project <nama>"; "buatkan bible baru, salin <nama>..."; install links; risky words → approval request; project chatrooms store answers as project memory; root: `/change <teks>` logs a system change. Jawaban owner menandai pesan leader lama sebagai dibaca SEBELUM balasan baru dibuat (badge Prompts hilang lalu muncul lagi untuk balasan baru). Balasan model: max_tokens=800 + frequency/presence penalty; bila model mengulang (loop), balasan dibuang dan balasan baku yang jujur yang disimpan.
+- `POST /api/chatrooms/{id}/messages` multipart/form-data (3 Des 2026) → field `body` (opsional) + 1–5 file `files`, maks 20 MB/file; allowlist gambar/video/audio/dokumen; executable ditolak 400. Pesan boleh file-saja.
+- `GET /api/chatrooms/{id}/messages/{msg_id}/attachment/{stored_name}` → file (hanya pemilik chatroom; akun lain 404); inline untuk media, attachment untuk unduhan.
+- Media generate (3 Des 2026): intent "buatkan/generate/gambarkan/lukis/desain + gambar/foto/ilustrasi/poster/logo" → model image router (`POST {base}/images/generations`, URL atau base64; byte disimpan sebagai attachment balasan); intent "buatkan/generate + video/klip/film/animasi" → `media_jobs` + balasan langsung "Video sedang dibuat — nanti ana kirim di sini bila selesai."; poller latar tiap 60 detik (`HAFIZTECH_MEDIA_POLLER=0` mematikan) submit `POST /v1/videos` → poll `GET /v1/videos/{id}` → selesai: mp4 diunduh + pesan follow-up assistant ber-attachment; gagal / >30 menit → pesan follow-up jujur. Tidak ada model image/video → balasan jujur, job TIDAK dibuat. Leader hanya menerima metadata attachment (nama, jenis, ukuran) — bukan isi gambar (vision tidak diklaim).
 - `GET /api/approvals?status=pending` → `{approvals}`
 - `POST /api/approvals/{id}/decide` `{approve}` → `{id,status}`
 - `GET /api/inbox` → `{messages,unread_count,unread_by_project}` (Menu Pesan)
