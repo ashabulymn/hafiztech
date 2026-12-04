@@ -1184,14 +1184,37 @@ async function pageChatroom(page, id) {
   const msgs = room.messages || [];
   // Render attachment pesan (3 Des 2026): gambar inline (klik -> buka
   // penuh), video/audio dengan controls, file lain tautan unduh.
+  // data-auth: endpoint lampiran butuh Authorization — <img src> /
+  // <video src> biasa tidak mengirim token sehingga selalu 401 dan
+  // gambar rusak (bug yang sama dengan screenshot browser lokal,
+  // 4 Des 2026). authMedia() di bawah mengambilnya lewat fetch
+  // bertoken lalu mengganti src/href dengan blob URL.
   const attHtml = (atts, msgId) => (atts || []).map(a => {
     const url = "/api/chatrooms/" + encodeURIComponent(id) + "/messages/" + encodeURIComponent(msgId) + "/attachment/" + encodeURIComponent(a.stored_name);
     const label = esc(a.original_name || a.stored_name) + " (" + fmtSize(a.size) + ")";
-    if (a.kind === "image") return '<div class="mt8"><a href="' + url + '" target="_blank" rel="noopener"><img src="' + url + '" alt="' + esc(a.original_name || "") + '" style="max-width:100%;max-height:320px;border-radius:8px"></a><div class="muted small">' + label + '</div></div>';
-    if (a.kind === "video") return '<div class="mt8"><video src="' + url + '" controls style="max-width:100%;max-height:320px;border-radius:8px"></video><div class="muted small">' + label + '</div></div>';
-    if (a.kind === "audio") return '<div class="mt8"><audio src="' + url + '" controls style="max-width:100%"></audio><div class="muted small">' + label + '</div></div>';
-    return '<div class="mt8"><a href="' + url + '" target="_blank" rel="noopener">' + label + '</a></div>';
+    if (a.kind === "image") return '<div class="mt8"><a data-auth="' + url + '" href="' + url + '" target="_blank" rel="noopener"><img data-auth="' + url + '" src="' + url + '" alt="' + esc(a.original_name || "") + '" style="max-width:100%;max-height:320px;border-radius:8px"></a><div class="muted small">' + label + '</div></div>';
+    if (a.kind === "video") return '<div class="mt8"><video data-auth="' + url + '" src="' + url + '" controls style="max-width:100%;max-height:320px;border-radius:8px"></video><div class="muted small">' + label + '</div></div>';
+    if (a.kind === "audio") return '<div class="mt8"><audio data-auth="' + url + '" src="' + url + '" controls style="max-width:100%"></audio><div class="muted small">' + label + '</div></div>';
+    return '<div class="mt8"><a data-auth="' + url + '" href="' + url + '" target="_blank" rel="noopener">' + label + '</a></div>';
   }).join("");
+  // Ambil semua elemen [data-auth] lewat fetch bertoken, ganti src/href
+  // dengan blob URL. Dipanggil setiap kali pesan di-render ulang.
+  let authBlobs = [];
+  const revokeAuthBlobs = () => { authBlobs.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} }); authBlobs = []; };
+  const authMedia = async (root) => {
+    const els = $$("[data-auth]", root || document);
+    for (const el of els) {
+      if (el.dataset.authDone) continue;
+      el.dataset.authDone = "1";
+      try {
+        const res = await fetch(el.dataset.auth, { headers: state.token ? { Authorization: "Bearer " + state.token } : {} });
+        if (!res.ok) continue;
+        const obj = URL.createObjectURL(await res.blob());
+        authBlobs.push(obj);
+        if (el.tagName === "A") el.href = obj; else el.src = obj;
+      } catch (e) { /* biarkan URL asli — halaman tetap jalan */ }
+    }
+  };
   const msgsHtml = msgs.length ? msgs.map(m => {
     const isUser = m.role === "user" || m.sender === "user";
     let html = '<div class="msg ' + (isUser ? "user" : "assistant") + '">' + esc(m.body || m.text || m.content || "") + attHtml(m.attachments || [], m.id) +
@@ -1260,7 +1283,18 @@ async function pageChatroom(page, id) {
         lbTitle.textContent = (st.title ? st.title + " — " : "") + (st.url || "");
         if (st.shot_seq !== lbSeq) {
           lbSeq = st.shot_seq;
-          lbShot.src = "/api/browser/screenshot?t=" + st.shot_seq;
+          // Screenshot butuh token: <img src> biasa tidak mengirim
+          // Authorization sehingga selalu 401 dan gambar rusak
+          // (4 Des 2026 — browser "tidak terbuka" padahal sesinya jalan).
+          // Ambil lewat fetch bertoken, tampilkan sebagai blob URL.
+          try {
+            const res = await fetch("/api/browser/screenshot?t=" + st.shot_seq, { headers: state.token ? { Authorization: "Bearer " + state.token } : {} });
+            if (!res.ok) throw new Error("screenshot " + res.status);
+            const obj = URL.createObjectURL(await res.blob());
+            if (lbShot._blob) URL.revokeObjectURL(lbShot._blob);
+            lbShot._blob = obj;
+            lbShot.src = obj;
+          } catch (e) { /* biarkan gambar lama; coba lagi saat shot_seq berubah */ }
         }
       } else {
         lbView.style.display = "none";
@@ -1375,7 +1409,7 @@ async function pageChatroom(page, id) {
       } else {
         d = await apiPost("/api/chatrooms/" + encodeURIComponent(id) + "/messages", { body });
       }
-      if (d.reply) box.innerHTML += '<div class="msg assistant">' + esc(d.reply) + attHtml(d.attachments || [], d.message_id) + "</div>";
+      if (d.reply) { box.innerHTML += '<div class="msg assistant">' + esc(d.reply) + attHtml(d.attachments || [], d.message_id) + "</div>"; authMedia(box); }
       if (d.approval) {
         box.innerHTML += '<div class="approval"><b>Approval Request</b><p class="small mt8">' + esc(d.approval.action || d.approval.detail || JSON.stringify(d.approval)) + '</p>' +
           '<div class="row mt8"><button class="btn sm" data-appr2="' + esc(d.approval.id) + '" data-decide="true">Approve</button>' +
@@ -1396,17 +1430,19 @@ async function pageChatroom(page, id) {
   let lastMsgId = msgs.length ? msgs[msgs.length - 1].id : 0;
   let lastJobsCount = (room.media_jobs || []).length;
   const renderMsgs = (list, jobs) => {
+    revokeAuthBlobs();
     box.innerHTML = list.length ? list.map(m => {
       const isUser = m.role === "user" || m.sender === "user";
       return '<div class="msg ' + (isUser ? "user" : "assistant") + '">' + esc(m.body || m.text || m.content || "") + attHtml(m.attachments || [], m.id) +
         (m.created_at ? '<div class="meta">' + fmtDate(m.created_at) + "</div>" : "") + "</div>";
     }).join("") : '<p class="empty">Belum ada pesan. Mulai percakapan di bawah.</p>';
+    authMedia(box);
     const ind = $("#chat-video-indicator", page);
     if (ind) ind.style.display = (jobs && jobs.length) ? "block" : "none";
     bindApprovals();
   };
   const pollTimer = setInterval(async () => {
-    if (!document.contains(box)) { clearInterval(pollTimer); return; }
+    if (!document.contains(box)) { clearInterval(pollTimer); revokeAuthBlobs(); return; }
     try {
       const r = await apiGet("/api/chatrooms/" + encodeURIComponent(id));
       const list = r.messages || [];
@@ -1426,6 +1462,7 @@ async function pageChatroom(page, id) {
     catch (e) { apiErrorToast(e); }
   });
   bindApprovals();
+  authMedia(page);
   $("#chat-send", page).onclick = send;
   // Enter di kotak chat = baris baru (3 Des 2026, perintah owner); kirim
   // HANYA lewat tombol Send. Textarea secara bawaan sudah memasukkan

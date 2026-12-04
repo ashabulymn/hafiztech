@@ -923,3 +923,27 @@ net::ERR_NAME_NOT_RESOLVED" + "Request failed (500)".
   (bukan 500 kosong). Tes baru: 3 tes `_normalize_url` (skema ganda,
   satu slash, host biasa, host ditolak tetap ditolak).
 - Tes: 258 passed, 1 skipped (255 + 3 baru).
+
+## Perbaikan 4 Desember 2026 — Screenshot browser lokal tidak tampil (401)
+
+Laporan user 08:13 WIB (screenshot): panel Browser Lokal menampilkan
+URL + judul TikTok dengan benar, tapi gambarnya rusak — "browser sama
+sekali tidak terbuka", baik lewat panel maupun perintah chatroom.
+
+- Diagnosis: `lbShot.src = "/api/browser/screenshot"` memakai tag
+  `<img>` biasa, yang tidak mengirim header Authorization. Endpoint
+  screenshot menuntut token (CurrentAccount) — permintaan gambar selalu
+  ditolak 401. Verifikasi live: GET /api/browser/screenshot tanpa
+  token -> 401; dengan token -> 200 PNG. Sesi browser di server
+  sebenarnya sudah terbuka (state open, URL + judul benar).
+  Kekeliruan verifikasi 3 Des: ana hanya memeriksa screenshot lewat
+  curl bertoken, bukan lewat render di browser — jadi cacat ini lolos.
+  Mulai sekarang verifikasi tampilan harus di browser sungguhan.
+- Perbaikan (frontend saja, backend tidak berubah): (1) screenshot
+  diambil lewat fetch bertoken lalu ditampilkan sebagai blob URL
+  (URL lama di-revoke); (2) cacat yang sama diperbaiki di lampiran
+  chatroom — img/video/audio/tautan unduh memakai `data-auth` dan
+  diambil lewat fetch bertoken oleh `authMedia()` (dipanggil tiap
+  render pesan; blob lama di-revoke sebelum render ulang).
+- Tes: 258 passed, 1 skipped (tidak ada tes backend baru — perubahan
+  murni frontend; verifikasi via browser sungguhan setelah deploy).
