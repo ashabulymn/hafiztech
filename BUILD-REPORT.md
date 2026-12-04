@@ -1596,6 +1596,17 @@ Perintah render di `app/karaoke.py` kini:
   Render penuh 10 dtk ProRes di container kemungkinan ~1–2 menit (bukan
   blocker — timeout karaoke.py 900 dtk, check endpoint 300 dtk).
 
-### Verifikasi live sesudah deploy (4 Des 2026, ~15:xx WIB)
+### Verifikasi live sesudah deploy (4 Des 2026, ~15:16 WIB)
 
-- (diisi sesudah auto-deploy — GET /api/tools/3/check live)
+- Push commit `7f07f89f` (GitHub, terverifikasi via raw fetch —
+  `check_remotion_render` + `--prores-profile` di `app/karaoke.py`,
+  `KaraokeShort.tsx` + registrasi di Root.tsx ada di remote); auto-deploy
+  selesai ~15:15 WIB (health OK).
+- `GET /api/tools/3/check` live → `available=true`, Node `v20.20.2`,
+  detail: "render still KaraokeShort 1 frame berhasil dalam **29 dtk**
+  (frame 45/90, 57 KB PNG, font Fredoka + Baloo 2 terpasang)". **Render
+  Remotion pertama yang terbukti jalan DI CONTAINER** — proyek ter-vendor,
+  font terpasang, Chrome Playwright ter-resolve dinamis. Angka live
+  pertama di host ARM64 kecil: 29 dtk untuk 1 still (termasuk bundling);
+  render penuh ProRes 10 dtk (300 frame) diperkirakan beberapa menit —
+  masih dalam timeout karaoke.py (900 dtk) dan check (300 dtk).
