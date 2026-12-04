@@ -2,6 +2,8 @@
 import json
 import re
 import secrets
+import subprocess
+import sys
 import urllib.parse
 from datetime import datetime, timedelta
 
@@ -1890,6 +1892,22 @@ def create_skill(body: SkillIn, account: dict = CurrentAccount):
     return {"id": cur.lastrowid, "name": body.name}
 
 
+@router.put("/skills/{skill_id}")
+def update_skill(skill_id: int, body: SkillIn, account: dict = CurrentAccount):
+    """Perbarui skill milik akun sendiri (name/description/steps).
+    Dipakai untuk memperkaya steps skill yang sudah ada TANPA mengubah
+    id-nya (jangan hapus + buat ulang). 404 bila bukan milik akun."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM skills WHERE id = ? AND account_id = ?", (skill_id, account["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Skill tidak ditemukan")
+        conn.execute(
+            "UPDATE skills SET name = ?, description = ?, steps = ? WHERE id = ?",
+            (body.name, body.description, json.dumps(body.steps), skill_id))
+    return {"id": skill_id, "name": body.name}
+
+
 @router.delete("/skills/{skill_id}")
 def delete_skill(skill_id: int, account: dict = CurrentAccount):
     with connect() as conn:
@@ -1907,6 +1925,66 @@ def list_tools(account: dict = CurrentAccount):
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM tools WHERE account_id = ? ORDER BY id", (account["id"],)).fetchall()]
     return {"tools": rows}
+
+
+def _run_version_cmd(cmd: list, timeout: int = 10) -> tuple[bool, str | None, str]:
+    """Jalankan perintah --version singkat. Kembalikan
+    (ditemukan, versi, detail). Jujur: tidak ditemukan = available False."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return False, None, f"perintah '{cmd[0]}' tidak ditemukan di container"
+    except subprocess.TimeoutExpired:
+        return False, None, f"perintah '{cmd[0]}' timeout setelah {timeout} dtk"
+    except Exception as e:
+        return False, None, f"gagal menjalankan '{cmd[0]}': {e}"
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    first = out.split("\n")[0].strip() if out else ""
+    if proc.returncode != 0:
+        return False, None, f"'{cmd[0]}' keluar dengan kode {proc.returncode}: {first[:200]}"
+    return True, (first or None), first
+
+
+@router.get("/tools/{tool_id}/check")
+def check_tool(tool_id: int, account: dict = CurrentAccount):
+    """Cek JUJUR apakah biner tool ini benar-benar ada di container.
+    ffmpeg -> ffmpeg -version; Whisper -> import faster_whisper;
+    Remotion -> node --version (Node adalah runtime Remotion);
+    Blender -> blender --version (tidak terpasang = jawaban benar);
+    muse-video / Muse-Canvas -> layanan remote, tidak bisa dicek lokal
+    (available=false untuk cek lokal, JANGAN klaim available).
+    Tool tidak ditemukan / milik akun lain -> 404."""
+    with connect() as conn:
+        tool = row_to_dict(conn.execute(
+            "SELECT * FROM tools WHERE id = ? AND account_id = ?",
+            (tool_id, account["id"])).fetchone())
+    if not tool:
+        raise HTTPException(status_code=404, detail="Tool tidak ditemukan")
+    name = (tool.get("name") or "").strip().lower()
+    base = {"tool_id": tool["id"], "name": tool.get("name")}
+    if name in ("muse-video", "muse-canvas"):
+        return {**base, "available": False, "version": None,
+                "detail": "layanan remote — tidak bisa dicek lokal (tidak ada biner lokal)"}
+    if name == "ffmpeg":
+        ok, version, detail = _run_version_cmd(["ffmpeg", "-version"])
+        return {**base, "available": ok, "version": version, "detail": detail}
+    if name == "whisper":
+        cmd = [sys.executable, "-c",
+               "import faster_whisper, importlib.metadata as m; "
+               "print(getattr(faster_whisper, '__version__', '') or m.version('faster-whisper'))"]
+        ok, version, detail = _run_version_cmd(cmd)
+        return {**base, "available": ok, "version": version,
+                "detail": (f"faster-whisper {detail}" if ok else detail)}
+    if name == "remotion":
+        ok, version, detail = _run_version_cmd(["node", "--version"])
+        return {**base, "available": ok, "version": version,
+                "detail": (f"Node.js {detail} — Node adalah runtime Remotion" if ok
+                           else detail)}
+    if name == "blender":
+        ok, version, detail = _run_version_cmd(["blender", "--version"])
+        return {**base, "available": ok, "version": version, "detail": detail}
+    return {**base, "available": False, "version": None,
+            "detail": "tidak ada pemeriksa lokal untuk tool ini"}
 
 
 class ToolIn(BaseModel):

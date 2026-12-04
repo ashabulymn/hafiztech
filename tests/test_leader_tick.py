@@ -88,10 +88,11 @@ def test_leader_rules_default_and_roundtrip(client, owner):
     r = client.get("/api/owner/leader-rules", headers=owner)
     assert r.status_code == 200
     d = r.json()
-    assert len(d["rules"]) == 7
+    assert len(d["rules"]) == 8
     assert d["custom"] is False
     assert "Leader aktif memeriksa project" in d["rules"][0]
     assert "minimal 3 hari ke depan sudah ada/terjadwal" in d["rules"][6]
+    assert "layak publik dan aman untuk channel anak" in d["rules"][7]
     assert d["default"] == d["rules"]
     custom = ["Aturan khusus owner.", "Leader lapor tiap jam."]
     r = client.post("/api/owner/leader-rules", json={"rules": custom},
@@ -544,8 +545,9 @@ def test_leader_rules_include_three_day_coverage(client, owner):
     client.post("/api/owner/leader-rules", json={"rules": d["default"]},
                 headers=owner)
     d = client.get("/api/owner/leader-rules", headers=owner).json()
-    assert len(d["rules"]) == 7
+    assert len(d["rules"]) == 8
     assert d["rules"][6] == RULE_7
+    assert "layak publik dan aman untuk channel anak" in d["rules"][7]
     assert d["default"] == d["rules"]
     # Aturan 7 masuk ke system prompt leader (bukan hanya tersimpan).
     p = make_project(client, owner, name="Rules7 Proj")

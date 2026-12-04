@@ -2,6 +2,16 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# Tool biner (4 Des 2026): ffmpeg + Node.js 20 LTS + faster-whisper.
+# python:3.11-slim TIDAK membawa curl/ca-certificates/gnupg — pasang dulu
+# (dibutuhkan script setup nodesource), baru Node. Blender SENGAJA tidak
+# dipasang (keputusan owner 3 Des 2026 masih menggantung).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg curl ca-certificates gnupg \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
 # Browser lokal (3 Des 2026): Playwright + Chromium ARM64 untuk panel
 # browser di chatroom. Chromium jalan sebagai root -> --no-sandbox dipakai
 # saat launch (lihat app/browser_local.py). Browser disimpan di dalam

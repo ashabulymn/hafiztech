@@ -6,6 +6,7 @@ model does not guess on anything already determined.
 """
 import json
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -44,6 +45,12 @@ DEFAULT_LEADER_RULES = [
     "Leader tidak pernah melakukan aksi terlarang (hapus project, cabut koneksi, ubah kunci provider, kirim pesan ke user lain) tanpa persetujuan owner.",
     "Semua keputusan dan alasan leader dicatat di Log project dan disampaikan ke owner lewat Menu Pesan bila penting.",
     "Tugas project yang berjalan harus selalu diperbarui sehingga minimal 3 hari ke depan sudah ada/terjadwal.",
+    # Aturan 8 (perintah owner 4 Des 2026, 13:16 WIB — pelajaran S1E1):
+    # judul/deskripsi video HARUS layak publik dan aman untuk channel anak.
+    # Gate wajib sebelum publish ditegakkan di KODE (_publish_ready_video
+    # + check_publish_gate), bukan hanya di prompt — janji leader di chat
+    # (13:10 WIB) bukan aturan sampai ada di sini.
+    "Judul dan deskripsi video harus layak publik dan aman untuk channel anak — sesuai isi konten, bukan catatan proses (dilarang: 'revisi QC', 'Revision', 'belum produksi/render/upload', 'Berikut naskah'); judul maks 100 karakter; untuk channel Kids berbahasa Inggris. Sebelum publish, Leader WAJIB memeriksa judul + deskripsi — tidak boleh ada teks internal QC/riset/produksi yang lolos.",
 ]
 
 # Kode hari (Inggris, 3 huruf) untuk jadwal mingguan.
@@ -177,7 +184,10 @@ def qc_check(project_id: int, draft: str, revision: int = 0) -> dict:
     if not passed and revision < MAX_REVISIONS:
         firmer = (
             "STRICT CORRECTION (revision {n}): the previous output violated these rules: {rules}. "
-            "Regenerate and obey EVERY rule exactly. Do not guess."
+            "Regenerate and obey EVERY rule exactly. Do not guess. "
+            "Output ONLY the corrected draft — no revision header, no notes about the revision, "
+            "no 'Berikut revisi' or similar preamble. If the original draft starts with a "
+            "'Judul:' line, KEEP that line unchanged as the first line."
         ).format(n=revision + 1, rules="; ".join(v["rule"] for v in violations))
         result["auto_fix"] = {"revision": revision + 1, "firmer_prompt": firmer,
                               "status": "auto-fixed, awaiting new draft"}
@@ -620,9 +630,23 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
 
     if kind in ("research", "plan", "script", "content"):
         built = build_prompt(project_id, f"Kerjakan task: {task['title']}", task["title"])
+        # Judul eksplisit di baris pertama draft (perintah owner 4 Des 2026):
+        # judul yang terposting diambil dari baris "Judul:" — tanpa baris
+        # ini, judul diambil dari baris pertama draft mentah (cacat S1E1:
+        # judul terposting adalah catatan revisi QC). Kids -> Inggris.
+        _niche = (project.get("niche") or "").lower()
+        _kids = ("kids" in _niche) or ("anak" in _niche)
+        _title_rule = (
+            "Draft HARUS diawali baris 'Judul: <judul video>' — judul video yang layak publik, "
+            "maks 100 karakter, sesuai isi konten (bukan catatan proses seperti 'revisi QC' atau "
+            "'Berikut naskah'). "
+            + ("Untuk project Kids ini, baris Judul dan isi naskah berbahasa Inggris. "
+               if _kids else "")
+            + "Baris berikutnya adalah isi naskah.")
         system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
                   "Kerjakan tugas berikut dengan mengikuti semua aturan bible yang tercantum. "
-                  "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang tidak kamu kerjakan.")
+                  "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang tidak kamu kerjakan. "
+                  + _title_rule)
         draft, note = _call_chat_model(account_id, system, built["prompt"])
         if draft is None:
             if "belum ada model chat" in (note or ""):
@@ -684,7 +708,10 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
             return {"executed": False, "reason": "max revisions"}
         firmer = (result.get("auto_fix") or {}).get("firmer_prompt", "")
         system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
-                  "Perbaiki draft berikut sampai lolos semua aturan bible.")
+                  "Perbaiki draft berikut sampai lolos semua aturan bible. "
+                  "Keluarkan HANYA draft yang sudah diperbaiki, TANPA header atau catatan revisi di atasnya "
+                  "(tanpa 'Berikut revisi', tanpa 'Revision'), dan PERTAHANKAN baris 'Judul:' dari draft asal "
+                  "sebagai baris pertama bila ada.")
         fixed, note = _call_chat_model(account_id, system, firmer + "\n\nDRAFT:\n" + draft)
         if fixed is None:
             _finish("pending", f"auto-fix gagal: {note}", worked=False)
@@ -819,6 +846,20 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                                  (res["url"], task["id"]))
                 return {"executed": True, "reason": "posted", "posted": True,
                         "video_id": res["video_id"], "url": res["url"]}
+            if res.get("gate_failed"):
+                # GATE PUBLISH (perintah owner 4 Des 2026, 13:16 WIB):
+                # judul/deskripsi tidak layak publik — JANGAN upload.
+                # Task 'failed' supaya tick me-retry maks 3x (pola yang
+                # sudah ada) lalu needs_owner; owner bisa memperbaiki
+                # draft/judul lalu task jalan lagi. posted TIDAK ditandai.
+                _leader_log(project_id,
+                            f"Gate publish task '{task['title']}': {res['reason']} — upload DIBATALKAN.")
+                inbox_message(account_id, project_id, "urgent",
+                              f"[Leader — {project['name']}] Publish dibatalkan gate: "
+                              f"{res['reason']} (task '{task['title']}'). "
+                              "Perbaiki judul/deskripsi di draft, lalu task akan dicoba lagi.")
+                _finish("failed", f"gate publish: {res['reason']} — upload TIDAK dilakukan")
+                return {"executed": False, "reason": res["reason"]}
             if res.get("waiting"):
                 # Belum bisa upload (tidak ada koneksi / file hilang) —
                 # task tetap pending, tanpa spam inbox (eskalasi koneksi
@@ -2312,10 +2353,170 @@ def _create_shorts_publish_task(project_id: int):
         return {"id": cur.lastrowid, "title": title}
 
 
+# ---------------------------------------------------------------- judul/deskripsi publish
+# (perintah owner 4 Des 2026, 13:14 + 13:16 WIB — cacat judul S1E1:
+# video terposting berjudul "Berikut revisi QC (Revision 1) — riset yang
+# diperbaiki saja, belum produksi, belum render, belum upload." karena
+# _publish_ready_video memakai baris pertama draft terakhir sebagai judul,
+# dan draft terakhir adalah catatan revisi QC. Urutan di publish:
+# ekstrak -> gate -> upload. Gate GAGAL = JANGAN upload.)
+
+# Kata/frasa proses — teks internal yang TIDAK PERNAH boleh jadi judul
+# atau deskripsi publik. Dicek case-insensitive (substring untuk frasa,
+# kata utuh untuk kata tunggal seperti "qc"/"riset").
+PROCESS_PHRASES = (
+    "revisi qc", "revision", "berikut revisi", "belum produksi",
+    "belum render", "belum upload", "berikut naskah",
+)
+PROCESS_WORDS = ("qc", "riset")
+
+# Kata penanda Bahasa Indonesia (fungsional — untuk gate Kids: judul +
+# deskripsi channel Kids harus berbahasa Inggris). Sengaja konservatif:
+# kata sambung umum ("dan", "yang") TIDAK masuk — judul "Gajah dan Balon
+# Merah" saja tidak cukup membuktikan Bahasa Indonesia.
+INDONESIAN_MARKERS = (
+    "berikut", "revisi", "belum", "naskah", "adalah", "dengan", "untuk",
+    "saya", "kami", "kita", "ini", "itu", "juga", "akan", "tidak", "bisa",
+    "mari", "ayo", "lihat", "sudah", "masih", "saat", "ketika", "sebuah",
+    "dalam", "antara", "kepada", "tentang", "seperti", "karena", "supaya",
+    "agar", "atau", "tetapi", "namun", "lalu", "kemudian", "sekarang",
+    "nanti", "tadi", "kemarin", "besok",
+)
+
+# Contoh benar (jawaban leader 13:10 WIB, 4 Des 2026) — dipakai tes gate.
+GOOD_TITLE_EXAMPLE = "The Red Balloon | Learn RED with Domang | Domang's World"
+GOOD_DESCRIPTION_EXAMPLE = (
+    "Join Domang, Seroja, and Harmoni in Sunny Meadow! Today we learn one color: RED. "
+    "Look at the big red balloon float up, up, up! A gentle color-learning adventure "
+    "for kids ages 4–8. #DomangsWorld #LearnColors #KidsLearning #Shorts")
+
+
+def _contains_process_text(text: str) -> str | None:
+    """Kembalikan frasa/kata proses pertama yang ditemukan (lowercase),
+    atau None bila bersih."""
+    low = (text or "").lower()
+    for phrase in PROCESS_PHRASES:
+        if phrase in low:
+            return phrase
+    words = re.findall(r"[a-z]+", low)
+    for word in PROCESS_WORDS:
+        if word in words:
+            return word
+    return None
+
+
+def _looks_indonesian(text: str) -> str | None:
+    """Kembalikan kata penanda Indonesia pertama yang ditemukan, atau None."""
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    for marker in INDONESIAN_MARKERS:
+        if marker in words:
+            return marker
+    return None
+
+
+def _is_kids_niche(project: dict) -> bool:
+    niche = (project.get("niche") or "").lower()
+    return ("kids" in niche) or ("anak" in niche)
+
+
+def _clean_task_title(task: dict) -> str:
+    """Judul task dibersihkan dari prefix + tanggal + 'ke YouTube' —
+    fallback terakhir bila tidak ada draft yang bisa dipakai."""
+    title = (task.get("title") or "").replace(SHORTS_PUBLISH_TASK_PREFIX, "").strip()
+    for prefix in ("Video Shorts", "Riset Shorts", "Naskah Shorts", "QC Shorts"):
+        if title.lower().startswith(prefix.lower()):
+            title = title[len(prefix):].strip(" —-")
+    title = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", title)
+    title = re.sub(r"\bke YouTube\b", "", title, flags=re.IGNORECASE)
+    title = re.sub(r"\s+", " ", title).strip(" —-")
+    return title
+
+
+def _clean_description(draft: str) -> str:
+    """Deskripsi = isi draft tanpa baris 'Judul:' dan tanpa baris yang
+    mengandung kata proses (barisnya yang dibuang, bukan seluruh draft)."""
+    kept = []
+    for line in (draft or "").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith("judul:"):
+            continue
+        if _contains_process_text(stripped):
+            continue
+        kept.append(stripped)
+    return "\n".join(kept).strip()[:5000]
+
+
+def _extract_title_from_drafts(project_id: int, task: dict) -> tuple[str, str]:
+    """Judul + deskripsi publish dari draft agen (project_memory kind
+    'agent_result', terbaru dulu).
+    Urutan: (1) baris 'Judul: <judul>' eksplisit di draft mana pun (terbaru
+    dulu); (2) baris pertama draft (terbaru dulu) yang bebas kata proses —
+    ini yang menyelamatkan draft lama tanpa baris Judul:; (3) judul task
+    yang dibersihkan. Baris yang mengandung kata proses TIDAK PERNAH
+    dijadikan judul. Deskripsi diambil dari draft terbaru (dibersihkan)."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'agent_result' "
+            "ORDER BY id DESC LIMIT 10", (project_id,)).fetchall()
+    drafts = [(r["content"] or "").strip() for r in rows if (r["content"] or "").strip()]
+    title = ""
+    for draft in drafts:
+        for line in draft.split("\n"):
+            stripped = line.strip()
+            if stripped.lower().startswith("judul:"):
+                value = stripped[len("judul:"):].strip()
+                if value and not _contains_process_text(value):
+                    title = value
+                    break
+        if title:
+            break
+    if not title:
+        for draft in drafts:
+            first = draft.split("\n")[0].strip()
+            if first and not _contains_process_text(first):
+                title = first
+                break
+    if not title:
+        title = _clean_task_title(task)
+    description = _clean_description(drafts[0]) if drafts else ""
+    return title, description
+
+
+def check_publish_gate(title: str, description: str, is_kids: bool) -> tuple[bool, list]:
+    """GATE WAJIB sebelum publish (kode, bukan prompt): judul + deskripsi
+    harus layak publik dan aman untuk channel anak. Kembalikan
+    (lolos, [alasan, ...]). Dipanggil SETELAH ekstraksi, SEBELUM upload."""
+    reasons = []
+    title = (title or "").strip()
+    description = (description or "").strip()
+    if not title:
+        reasons.append("judul kosong")
+    if len(title) > 100:
+        reasons.append(f"judul {len(title)} karakter (maks 100)")
+    bad = _contains_process_text(title)
+    if bad:
+        reasons.append(f"judul mengandung teks internal: '{bad}'")
+    bad = _contains_process_text(description)
+    if bad:
+        reasons.append(f"deskripsi mengandung teks internal: '{bad}'")
+    if is_kids:
+        marker = _looks_indonesian(title)
+        if marker:
+            reasons.append(f"judul bukan bahasa Inggris untuk channel Kids (kata: '{marker}')")
+        marker = _looks_indonesian(description)
+        if marker:
+            reasons.append(f"deskripsi bukan bahasa Inggris untuk channel Kids (kata: '{marker}')")
+    return (not reasons), reasons
+
+
 def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict) -> dict:
     """Upload video siap ke YouTube. Sukses -> {"ok": True, "video_id",
     "url", "title"} (hasil dicatat: memory 'publish_result', statistik
     posts +1, Log, inbox berisi link). Gagal -> {"ok": False, "reason"}.
+    Gate publish gagal -> {"ok": False, "gate_failed": True, "reason"}
+    (judul/deskripsi tidak layak publik — upload TIDAK dilakukan).
     Tidak ada koneksi OAuth -> {"ok": False, "waiting": True} (task
     tetap pending — owner perlu Reauth/hubungkan dulu)."""
     project_id = task["project_id"]
@@ -2332,21 +2533,17 @@ def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict
         return {"ok": False, "waiting": True,
                 "reason": "tidak ada koneksi YouTube OAuth yang bisa dipakai untuk upload"}
     row = oauth_rows[0]
-    # Judul/deskripsi dari naskah terakhir (agent_result); fallback judul task.
-    title = (task.get("title") or "").replace(SHORTS_PUBLISH_TASK_PREFIX, "").strip()
-    description = ""
-    with connect() as conn:
-        draft_row = conn.execute(
-            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'agent_result' "
-            "ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
-    if draft_row and draft_row["content"]:
-        draft = draft_row["content"].strip()
-        first_line = draft.split("\n")[0].strip()
-        if first_line:
-            title = first_line
-        description = draft
+    # Judul/deskripsi dari draft agen (baris "Judul:" eksplisit dulu,
+    # lalu baris pertama yang bersih, lalu judul task yang dibersihkan) —
+    # lalu GATE WAJIB: gagal = JANGAN upload (alasan di 'reason').
+    title, description = _extract_title_from_drafts(project_id, task)
     niche = (project.get("niche") or "").lower()
-    made_for_kids = ("kids" in niche) or ("anak" in niche)
+    made_for_kids = _is_kids_niche(project)
+    ok, reasons = check_publish_gate(title, description, made_for_kids)
+    if not ok:
+        return {"ok": False, "gate_failed": True,
+                "reason": "judul/deskripsi tidak layak publik: " + "; ".join(reasons)}
+    title = title[:100]
     try:
         result = youtube_upload_video(row, video_path, title, description,
                                       privacy="unlisted", made_for_kids=made_for_kids)

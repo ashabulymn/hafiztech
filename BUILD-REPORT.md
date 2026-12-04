@@ -1190,3 +1190,168 @@ dibuat. Tema test: teaser S1E1 The Red Balloon.
   bila test live membuktikan provider menolak.
 - Batasan lama tetap berlaku: retry upload putus bisa duplikat,
   default privacy unlisted, video chatroom ad-hoc tetap 16:9.
+
+## Tambahan 4 Desember 2026 — tool biner + gate publish judul/deskripsi + panduan karaoke
+
+Perintah owner 4 Des 2026 13:14 + 13:16 WIB. Pemicu: Shorts test S1E1
+terposting ke YouTube dengan judul "Berikut revisi QC (Revision 1) — riset
+yang diperbaiki saja, belum produksi, belum render, belum upload." —
+penyebab: `_publish_ready_video` memakai baris pertama draft terakhir
+sebagai judul, dan draft terakhir adalah catatan revisi QC. Owner mengajari
+leader di chatroom (13:09 WIB) + menegaskan (13:16 WIB): pelajaran ini
+harus permanen untuk SEMUA project. Leader sempat berjanji di chat (13:10
+WIB) mengunci gate sebelum publish — janji di chat BUKAN aturan; build ini
+membuatnya nyata di kode. **Judul video S1E1 yang sudah terposting TIDAK
+diubah** (owner: "Biarkan dulu") — perbaikan hanya untuk publish berikutnya;
+tidak ada panggilan YouTube API untuk mengubah judul yang sudah live.
+
+### 1. Tool biner terpasang (Dockerfile + requirements)
+
+- `Dockerfile`: `apt install ffmpeg curl ca-certificates gnupg`
+  (python:3.11-slim TIDAK membawa curl/ca-certificates/gnupg — dipasang
+  dulu karena dibutuhkan script setup nodesource), lalu Node.js 20 LTS via
+  `curl -fsSL https://deb.nodesource.com/setup_20.x | bash -` +
+  `apt install nodejs`.
+- `requirements.txt`: `faster-whisper==1.2.1` — versi TERVERIFIKASI ada di
+  PyPI 4 Des 2026 (`https://pypi.org/pypi/faster-whisper/json`,
+  release_url `.../1.2.1/`); CPU via CTranslate2, bukan openai-whisper+torch.
+- **Blender SENGAJA tidak dipasang** (keputusan owner 3 Des 2026 masih
+  menggantung).
+- Endpoint baru `GET /api/tools/{tool_id}/check` (di `app/routers/resources.py`,
+  dekat `list_tools`): menjalankan biner tool itu (`--version`, timeout
+  ~10 dtk, `subprocess`) dan mengembalikan
+  `{"tool_id","name","available","version","detail"}` secara JUJUR.
+  Pemetaan: ffmpeg → `ffmpeg -version`; Whisper → import faster-whisper +
+  versinya; Remotion → `node --version` (Node adalah runtime Remotion);
+  Blender → `blender --version` (melaporkan tidak terpasang — itu jawaban
+  benar); muse-video / Muse-Canvas → layanan remote, "tidak bisa dicek
+  lokal", `available=false` (JANGAN klaim available). Tool tidak ditemukan
+  / milik akun lain → 404. Hasil check live sesudah deploy (lihat bawah).
+
+### 2. Skill diperkaya (tanpa ubah id)
+
+- Perbandingan live (GET /api/skills, 4 Des 2026) vs seed script: record
+  live SAMA PERSIS dengan seed (id 2 = 6 langkah, id 5 = 4 langkah,
+  id 6 = 4 langkah) — tapi lebih tipis dari skill lokal Remotion + format
+  murottal (tanpa font/warna kanon, tanpa nilai spring, tanpa perintah
+  Whisper/Remotion konkret). Maka diperkaya (langkah lama dipertahankan,
+  langkah baru ditambahkan di akhir):
+  - id 2 "Domang: Subtitle Tengah + Voice-Over": +2 langkah (font kanon
+    Fredoka Bold / Baloo 2 + warna #E63946/#FFF8E7/#7EC8E3; rujukan karaoke
+    ke skill 5/6 + PANDUAN-SUBTITLE-KARAOKE.md + prasyarat VO).
+  - id 5 "Domang: Remotion Teks Karaoke": +3 langkah (font/warna kanon;
+    format file kata `{w,start,end}` + contoh birthdayWords.ts +
+    spring damping 10 / stiffness 140 / mass 0,6; perintah render Remotion
+    + ffmpeg final yuv420p + faststart).
+  - id 6 "Murottal: Karaoke Whisper + Remotion": +3 langkah (faster-whisper
+    small/int8 CPU, `word_timestamps=True`, `language="ar"`, Whisper hanya
+    jam; pemetaan match-words.py + flag matched/merged; acuan Ayat Kursi v3
+    64,27 dtk, 1080x1920, audio ar.alafasy/262.mp3 51,92 dtk).
+- Endpoint baru `PUT /api/skills/{skill_id}` (update name/description/steps,
+  milik akun sendiri; 404 bila bukan miliknya). Seed script
+  (`~/workspace/hafiztech/seed_domang_murottal.py`) diperbarui dengan steps
+  yang sama supaya seed berikutnya membawa versi yang diperkaya; penerapan
+  ke live dilakukan via API PUT sesudah deploy (id skill TIDAK berubah —
+  tidak ada hapus + buat ulang).
+
+### 3. Aturan judul/deskripsi + GATE WAJIB sebelum publish (kode)
+
+- **Aturan leader 8** (baru, di `DEFAULT_LEADER_RULES`, mengalir ke system
+  prompt leader lewat `merged_leader_rules` seperti aturan lain —
+  diverifikasi tes): "Judul dan deskripsi video harus layak publik dan aman
+  untuk channel anak — sesuai isi konten, bukan catatan proses (dilarang:
+  'revisi QC', 'Revision', 'belum produksi/render/upload', 'Berikut naskah');
+  judul maks 100 karakter; untuk channel Kids berbahasa Inggris. Sebelum
+  publish, Leader WAJIB memeriksa judul + deskripsi — tidak boleh ada teks
+  internal QC/riset/produksi yang lolos." Total aturan default kini 8.
+  Digabung dengan rule judul/deskripsi brief awal menjadi SATU rule padat
+  (tidak duplikat).
+- **Ekstraksi judul** (`_extract_title_from_drafts()` di `app/services.py`):
+  (1) baris `Judul: <judul>` eksplisit (case-insensitive) di draft terbaru
+  dulu; (2) bila tidak ada, baris pertama draft (terbaru dulu) yang bebas
+  kata proses; (3) fallback judul task yang dibersihkan dari prefix
+  ("Video Shorts"/"Riset Shorts"/tanggal "2026-12-04"/"ke YouTube").
+  Baris yang mengandung kata proses TIDAK PERNAH dijadikan judul.
+  **Deskripsi** (`_clean_description()`): isi draft tanpa baris `Judul:`
+  dan tanpa baris yang mengandung kata proses (barisnya yang dibuang,
+  bukan seluruh draft). Judul dipotong maks 100 karakter sesudah gate lolos.
+- **Gate** (`check_publish_gate()`): di `_publish_ready_video`, urutan
+  ekstrak → gate → upload. Gate memeriksa: (a) tidak ada teks internal
+  ("revisi QC", "Revision", "Berikut revisi", "belum produksi/render/upload",
+  "Berikut naskah", "QC", "riset"); (b) judul tidak kosong, maks 100
+  karakter; (c) project niche Kids/anak → judul + deskripsi berbahasa
+  Inggris (deteksi kata penanda Indonesia, konservatif — kata sambung umum
+  seperti "dan"/"yang" tidak dihitung); (d) deskripsi bukan draft mentah
+  berisi header catatan (baris proses sudah dibuang di ekstraksi, gate
+  memeriksa ulang hasil akhirnya).
+- **Bila gate GAGAL: JANGAN upload.** `_publish_ready_video` mengembalikan
+  `{"ok": False, "gate_failed": True, "reason": ...}`; executor kind
+  `publish` menandai task `failed` (retry maks 3x oleh tick lewat pola
+  `task_revise` yang sudah ada, lalu needs_owner — TIDAK ada mekanisme
+  retry baru), menulis Log + inbox urgent yang jujur menyebut alasan gate
+  ("judul/deskripsi tidak layak publik: ..."), dan TIDAK menandai posted.
+  Bila gate lolos: upload seperti biasa.
+- **Instruksi agen naskah** (executor kind research/plan/script/content):
+  system prompt ditambah kewajiban draft diawali baris `Judul: <judul video>`
+  (Bahasa Inggris bila niche Kids/anak — pola yang sama dengan
+  `made_for_kids`); aturan Bahasa Indonesia untuk project non-Kids tidak
+  berubah.
+- **Prompt auto-fix QC**: `qc_check` (firmer_prompt) + system prompt executor
+  kind `qc` kini memerintahkan: keluarkan HANYA draft yang sudah diperbaiki,
+  TANPA header/catatan revisi di atasnya, dan PERTAHANKAN baris `Judul:`
+  dari draft asal.
+- **Contoh benar** (jawaban leader 13:10 WIB, dipakai satu tes gate —
+  HARUS lolos): judul "The Red Balloon | Learn RED with Domang |
+  Domang's World"; deskripsi "Join Domang, Seroja, and Harmoni in Sunny
+  Meadow! Today we learn one color: RED. Look at the big red balloon float
+  up, up, up! A gentle color-learning adventure for kids ages 4–8.
+  #DomangsWorld #LearnColors #KidsLearning #Shorts".
+- **Pelajaran durable**: aturan leader 8 (kode) + appendix ini + blueprint
+  §11 + project_memory kind `lesson` di project 1 (Domang's World) via
+  `POST /api/projects/1/memory` sesudah deploy.
+- Isu looping balasan leader TIDAK disentuh (di luar scope).
+  `MAX_REVISIONS=3` global dan jalur long-form/`run_schedule_now` tidak diubah.
+
+### 4. Panduan subtitle + karaoke
+
+`~/workspace/hafiztech/PANDUAN-SUBTITLE-KARAOKE.md` (dokumen arahan, BUKAN
+build langkah render karaoke penuh): (a) rangkum cara kemarin — Short ultah
+Domang (faster-whisper-small pada VO, geser +0,3 dtk, `birthdayWords.ts`
+13 kata; spring damping 10/stiffness 140/mass 0,6) + Ayat Kursi v3
+(`transcribe-fresh.py` small/int8/`word_timestamps`, `match-words.py`
+flag matched/merged, `ayahWords.ts`, 1928 frame = 64,27 dtk, 1080x1920);
+(b) langkah eksak Shorts: VO → faster-whisper word timestamps → JSON timing
+→ komposisi Remotion → render mp4 → ffmpeg burn/mux (perintah konkret +
+nama file contoh); (c) titik sambung pipeline (langkah baru antara
+video-siap dan publish) + PRASYARAT JUJUR: klip Shorts saat ini tidak punya
+track VO terpisah, jadi karaoke penuh butuh VO dulu — itu build berikutnya,
+jangan diklaim sudah jalan; (d) skill/tool yang dipakai (skill id 2/5/6 +
+tool ffmpeg/Whisper/Remotion + id-nya).
+
+### Tes (baru 17, di tests/test_publish_gate.py; total suite 296 passed, 1 skipped, full suite dari kondisi bersih 4 Des 2026, ±321 dtk; `node --check app/static/app.js` lolos)
+
+- Gate (unit): contoh benar lolos; judul "Berikut revisi QC..." gagal;
+  kata proses di deskripsi / judul kosong / judul 101 karakter gagal;
+  Bahasa Indonesia gagal hanya untuk Kids.
+- Ekstraksi: baris `Judul:` dari draft terbaru; draft revisi-only dilewati
+  ke draft lebih lama; fallback judul task yang dibersihkan; deskripsi
+  tanpa baris proses (isi lain dipertahankan).
+- Prompt: naskah Kids memuat instruksi baris `Judul:` + Bahasa Inggris;
+  naskah non-Kids memuat `Judul:` tanpa syarat Inggris; firmer_prompt QC +
+  system prompt auto-fix memuat larangan header + perintah pertahankan Judul.
+- Publish (mock `youtube_upload_video`): gate gagal → upload TIDAK
+  dipanggil, task `failed`, tanpa `publish_result`, Log "Gate publish ...
+  DIBATALKAN" + inbox urgent; gate lolos → upload jalan dengan judul contoh
+  benar, task `done`.
+- Endpoint: `GET /api/tools/{id}/check` (mock `subprocess.run`: ffmpeg +
+  node ada, Blender tidak ada, Whisper OK, muse-video/Muse-Canvas
+  `available=false`; 404 untuk id tak ada / akun lain);
+  `PUT /api/skills/{id}` (id tetap, 404 akun lain); aturan default kini 8.
+- Tes lama yang disesuaikan: `test_leader_tick.py` (aturan default 7 → 8);
+  `test_shorts_pipeline.py` (2 mock draft publish berbahasa Indonesia
+  diganti draft Inggris berbaris `Judul:` — draft lama akan gagal gate
+  Kids yang baru).
+
+### Verifikasi live sesudah deploy (4 Des 2026)
+
+- (diisi sesudah push + auto-deploy; polling /health + check endpoint)

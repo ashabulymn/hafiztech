@@ -3,6 +3,11 @@ uvicorn[standard]==0.38.0
 httpx==0.29.0
 pytest==8.3.4
 python-multipart==0.0.34
+# Whisper CPU (4 Des 2026): faster-whisper (CTranslate2, tanpa torch) —
+# BUKAN openai-whisper+torch yang berat. Versi 1.2.1 TERVERIFIKASI ada di
+# PyPI 4 Des 2026 (https://pypi.org/pypi/faster-whisper/json — release_url
+# .../1.2.1/). Pelajaran 3 Des: jangan pin versi yang tidak ada.
+faster-whisper==1.2.1
 # Browser lokal (3 Des 2026): pin eksak 1.62.1 — versi ini terverifikasi
 # menyediakan Chromium native Linux ARM64 (butuh 1.57+).
 playwright==1.62.0

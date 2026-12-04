@@ -405,7 +405,7 @@ def _mock_youtube_upload(monkeypatch):
 def test_publish_success_posts_true_and_stores_video_id(
         client, owner, monkeypatch, tmp_path):
     monkeypatch.setenv("CHAT_UPLOADS_DIR", str(tmp_path))
-    _mock_model(monkeypatch, "Judul Short: Gajah dan Balon Merah\nNaskah pendek tentang Domang.")
+    _mock_model(monkeypatch, "Judul: The Red Balloon | Learn RED with Domang | Domang's World\nJoin Domang, Seroja, and Harmoni in Sunny Meadow! Today we learn one color: RED.")
     _mock_youtube_upload(monkeypatch)
     u = second_user(client, owner, email="pub-ok@test.id")
     _provider_with_model(client, u, "video", "muse-video")
@@ -659,7 +659,7 @@ def test_publish_shorts_creates_no_approval(client, owner, monkeypatch, tmp_path
     """Publish Shorts otomatis TANPA approval owner (perintah owner
     4 Des 2026): upload langsung, tidak ada baris approvals yang dibuat."""
     monkeypatch.setenv("CHAT_UPLOADS_DIR", str(tmp_path))
-    _mock_model(monkeypatch, "Judul Short: Gajah dan Balon Merah\nNaskah pendek tentang Domang.")
+    _mock_model(monkeypatch, "Judul: The Red Balloon | Learn RED with Domang | Domang's World\nJoin Domang, Seroja, and Harmoni in Sunny Meadow! Today we learn one color: RED.")
     _mock_youtube_upload(monkeypatch)
     u = second_user(client, owner, email="pub-noappr@test.id")
     _provider_with_model(client, u, "video", "muse-video")
