@@ -7,6 +7,7 @@ model does not guess on anything already determined.
 import json
 import os
 import re
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -744,6 +745,116 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 worked=False)
         return {"executed": False, "reason": "qc masih gagal"}
 
+    if kind == "voice":
+        # Langkah VO Shorts (4 Des 2026, perintah owner 14:29 WIB):
+        # narasi dari draft naskah -> per baris speaker -> sintesis
+        # dengan voice ID TERKUNCI (app/vo.py). Hari ini TIDAK ADA
+        # provider TTS di container — bila sintesis tidak bisa, task
+        # tetap SELESAI dengan skrip VO tersimpan (memory 'vo_script' +
+        # file .md) + inbox yang menyebut persis apa yang kurang; rantai
+        # LANJUT ke video/publish TANPA karaoke. JANGAN PERNAH memblokir
+        # publish karena VO, dan JANGAN memakai nada placeholder.
+        from pathlib import Path
+
+        from . import vo as vo_mod
+        from .media_store import attachment_path, chat_uploads_dir, store_bytes
+        with connect() as conn:
+            draft_row = conn.execute(
+                "SELECT * FROM project_memory WHERE project_id = ? AND kind = 'agent_result' "
+                "ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
+        if not draft_row:
+            _finish("pending", "tidak ada draft naskah untuk VO — menunggu Script Writer",
+                    worked=False)
+            return {"executed": False, "reason": "tidak ada draft"}
+        lines, warnings = vo_mod.parse_script_lines(draft_row["content"])
+        if not lines:
+            _finish("done", "tidak ada baris narasi yang bisa di-VO-kan dari draft")
+            return {"executed": True, "reason": "tidak ada baris VO"}
+        run_date = utcnow().date().isoformat()
+        usable, missing = [], []
+        for i, line in enumerate(lines, start=1):
+            try:
+                voice_id = vo_mod.voice_for_speaker(line["speaker"])
+            except ValueError as e:
+                missing.append(f"baris {i} ({line['speaker']}): {e}")
+                continue
+            usable.append({**line, "voice_id": voice_id,
+                           "speed": vo_mod.speed_for_speaker(line["speaker"])})
+        if missing:
+            _leader_log(project_id,
+                        f"Task '{task['title']}': baris VO yang tidak bisa disuarakan: "
+                        + "; ".join(missing))
+        if not usable:
+            _finish("done", "semua baris VO tidak bisa disuarakan — lihat Log")
+            return {"executed": True, "reason": "tidak ada baris VO yang valid"}
+        uploads = Path(chat_uploads_dir())
+        uploads.mkdir(parents=True, exist_ok=True)
+        line_files: list[Path] = []
+        try:
+            for line in usable:
+                tmp = uploads / f"vo-line-{uuid.uuid4().hex}.mp3"
+                vo_mod.synthesize_vo_line(line["text"], line["voice_id"],
+                                          line["speed"], tmp)
+                line_files.append(tmp)
+        except vo_mod.NoTTSProviderError:
+            for p in line_files:
+                p.unlink(missing_ok=True)
+            md = vo_mod.build_vo_script_md(usable, run_date, project["name"])
+            att = store_bytes(md.encode("utf-8"),
+                              vo_mod.vo_script_filename(run_date))
+            vo_script_path = attachment_path(att["stored_name"])
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                    "VALUES (?, ?, 'vo_script', ?)",
+                    (project_id, json.dumps({
+                        "date": run_date, "path": vo_script_path,
+                        "lines": [{"speaker": l["speaker"], "voice_id": l["voice_id"],
+                                   "speed": l["speed"], "text": l["text"]}
+                                  for l in usable],
+                        "warnings": warnings, "missing": missing}), now_iso()))
+            note = (f"VO belum bisa disintesis — tidak ada provider TTS di container; "
+                    f"skrip VO tersimpan ({att['original_name']}, {len(usable)} baris)")
+            _leader_log(project_id,
+                        f"Task '{task['title']}': {note}. Yang kurang: endpoint HTTP "
+                        "Shortwave ATAU model TTS di muse2api — keduanya belum tersedia. "
+                        f"Audio bisa dibuat di luar lalu dipasang sebagai vo-{run_date}.mp3 "
+                        "di chatroom project.")
+            inbox_message(account_id, project_id, "info",
+                          f"[Leader — {project['name']}] VO Short {run_date} belum bisa "
+                          "disintesis — tidak ada provider TTS di container (biner tts "
+                          "x86-64 tidak jalan di ARM64; belum ada endpoint HTTP Shortwave / "
+                          "model TTS muse2api). "
+                          f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
+                          "buat audionya di luar lalu lampirkan "
+                          f"vo-{run_date}.mp3 ke chatroom project ini.")
+            _finish("done", note + " — rantai lanjut tanpa karaoke")
+            return {"executed": True, "reason": "vo_tanpa_provider",
+                    "vo_script": vo_script_path}
+        final_path = uploads / f"vo-{run_date}-{uuid.uuid4().hex}.mp3"
+        vo_mod.concatenate_mp3(line_files, final_path)
+        for p in line_files:
+            p.unlink(missing_ok=True)
+        ok, mean, detail = vo_mod.verify_audibility(final_path)
+        if not ok:
+            final_path.unlink(missing_ok=True)
+            _finish("failed", f"VO hasil sintesis tidak lolos audibilitas ({detail})")
+            return {"executed": False,
+                    "reason": f"VO tidak lolos audibilitas: {detail}"}
+        duration = vo_mod.measure_duration(final_path)
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                "VALUES (?, ?, 'vo_file', ?)",
+                (project_id, json.dumps({
+                    "date": run_date, "path": str(final_path),
+                    "duration": duration, "lines": len(usable),
+                    "mean_db": mean}), now_iso()))
+        _finish("done",
+                f"VO selesai — {len(usable)} baris, {duration}s, mean {mean} dB")
+        return {"executed": True, "reason": "vo_ready",
+                "vo_file": str(final_path)}
+
     if kind == "video":
         # Jalur Shorts otomatis (4 Des 2026): task video membuat media job
         # lewat jalur yang sama dengan chatroom — poller yang
@@ -1194,7 +1305,7 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                 _leader_log(project_id,
                             f"Jadwal Shorts '{s['name']}' due — rantai Shorts "
                             f"{local_date} dibuat ({len(created)} task: riset, "
-                            "naskah, QC, video).")
+                            "naskah, QC, VO, video).")
 
         # (d) Content check — task pending bertugas ke agen; task gagal
         # di-retry maks 3x; yang sudah needs_owner tidak disentuh.
@@ -2296,13 +2407,17 @@ def _is_shorts_schedule(conn, project: dict, sched: dict, account_id: int) -> bo
 
 
 # Rantai Shorts per tanggal (4 Des 2026 — perintah owner: alur baku
-# Researcher -> Script Writer -> QC (maks 1x revisi) -> Video Creator
-# -> Publisher). Task dibuat BERURUTAN supaya tick mengeksekusinya
-# dalam urutan itu (content check mengambil pending ORDER BY id).
+# Researcher -> Script Writer -> QC (maks 1x revisi) -> VOICE (sintesis
+# VO per karakter, best-effort — tanpa provider TTS, task VO selesai
+# dengan skrip VO tersimpan dan rantai lanjut) -> Video Creator ->
+# Publisher; karaoke jalan di publish bila VO sudah ada). Task dibuat
+# BERURUTAN supaya tick mengeksekusinya dalam urutan itu (content check
+# mengambil pending ORDER BY id).
 SHORTS_CHAIN_KINDS = (
     ("research", "Riset Shorts "),
     ("script", "Naskah Shorts "),
     ("qc", "QC Shorts "),
+    ("voice", "VO Shorts "),
     ("video", "Video Shorts "),
 )
 
@@ -2324,6 +2439,17 @@ def _create_shorts_chain(conn, project: dict, sched: dict, account_id: int,
     for kind, prefix in SHORTS_CHAIN_KINDS:
         title = f"{prefix}{run_date} — {sched['name']}"
         agent = assign_agent_for_kind(conn, project["id"], kind)
+        if agent is None and kind == "voice":
+            # Voice Agent belum ada di project ini (set default agen
+            # tidak memasukkannya) — buat dari katalog supaya task VO
+            # punya pemilik; eksekutor tetap jalan walau agent None.
+            from .db import AGENT_CATALOG
+            if "Voice Agent" in AGENT_CATALOG:
+                cur = conn.execute(
+                    "INSERT INTO agents (project_id, name, role, jobdesk, status, created_at) "
+                    "VALUES (?, 'Voice Agent', 'agent', ?, 'idle', ?)",
+                    (project["id"], AGENT_CATALOG["Voice Agent"], now_iso()))
+                agent = {"id": cur.lastrowid, "name": "Voice Agent"}
         cur = conn.execute(
             "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -2544,6 +2670,20 @@ def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict
         return {"ok": False, "gate_failed": True,
                 "reason": "judul/deskripsi tidak layak publik: " + "; ".join(reasons)}
     title = title[:100]
+    # Langkah karaoke (4 Des 2026): bila file VO sudah ada (hasil
+    # sintesis pipeline ATAU vo-YYYY-MM-DD.mp3 yang dipasang owner di
+    # chatroom), terapkan karaoke ke klip SEBELUM upload. Best-effort:
+    # bila VO tidak ada / karaoke dilewati, Short tetap publish dengan
+    # klip asli — JANGAN PERNAH memblokir publish karena karaoke.
+    from .karaoke import run_karaoke_for_short
+    kara = run_karaoke_for_short(project_id, video_path)
+    if kara.get("applied"):
+        video_path = kara["path"]
+        _leader_log(project_id,
+                    f"Karaoke diterapkan ke Short sebelum publish: {kara['reason']}")
+    else:
+        _leader_log(project_id,
+                    f"Short publish tanpa karaoke: {kara.get('reason')}")
     try:
         result = youtube_upload_video(row, video_path, title, description,
                                       privacy="unlisted", made_for_kids=made_for_kids)

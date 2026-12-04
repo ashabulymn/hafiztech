@@ -1370,3 +1370,123 @@ tool ffmpeg/Whisper/Remotion + id-nya).
   GET /api/skills).
 - Pelajaran S1E1 disimpan sebagai project_memory kind `lesson` di project 1
   (Domang's World) via `POST /api/projects/1/memory` → id 34.
+
+## Langkah VO (Voice-Over) + Karaoke — 4 Desember 2026
+
+Perintah owner 4 Des 2026 14:29 WIB ("Ya, bangun langkah VO-nya") — target:
+Short berikutnya BISA karaoke (VO → Whisper timing → Remotion → ffmpeg burn).
+
+### FASE 1 — Investigasi: jalur TTS yang bisa jalan dari dalam container
+
+Hasil: **TIDAK ADA jalur TTS in-container yang ditemukan.** Dicari berurutan:
+
+1. **HTTP API Shortwave: tidak ada yang terdokumentasi.** `/opt/hatch/bin/tts`
+   adalah biner ELF x86-64 dengan CLI saja (`speak` / `synthesize-script`,
+   `--timeout-secs` menunjukkan layanan HTTP internal + diagnostik
+   `shortwave_id`, tapi TANPA URL yang terdokumentasi di mana pun —
+   `voice.py`, `config.yaml`/`config.py`, skill spoken-audio). Memanggilnya
+   langsung butuh reverse-engineering biner — tidak dilakukan. Biner itu
+   tidak bisa jalan di container HAFIZTECH (host Dokploy ARM64).
+2. **Model TTS di muse2api: tidak ditemukan.** Tidak ada `/v1/audio/speech`
+   di `app.py` muse2api-1.6.12; nama model yang terdokumentasi hanya
+   muse-spark / muse-image / muse-video. Daftar model live tidak bisa dibaca
+   tanpa API key (401 tanpa key) — tidak ada kandidat nama model dari
+   dokumen, jadi tidak ditebak.
+3. **Router audio:** `router_pick(account_id, "audio")` SECARA ARSITEKTUR
+   bisa auto-pick bila ada baris model modality `audio` (query
+   `pm.modality = ?`), tapi `router_settings` TIDAK punya kolom audio —
+   tidak ada override owner untuk audio. Dicatat sebagai kekurangan, bukan
+   dibangun (tidak ada modelnya).
+
+### FASE 2 — Yang dibangun (fallback jujur, tanpa sintesis)
+
+- **Modul baru `app/vo.py`** — port setia `automation/voice.py`: VOICES +
+  SPEEDS terkunci v1.4 (9 suara), FORBIDDEN_VOICES (MAI_02/04/05/06),
+  RETIRED_NAMES, SIGNATURE_WORDS (split suara/speed kata khas), normalisasi
+  teks (angka/waktu/fraksi/akronim/stage direction), `parse_script_lines`
+  (baris `Judul:` dilewati; `Speaker: teks` dikenal → speaker itu; prosa
+  tanpa prefix → Narrator; speaker tak dikenal → Narrator + peringatan;
+  pensiun → dibuang), `voice_for_speaker` (tolak unknown/pensiun/terlarang),
+  `verify_tts_result` (aturan §8: field `"voice"` stdout JSON harus sama
+  dengan yang diminta + tanpa pesan fallback di stderr — JANGAN percaya
+  exit code 0), `verify_audibility` (volumedetect mean > -60 dB),
+  `concatenate_mp3`, `build_vo_script_md`.
+- **Hook provider `synthesize_vo_line()`** — hari ini SELALU raise
+  `NoTTSProviderError` dengan pesan yang menyebut persis apa yang kurang
+  (endpoint HTTP Shortwave ATAU model TTS muse2api). Bila provider ada
+  nanti, isi hook ini + bungkus dengan `verify_tts_result`. JANGAN PERNAH
+  memakai nada placeholder sebagai VO palsu.
+- **Rantai Shorts kini 5 task:** riset → naskah → QC → **VO** → video
+  (`SHORTS_CHAIN_KINDS` + `_create_shorts_chain` membuat baris agen
+  "Voice Agent" bila belum ada di project). Pesan log tick diperbarui
+  ("riset, naskah, QC, VO, video").
+- **Eksekutor kind `voice`** (`execute_agent_task`): ambil draft naskah
+  terbaru → parse baris → validasi speaker → sintesis per baris. Tanpa
+  provider: task SELESAI (done) dengan **skrip VO tersimpan** (memory
+  `vo_script` JSON + file `vo-script-YYYY-MM-DD.md` di chat_uploads) +
+  Log + inbox info yang menyebut persis apa yang kurang; rantai LANJUT ke
+  video/publish TANPA karaoke. Bila provider ada: sintesis per baris →
+  gabung → verifikasi audibilitas → memory `vo_file` {path, duration,
+  lines, mean_db}. VO gagal audibilitas → task `failed` (retry pola biasa).
+- **Modul baru `app/karaoke.py`** — `latest_vo_file` (memory `vo_file` dulu,
+  lalu lampiran audio `vo-*.mp3` terbaru di chatroom project — jalur
+  "dipasang belakangan"), `transcribe_words` (faster-whisper small/int8
+  CPU, word_timestamps), `render_karaoke_overlay` (Remotion, ProRes 4444
+  transparan), `burn_karaoke` (ffmpeg overlay + mux VO; audio klip
+  diturunkan bila ada; verifikasi audibilitas hasil akhir),
+  `run_karaoke_for_short` (orkestrasi — TIDAK PERNAH raise; semua kegagalan
+  = skip dengan alasan). Cek durasi: VO lebih panjang dari klip +2 dtk →
+  dilewati supaya kata tidak terpotong.
+- **Langkah karaoke di publish:** `_publish_ready_video` memanggil
+  `run_karaoke_for_short` SESUDAH gate lolos, SEBELUM upload — karaoke
+  diterapkan → upload file hasil karaoke; dilewati → upload klip asli +
+  Log "tanpa karaoke". Gate publish TIDAK disentuh.
+- **Tool record baru "TTS (Shortwave)"** — status JUJUR `unavailable`
+  (endpoint `POST /api/tools` kini menerima `status` opsional
+  `available|unavailable`, default `available`; status lain → 400).
+  `GET /api/tools/{id}/check` punya cabang TTS: `available=false` dengan
+  alasan persis. Skill id 2 diperkaya lagi (12 langkah — peta voice ID +
+  speed, normalisasi, audibilitas, fallback tanpa provider) via
+  `PUT /api/skills/2` + seed diperbarui.
+- **PANDUAN-SUBTITLE-KARAOKE.md §c diperbarui:** wiring baru (VO di rantai,
+  karaoke di dalam publish, konvensi lampiran `vo-YYYY-MM-DD.mp3`) +
+  catatan bahwa proyek Remotion BELUM ada di image (render dilewati
+  dengan jujur sampai proyek di-vendor).
+
+### Yang BELUM bisa (jujur)
+
+- **Sintesis VO di container: belum ada.** Butuh endpoint HTTP Shortwave
+  (URL + kredensial) ATAU model audio/TTS di muse2api — keduanya belum
+  tersedia. Sampai itu ada, VO dibuat di luar container dari skrip VO
+  (di VM agent: `/opt/hatch/bin/tts` bekerja) lalu dipasang sebagai
+  `vo-YYYY-MM-DD.mp3` di chatroom project.
+- **Render karaoke penuh: belum terverifikasi.** Proyek Remotion
+  (`~/workspace/domang-templates/remotion/`) BELUM ada di image container
+  (`REMOTION_PROJECT_DIR` default `/app/remotion-domang` kosong) — langkah
+  render dilewati dengan alasan jujur. Mem-vendor proyek + font kanon
+  (Fredoka Bold/Baloo 2) ke image adalah build berikutnya.
+- **Short 18:00 WIB 4 Des 2026 jalan TANPA karaoke** — build ini tidak
+  selesai sebelum itu; yang berlaku untuk run itu adalah judul + gate yang
+  benar (build sebelumnya). Karaoke berlaku untuk Short berikutnya SETELAH
+  VO dipasang sebelum publish.
+- **VO vs durasi klip:** klip muse-video ~10 dtk; narasi Short yang
+  panjang melebihi klip akan membuat karaoke dilewati (cek durasi di atas)
+  — naskah Short harus muat dalam durasi klip, atau klip harus lebih panjang.
+
+### Pengujian
+
+- 15 tes baru di `tests/test_vo_pipeline.py` (normalisasi, peta voice ID +
+  penolakan terlarang, parsing naskah, verifikasi §8, hook tanpa provider,
+  audibilitas mock, fallback VO end-to-end lewat jadwal due, publish tanpa
+  VO memakai klip asli, skip karaoke tanpa VO / VO terlalu panjang /
+  Remotion hilang, `latest_vo_file` via lampiran `vo-*.mp3`, endpoint tool
+  status jujur, tripwire router audio tanpa model).
+- 2 tes rantai di `test_shorts_pipeline.py` diperbarui (4 → 5 task, agen
+  Voice Agent, judul "VO Shorts ...").
+- `node --check app/static/app.js` lolos; FULL pytest hijau (lihat laporan
+  akhir).
+
+### Verifikasi live sesudah deploy (4 Des 2026)
+
+- (Diisi sesudah push + auto-deploy — tool record + skill id 2 diterapkan
+  live via API.)

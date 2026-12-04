@@ -111,7 +111,7 @@ Indonesian; menu/button/system text in English. Menus have NO numbers.
 - `DELETE /api/skills/{id}` → `{deleted}`
 - `GET /api/tools` → `{tools}`
 - `GET /api/tools/{id}/check` → `{tool_id,name,available,version,detail}` (4 Des 2026: cek JUJUR biner tool di container — ffmpeg `ffmpeg -version`, Whisper import faster-whisper, Remotion `node --version`, Blender `blender --version`; muse-video/Muse-Canvas = layanan remote, `available:false` "tidak bisa dicek lokal"; 404 bila tidak ada/bukan milik akun)
-- `POST /api/tools` `{name,kind?,detail?}` → `{id,name}`
+- `POST /api/tools` `{name,kind?,detail?,status?}` → `{id,name}` (status `available` default, `unavailable` untuk tool yang record-nya ada tapi jalurnya belum bekerja — mis. TTS Shortwave, 4 Des 2026; status lain → 400; `GET /api/tools/{id}/check` untuk TTS → `available:false` + alasan)
 - `DELETE /api/tools/{id}` → `{deleted}`
 - `POST /api/skills/install` `{name,source_url,proceed?}` → `{status:awaiting_user_order|installed|cannot_install,risk_note,reachable?,problem?,message}` (never a system refusal)
 - `GET /api/skills/installs` → `{installs}`

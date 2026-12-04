@@ -1983,6 +1983,16 @@ def check_tool(tool_id: int, account: dict = CurrentAccount):
     if name == "blender":
         ok, version, detail = _run_version_cmd(["blender", "--version"])
         return {**base, "available": ok, "version": version, "detail": detail}
+    if "tts" in name:
+        # TTS (Shortwave): tidak ada provider TTS di container (biner
+        # /opt/hatch/bin/tts x86-64 tidak jalan di host ARM64; belum ada
+        # endpoint HTTP Shortwave / model TTS muse2api). available=False
+        # yang jujur sampai ada jalur yang bekerja.
+        return {**base, "available": False, "version": None,
+                "detail": "tidak ada provider TTS di container — biner tts "
+                          "(Shortwave, x86-64) tidak bisa jalan di host ARM64; "
+                          "belum ada endpoint HTTP Shortwave atau model TTS "
+                          "di muse2api"}
     return {**base, "available": False, "version": None,
             "detail": "tidak ada pemeriksa lokal untuk tool ini"}
 
@@ -1991,14 +2001,22 @@ class ToolIn(BaseModel):
     name: str
     kind: str = "other"
     detail: str = ""
+    # Status JUJUR (4 Des 2026): 'available' default (perilaku lama);
+    # 'unavailable' untuk tool yang record-nya ada tapi jalurnya belum
+    # bekerja (mis. TTS Shortwave) — jangan klaim available.
+    status: str = "available"
 
 
 @router.post("/tools")
 def create_tool(body: ToolIn, account: dict = CurrentAccount):
+    if body.status not in ("available", "unavailable"):
+        raise HTTPException(
+            status_code=400,
+            detail="status harus 'available' atau 'unavailable'")
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO tools (account_id, name, kind, status, detail, created_at) VALUES (?, ?, ?, 'available', ?, ?)",
-            (account["id"], body.name, body.kind, body.detail, now_iso()))
+            "INSERT INTO tools (account_id, name, kind, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (account["id"], body.name, body.kind, body.status, body.detail, now_iso()))
     return {"id": cur.lastrowid, "name": body.name}
 
 

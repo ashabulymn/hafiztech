@@ -499,20 +499,21 @@ def test_due_shorts_schedule_creates_full_chain_once(client, owner, monkeypatch)
     today = datetime.now(ZoneInfo("Asia/Jakarta")).date().isoformat()
     chain = [t for t in _tasks(client, u, pid)
              if today in (t["title"] or "") and "Shorts" in (t["title"] or "")]
-    assert [t["kind"] for t in chain] == ["research", "script", "qc", "video"]
+    assert [t["kind"] for t in chain] == ["research", "script", "qc", "voice", "video"]
     assert [t.get("agent_name") for t in chain] == [
-        "Researcher", "Script Writer", "QC Agent", "Video Creator"]
+        "Researcher", "Script Writer", "QC Agent", "Voice Agent", "Video Creator"]
     assert [t["title"] for t in chain] == [
         f"Riset Shorts {today} — Shorts Pagi",
         f"Naskah Shorts {today} — Shorts Pagi",
         f"QC Shorts {today} — Shorts Pagi",
+        f"VO Shorts {today} — Shorts Pagi",
         f"Video Shorts {today} — Shorts Pagi",
     ]
     # Tick kedua: jadwal sudah jalan hari ini — rantai tidak duplikat.
     _tick(client, u, pid)
     chain = [t for t in _tasks(client, u, pid)
              if today in (t["title"] or "") and "Shorts" in (t["title"] or "")]
-    assert len(chain) == 4
+    assert len(chain) == 5
 
 
 # ---------------------------------------------------------------- QC Shorts 1x (perintah owner 4 Des 2026)
@@ -708,11 +709,12 @@ def test_bootstrap_shorts_schedule_due_creates_full_chain(client, owner, monkeyp
     today = datetime.now(ZoneInfo("Asia/Jakarta")).date().isoformat()
     chain = [t for t in _tasks(client, u, pid)
              if today in (t["title"] or "") and "Shorts" in (t["title"] or "")]
-    assert [t["kind"] for t in chain] == ["research", "script", "qc", "video"]
+    assert [t["kind"] for t in chain] == ["research", "script", "qc", "voice", "video"]
     assert [t["title"] for t in chain] == [
         f"Riset Shorts {today} — Shorts YT Chain Baru",
         f"Naskah Shorts {today} — Shorts YT Chain Baru",
         f"QC Shorts {today} — Shorts YT Chain Baru",
+        f"VO Shorts {today} — Shorts YT Chain Baru",
         f"Video Shorts {today} — Shorts YT Chain Baru",
     ]
 
