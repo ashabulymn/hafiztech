@@ -482,8 +482,8 @@ def test_publish_refresh_failure_fails_honestly(client, owner, monkeypatch, tmp_
     assert _posts_today(pid) == 0
 
 
-# ---------------------------------------------------------------- jadwal due -> video task
-def test_due_shorts_schedule_creates_video_task_once(client, owner, monkeypatch):
+# ---------------------------------------------------------------- jadwal due -> rantai
+def test_due_shorts_schedule_creates_full_chain_once(client, owner, monkeypatch):
     _mock_model(monkeypatch)
     u = second_user(client, owner, email="sched-shorts@test.id")
     _provider_with_model(client, u, "video", "muse-video")
@@ -495,13 +495,311 @@ def test_due_shorts_schedule_creates_video_task_once(client, owner, monkeypatch)
         "task": "Buat dan publish Short ke YouTube", "days": ""}, headers=u)
     assert r.status_code == 200, r.text
     _tick(client, u, pid)
-    today = datetime.now(timezone.utc).date().isoformat()
-    vids = [t for t in _tasks(client, u, pid)
-            if t["kind"] == "video" and t["title"].startswith("Buat video Short ")]
-    assert len(vids) == 1
-    assert today in vids[0]["title"]
-    # Tick kedua: jadwal sudah jalan hari ini — tidak ada task video duplikat.
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Asia/Jakarta")).date().isoformat()
+    chain = [t for t in _tasks(client, u, pid)
+             if today in (t["title"] or "") and "Shorts" in (t["title"] or "")]
+    assert [t["kind"] for t in chain] == ["research", "script", "qc", "video"]
+    assert [t.get("agent_name") for t in chain] == [
+        "Researcher", "Script Writer", "QC Agent", "Video Creator"]
+    assert [t["title"] for t in chain] == [
+        f"Riset Shorts {today} — Shorts Pagi",
+        f"Naskah Shorts {today} — Shorts Pagi",
+        f"QC Shorts {today} — Shorts Pagi",
+        f"Video Shorts {today} — Shorts Pagi",
+    ]
+    # Tick kedua: jadwal sudah jalan hari ini — rantai tidak duplikat.
     _tick(client, u, pid)
-    vids = [t for t in _tasks(client, u, pid)
-            if t["kind"] == "video" and t["title"].startswith("Buat video Short ")]
-    assert len(vids) == 1
+    chain = [t for t in _tasks(client, u, pid)
+             if today in (t["title"] or "") and "Shorts" in (t["title"] or "")]
+    assert len(chain) == 4
+
+
+# ---------------------------------------------------------------- QC Shorts 1x (perintah owner 4 Des 2026)
+def _bible_with_tusks_rule(client, headers, pid):
+    """Bible + satu rule must_contain yang draf mock TIDAK penuhi."""
+    r = client.post("/api/bibles", json={"name": "B-QC", "description": "x",
+                                         "rules": ["Domang bergading"]},
+                    headers=headers)
+    assert r.status_code == 200, r.text
+    bible_id = r.json()["id"]
+    r = client.post(f"/api/bibles/{bible_id}/assign", json={"project_id": pid},
+                    headers=headers)
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/bibles/{bible_id}/rules",
+                    json={"text": "Domang harus bergading dua",
+                          "must_contain": ["two small white tusks"]},
+                    headers=headers)
+    assert r.status_code == 200, r.text
+    return bible_id
+
+
+def _create_chain_via_api(client, headers, pid, theme):
+    """Rantai Shorts persis seperti yang dibuat owner lewat API untuk
+    task test ('Shorts S1E1 ...'). Kembalikan id task berurutan."""
+    ids = []
+    for title, kind in [
+            (f"Riset Shorts {theme}", "research"),
+            (f"Naskah Shorts {theme}", "script"),
+            (f"QC Shorts {theme}", "qc"),
+            (f"Video Shorts {theme}", "video")]:
+        r = client.post(f"/api/projects/{pid}/tasks",
+                        json={"title": title, "kind": kind}, headers=headers)
+        assert r.status_code == 200, r.text
+        ids.append(r.json()["id"])
+    return ids
+
+
+def test_shorts_qc_fails_once_then_uses_best_draft(client, owner, monkeypatch, tmp_path):
+    """QC Shorts: 1x revisi lalu DONE pakai draft terbaik — BUKAN
+    needs_owner, dan rantai lanjut ke video."""
+    monkeypatch.setenv("CHAT_UPLOADS_DIR", str(tmp_path))
+    _mock_model(monkeypatch, "Draf naskah Domang tanpa gading.")
+    u = second_user(client, owner, email="qc-shorts@test.id")
+    _provider_with_model(client, u, "video", "muse-video")
+    p = make_project(client, u, name="QC Shorts", niche="global kids")
+    pid = p["id"]
+    _bible_with_tusks_rule(client, u, pid)
+    ids = _create_chain_via_api(client, u, pid, "S1E1 The Red Balloon")
+    _tick(client, u, pid)
+    tasks = {t["id"]: t for t in _tasks(client, u, pid)}
+    assert tasks[ids[0]]["status"] == "done"  # research
+    assert tasks[ids[1]]["status"] == "done"  # script
+    qc = tasks[ids[2]]
+    assert qc["status"] == "done"  # best-effort, bukan needs_owner
+    assert qc["revision"] == 1
+    assert "dipakai draft terbaik" in " ".join(_log_lines(pid))
+    aid = _account_id(client, u)
+    inbox = _inbox(aid)
+    assert any(m["level"] == "info" and "1x revisi" in m["body"] for m in inbox)
+    # Tidak ada eskalasi QC: pesan urgent yang ada hanyalah ringkasan tick
+    # bootstrap (gap koneksi) — bukan soal QC task ini.
+    assert not any(m["level"] == "urgent" and "gagal QC" in m["body"] for m in inbox)
+    assert not any(m["level"] == "urgent" and "QC Shorts S1E1" in m["body"] for m in inbox)
+    # Rantai lanjut: task video membuat media job di tick yang sama.
+    assert tasks[ids[3]]["status"] == "pending"
+    with connect() as conn:
+        jobs = conn.execute(
+            "SELECT COUNT(*) FROM media_jobs WHERE task_id = ?", (ids[3],)).fetchone()[0]
+    assert jobs == 1
+
+
+def test_non_shorts_qc_still_three_revisions_then_needs_owner(client, owner, monkeypatch):
+    """QC non-Shorts TIDAK berubah: 3x revisi lalu needs_owner + inbox urgent '3x'."""
+    _mock_model(monkeypatch, "Draf naskah Domang tanpa gading.")
+    u = second_user(client, owner, email="qc-long@test.id")
+    p = make_project(client, u, name="QC Long", niche="global kids")
+    pid = p["id"]
+    _bible_with_tusks_rule(client, u, pid)
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Riset long-form Domang", "kind": "research"}, headers=u)
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "QC long-form Domang", "kind": "qc"}, headers=u)
+    assert r.status_code == 200, r.text
+    qc_id = r.json()["id"]
+    _tick(client, u, pid)
+    task = [t for t in _tasks(client, u, pid) if t["id"] == qc_id][0]
+    assert task["status"] == "pending" and task["revision"] == 1
+    _tick(client, u, pid)
+    task = [t for t in _tasks(client, u, pid) if t["id"] == qc_id][0]
+    assert task["status"] == "pending" and task["revision"] == 2
+    _tick(client, u, pid)
+    task = [t for t in _tasks(client, u, pid) if t["id"] == qc_id][0]
+    assert task["status"] == "pending" and task["revision"] == 3
+    _tick(client, u, pid)
+    task = [t for t in _tasks(client, u, pid) if t["id"] == qc_id][0]
+    assert task["status"] == "needs_owner"
+    aid = _account_id(client, u)
+    assert any(m["level"] == "urgent" and "gagal QC 3x" in m["body"]
+               for m in _inbox(aid))
+
+
+# ---------------------------------------------------------------- rantai via API dieksekusi berurutan
+def test_shorts_chain_created_via_api_executes_in_order_in_one_tick(
+        client, owner, monkeypatch, tmp_path):
+    """Task test Shorts S1E1 (dibuat lewat API) dieksekusi berurutan
+    dalam satu tick: research -> script -> QC -> video job; tick
+    berikut video selesai -> task publish dibuat."""
+    monkeypatch.setenv("CHAT_UPLOADS_DIR", str(tmp_path))
+    _mock_model(monkeypatch, "Naskah teaser S1E1 The Red Balloon: Domang dan balon merah.")
+    _fake_video_poller(monkeypatch)
+    u = second_user(client, owner, email="chain-api@test.id")
+    _provider_with_model(client, u, "video", "muse-video")
+    p = make_project(client, u, name="Chain API", niche="global kids")
+    pid = p["id"]
+    ids = _create_chain_via_api(client, u, pid, "S1E1 The Red Balloon")
+    tasks = {t["id"]: t for t in _tasks(client, u, pid)}
+    assert [tasks[i].get("agent_name") for i in ids] == [
+        "Researcher", "Script Writer", "QC Agent", "Video Creator"]
+    _tick(client, u, pid)
+    tasks = {t["id"]: t for t in _tasks(client, u, pid)}
+    assert tasks[ids[0]]["status"] == "done"  # research
+    assert tasks[ids[1]]["status"] == "done"  # script
+    assert tasks[ids[2]]["status"] == "done"  # QC lolos (tanpa bible)
+    assert tasks[ids[3]]["status"] == "pending"  # video: job dibuat
+    with connect() as conn:
+        jobs = [dict(x) for x in conn.execute(
+            "SELECT * FROM media_jobs WHERE task_id = ?", (ids[3],)).fetchall()]
+    assert len(jobs) == 1 and jobs[0]["status"] == "pending"
+    # Poller menyelesaikan job; tick berikut video selesai + publish dibuat.
+    svc.poll_media_jobs()
+    svc.poll_media_jobs()
+    _tick(client, u, pid)
+    tasks = {t["id"]: t for t in _tasks(client, u, pid)}
+    assert tasks[ids[3]]["status"] == "done"
+    pubs = [t for t in _tasks(client, u, pid)
+            if t["kind"] == "publish" and t["title"].startswith("Publish Short ")]
+    assert len(pubs) == 1
+    assert pubs[0]["status"] == "pending"  # menunggu upload (tanpa koneksi di tes ini)
+
+
+# ---------------------------------------------------------------- publish Shorts tanpa approval
+def test_publish_shorts_creates_no_approval(client, owner, monkeypatch, tmp_path):
+    """Publish Shorts otomatis TANPA approval owner (perintah owner
+    4 Des 2026): upload langsung, tidak ada baris approvals yang dibuat."""
+    monkeypatch.setenv("CHAT_UPLOADS_DIR", str(tmp_path))
+    _mock_model(monkeypatch, "Judul Short: Gajah dan Balon Merah\nNaskah pendek tentang Domang.")
+    _mock_youtube_upload(monkeypatch)
+    u = second_user(client, owner, email="pub-noappr@test.id")
+    _provider_with_model(client, u, "video", "muse-video")
+    _yt_oauth(client, u, name="Domang's World")
+    p = make_project(client, u, name="Publish NoAppr", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    with connect() as conn:
+        before = conn.execute(
+            "SELECT COUNT(*) FROM approvals WHERE account_id = ?", (aid,)).fetchone()[0]
+    assert before == 0
+    pub = _run_video_flow_to_ready(client, u, pid, monkeypatch)
+    _tick(client, u, pid)
+    task = [t for t in _tasks(client, u, pid) if t["id"] == pub["id"]][0]
+    assert task["status"] == "done"
+    assert task.get("result_url") == "https://www.youtube.com/shorts/vid123"
+    with connect() as conn:
+        after = conn.execute(
+            "SELECT COUNT(*) FROM approvals WHERE account_id = ?", (aid,)).fetchone()[0]
+    assert after == 0
+
+
+# ---------------------------------------------------------------- (d) bootstrap -> rantai
+def test_bootstrap_shorts_schedule_due_creates_full_chain(client, owner, monkeypatch):
+    """Project baru (template Youtube) otomatis mendapat jadwal Shorts;
+    saat jadwal itu due, tick membuat rantai lengkap 4 task."""
+    _mock_model(monkeypatch)
+    u = second_user(client, owner, email="bs-chain@test.id")
+    tid = _template_id(client, u, "Youtube — General")
+    r = client.post(f"/api/templates/{tid}/create-project",
+                    json={"name": "YT Chain Baru"}, headers=u)
+    assert r.status_code == 200, r.text
+    pid = r.json()["id"]
+    shorts = [s for s in _schedules(client, u, pid) if "short" in s["name"].lower()]
+    assert len(shorts) == 1
+    assert shorts[0]["time"] == "06:00"
+    # Buat jadwal bootstrap jadi due + nyalakan otomatisasi.
+    sid = shorts[0]["id"]
+    r = client.put(f"/api/projects/{pid}/schedules/{sid}", json={
+        "name": shorts[0]["name"], "time": _due_time_5_min_ago(),
+        "timezone": "Asia/Jakarta", "task": shorts[0]["task"], "days": ""}, headers=u)
+    assert r.status_code == 200, r.text
+    client.post(f"/api/projects/{pid}/automation", json={"enabled": True}, headers=u)
+    _tick(client, u, pid)
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Asia/Jakarta")).date().isoformat()
+    chain = [t for t in _tasks(client, u, pid)
+             if today in (t["title"] or "") and "Shorts" in (t["title"] or "")]
+    assert [t["kind"] for t in chain] == ["research", "script", "qc", "video"]
+    assert [t["title"] for t in chain] == [
+        f"Riset Shorts {today} — Shorts YT Chain Baru",
+        f"Naskah Shorts {today} — Shorts YT Chain Baru",
+        f"QC Shorts {today} — Shorts YT Chain Baru",
+        f"Video Shorts {today} — Shorts YT Chain Baru",
+    ]
+
+
+# ---------------------------------------------------------------- (e) Shorts vertikal 9:16
+def _capture_submit(monkeypatch):
+    """Mock httpx yang menangkap JSON submit POST /videos (pending -> running)."""
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None, **kw):
+        assert url.endswith("/videos"), url
+        captured["json"] = json
+        return _FakeResp(200, {"task_id": "t1"})
+
+    _FakeHttp.post_fn = fake_post
+    _FakeHttp.get_fn = lambda *a, **k: _FakeResp(200, {"status": "running"})
+    monkeypatch.setattr(svc, "httpx", _FakeHttp)
+    return captured
+
+
+def test_project_video_job_submits_9_16_and_prompt_says_vertical(
+        client, owner, monkeypatch):
+    """Job video project (jalur Shorts) di-submit dengan aspect_ratio 9:16,
+    dan prompt video task Shorts menyebut format vertikal 9:16."""
+    _mock_model(monkeypatch)
+    u = second_user(client, owner, email="vid-916@test.id")
+    _provider_with_model(client, u, "video", "muse-video")
+    p = make_project(client, u, name="Shorts Vertikal", niche="global kids")
+    pid = p["id"]
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Video Shorts S1E1 The Red Balloon", "kind": "video"},
+                    headers=u)
+    assert r.status_code == 200, r.text
+    task_id = r.json()["id"]
+    _tick(client, u, pid)
+    # Prompt video yang disimpan di memory wajib menyebut vertikal 9:16.
+    prompts = _memory(pid, "video_prompt_ready")
+    assert len(prompts) == 1
+    assert "vertical 9:16 portrait" in prompts[0]
+    # Submit job project ke provider wajib aspect_ratio 9:16.
+    with connect() as conn:
+        job = dict(conn.execute(
+            "SELECT * FROM media_jobs WHERE task_id = ?", (task_id,)).fetchone())
+    assert job["project_id"] == pid
+    captured = _capture_submit(monkeypatch)
+    counts = {"submitted": 0, "completed": 0, "failed": 0, "waiting": 0}
+    svc._poll_one_media_job(job, counts)
+    assert captured["json"]["aspect_ratio"] == "9:16"
+    assert counts["submitted"] == 1
+
+
+def test_chatroom_video_job_submits_16_9(client, owner, monkeypatch):
+    """Job video chatroom ad-hoc (project_id NULL) tetap 16:9."""
+    _mock_model(monkeypatch)
+    u = second_user(client, owner, email="vid-169@test.id")
+    _provider_with_model(client, u, "video", "muse-video")
+    p = make_project(client, u, name="Chatroom Landscape", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    with connect() as conn:
+        room_id = svc._project_chatroom_id(conn, pid)
+    job, note = svc.create_video_job(aid, room_id, "video kucing lucu")
+    assert job is not None, note
+    with connect() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM media_jobs WHERE id = ?", (job["id"],)).fetchone())
+    assert row["project_id"] is None
+    captured = _capture_submit(monkeypatch)
+    counts = {"submitted": 0, "completed": 0, "failed": 0, "waiting": 0}
+    svc._poll_one_media_job(row, counts)
+    assert captured["json"]["aspect_ratio"] == "16:9"
+    assert counts["submitted"] == 1
+
+
+def test_non_shorts_video_prompt_has_no_vertical_instruction(
+        client, owner, monkeypatch):
+    """Task video non-Shorts tidak mendapat instruksi vertikal 9:16."""
+    _mock_model(monkeypatch)
+    u = second_user(client, owner, email="vid-long@test.id")
+    _provider_with_model(client, u, "video", "muse-video")
+    p = make_project(client, u, name="Long-form Biasa", niche="global kids")
+    pid = p["id"]
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Buat video long-form episode 1", "kind": "video"},
+                    headers=u)
+    assert r.status_code == 200, r.text
+    _tick(client, u, pid)
+    prompts = _memory(pid, "video_prompt_ready")
+    assert len(prompts) == 1
+    assert "9:16" not in prompts[0]

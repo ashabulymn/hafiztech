@@ -15,6 +15,23 @@ from .db import AGENT_CATALOG, LEADER_FORBIDDEN, connect, now_iso, row_to_dict, 
 
 MAX_REVISIONS = 3  # blueprint §15.27
 
+# Aturan standar Shorts (perintah owner 4 Des 2026): QC Shorts maks 1x
+# revisi — kalau masih gagal, dipakai draft terbaik dan rantai lanjut
+# (tanpa needs_owner). QC non-Shorts tetap MAX_REVISIONS (3x).
+SHORTS_QC_MAX_REVISIONS = 1
+
+
+def _is_shorts_task(task: dict) -> bool:
+    """True bila task adalah task Shorts (judul mengandung 'shorts',
+    case-insensitive) — mencakup rantai jadwal ('QC Shorts ...') maupun
+    task test manual ('Shorts S1E1 ...')."""
+    return "shorts" in (task.get("title") or "").lower()
+
+
+def _qc_max_revisions(task: dict) -> int:
+    """Batas revisi QC per task: 1x untuk Shorts, 3x untuk yang lain."""
+    return SHORTS_QC_MAX_REVISIONS if _is_shorts_task(task) else MAX_REVISIONS
+
 # Aturan tetap leader (perintah owner 3 Des 2026): leader aktif memeriksa
 # dan mengatur semua konfigurasi project, menugaskan agen, dan memastikan
 # otomatisasi berjalan. Berlaku setiap saat; owner bisa mengubahnya lewat
@@ -639,7 +656,21 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         if result["passed"]:
             _finish("done", "QC lolos — tidak ada pelanggaran")
             return {"executed": True, "reason": "qc passed"}
-        if task.get("revision", 0) >= MAX_REVISIONS:
+        max_rev = _qc_max_revisions(task)
+        if task.get("revision", 0) >= max_rev:
+            if _is_shorts_task(task):
+                # Aturan Shorts (perintah owner 4 Des 2026): 1x revisi
+                # sudah dipakai dan masih gagal — pakai draft terbaik,
+                # rantai lanjut ke video/publish (tanpa needs_owner).
+                _finish("done", "QC tidak lolos penuh — dipakai draft terbaik")
+                _leader_log(project_id,
+                            f"Task '{task['title']}' QC tidak lolos penuh setelah 1x revisi "
+                            "— dipakai draft terbaik, rantai lanjut.")
+                inbox_message(account_id, project_id, "info",
+                              f"[Leader] Task '{task['title']}' QC tidak lolos penuh "
+                              "setelah 1x revisi — dipakai draft terbaik, rantai lanjut "
+                              "ke video/publish.")
+                return {"executed": True, "reason": "qc best-effort"}
             with connect() as conn:
                 conn.execute("UPDATE tasks SET status = 'needs_owner', updated_at = ? WHERE id = ?",
                              (now_iso(), task["id"]))
@@ -669,6 +700,18 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         if result2["passed"]:
             _finish("done", "QC lolos setelah auto-fix")
             return {"executed": True, "reason": "qc passed after fix"}
+        if _is_shorts_task(task) and task.get("revision", 0) + 1 >= SHORTS_QC_MAX_REVISIONS:
+            # 1x revisi Shorts sudah dipakai dan masih gagal — pakai draft
+            # terbaik, rantai lanjut (tanpa needs_owner).
+            _finish("done", "QC tidak lolos penuh — dipakai draft terbaik")
+            _leader_log(project_id,
+                        f"Task '{task['title']}' QC tidak lolos penuh setelah 1x revisi "
+                        "— dipakai draft terbaik, rantai lanjut.")
+            inbox_message(account_id, project_id, "info",
+                          f"[Leader] Task '{task['title']}' QC tidak lolos penuh "
+                          "setelah 1x revisi — dipakai draft terbaik, rantai lanjut "
+                          "ke video/publish.")
+            return {"executed": True, "reason": "qc best-effort"}
         _finish("pending",
                 f"QC masih gagal setelah auto-fix — {len(result2['violations'])} pelanggaran",
                 worked=False)
@@ -728,6 +771,15 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         built = build_prompt(project_id,
                              "Buat prompt video untuk task ini (siap dipakai model video).",
                              task["title"])
+        if _is_shorts_task(task):
+            # Shorts HARUS vertikal 9:16 (perintah owner 4 Des 2026) —
+            # instruksikan komposisi vertikal ke model video (prompt ini
+            # yang dikirim ke model, dan tersimpan di memory
+            # 'video_prompt_ready').
+            built["prompt"] += ("\n\nFORMAT VIDEO: vertical 9:16 portrait "
+                                "format — tall portrait orientation for "
+                                "YouTube Shorts; frame the subject for a "
+                                "narrow vertical frame.")
         with connect() as conn:
             conn.execute(
                 "INSERT INTO project_memory (project_id, content, kind, created_at) "
@@ -1085,21 +1137,23 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                 run_schedule_now(conn, project, s, account_id)
             counts["schedules_run"] += 1
             # Jalur Shorts otomatis (4 Des 2026): jadwal Shorts yang due
-            # membuat task video hari ini — dieksekusi di content check
-            # (d) pada tick yang SAMA (video job dibuat, poller yang
+            # membuat RANTAI LENGKAP hari ini (riset -> naskah -> QC ->
+            # video) — dieksekusi berurutan di content check (d) pada
+            # tick yang SAMA (video job dibuat, poller yang
             # menyelesaikan; task publish dibuat saat video selesai).
-            created = None
+            created = []
             with connect() as conn:
                 if _is_shorts_schedule(conn, project, s, account_id):
-                    created = _create_shorts_video_task(conn, project, s, account_id,
-                                                        local_date)
+                    created = _create_shorts_chain(conn, project, s, account_id,
+                                                   local_date)
             if created:
-                counts["tasks_created"] += 1
-                if created.get("agent_id"):
-                    counts["tasks_assigned"] += 1
+                counts["tasks_created"] += len(created)
+                counts["tasks_assigned"] += sum(
+                    1 for t in created if t.get("agent_id"))
                 _leader_log(project_id,
-                            f"Jadwal Shorts '{s['name']}' due — task video "
-                            f"'{created['title']}' dibuat.")
+                            f"Jadwal Shorts '{s['name']}' due — rantai Shorts "
+                            f"{local_date} dibuat ({len(created)} task: riset, "
+                            "naskah, QC, video).")
 
         # (d) Content check — task pending bertugas ke agen; task gagal
         # di-retry maks 3x; yang sudah needs_owner tidak disentuh.
@@ -1910,12 +1964,16 @@ def _poll_one_media_job(job: dict, counts: dict):
         _media_job_fail(job, "pembuatan video melewati batas waktu 30 menit", counts)
         return
     if job["status"] == "pending":
+        # Shorts HARUS vertikal 9:16 (perintah owner 4 Des 2026). Job
+        # project (project_id terisi) = jalur Shorts; job chatroom ad-hoc
+        # (project_id NULL) tetap landscape 16:9.
+        aspect = "9:16" if job.get("project_id") is not None else "16:9"
         try:
             resp = httpx.post(base_url + "/videos",
                               headers={"Authorization": f"Bearer {prov['api_key']}",
                                        "Content-Type": "application/json"},
                               json={"model": job["model"], "prompt": job["prompt"],
-                                    "duration": 6, "aspect_ratio": "16:9"},
+                                    "duration": 6, "aspect_ratio": aspect},
                               timeout=60)
             if resp.status_code != 200:
                 _media_job_fail(job, f"provider menjawab HTTP {resp.status_code} saat submit", counts)
@@ -1996,7 +2054,6 @@ def _poll_one_media_job(job: dict, counts: dict):
 # posted=True HANYA bila YouTube mengembalikan video id; video diklaim
 # ada HANYA bila file-nya benar-benar ada di disk.
 
-SHORTS_VIDEO_TASK_PREFIX = "Buat video Short "
 SHORTS_PUBLISH_TASK_PREFIX = "Publish Short "
 SHORTS_SCHEDULE_TIME = "06:00"
 SHORTS_SCHEDULE_DAYS = "Mon,Tue,Wed,Thu,Fri"
@@ -2197,28 +2254,42 @@ def _is_shorts_schedule(conn, project: dict, sched: dict, account_id: int) -> bo
     return any(c.get("status") == "connected" for c in effective)
 
 
-def _shorts_video_task_title(run_date: str, sched_name: str) -> str:
-    return f"{SHORTS_VIDEO_TASK_PREFIX}{run_date} — {sched_name}"
+# Rantai Shorts per tanggal (4 Des 2026 — perintah owner: alur baku
+# Researcher -> Script Writer -> QC (maks 1x revisi) -> Video Creator
+# -> Publisher). Task dibuat BERURUTAN supaya tick mengeksekusinya
+# dalam urutan itu (content check mengambil pending ORDER BY id).
+SHORTS_CHAIN_KINDS = (
+    ("research", "Riset Shorts "),
+    ("script", "Naskah Shorts "),
+    ("qc", "QC Shorts "),
+    ("video", "Video Shorts "),
+)
 
 
-def _create_shorts_video_task(conn, project: dict, sched: dict, account_id: int,
-                              run_date: str):
-    """Buat task video untuk satu jalan Shorts (idempotent per tanggal +
-    nama jadwal). `conn` koneksi terbuka milik pemanggil. Kembalikan task
-    yang dibuat atau None bila sudah ada."""
-    title = _shorts_video_task_title(run_date, sched["name"])
+def _create_shorts_chain(conn, project: dict, sched: dict, account_id: int,
+                         run_date: str):
+    """Buat rantai lengkap Shorts untuk satu jalan jadwal (idempotent per
+    tanggal: satu rantai per hari per project — bila rantai hari ini sudah
+    ada, atau task video gaya lama sudah dibuat, kembalikan []). `conn`
+    koneksi terbuka milik pemanggil. Tema diambil dari nama jadwal."""
     existing = conn.execute(
-        "SELECT id FROM tasks WHERE project_id = ? AND title = ?",
-        (project["id"], title)).fetchone()
+        "SELECT id FROM tasks WHERE project_id = ? AND "
+        "(title LIKE ? OR title LIKE ?)",
+        (project["id"], f"%Shorts {run_date}%", f"%Buat video Short {run_date}%")
+    ).fetchone()
     if existing:
-        return None
-    agent = assign_agent_for_kind(conn, project["id"], "video")
-    cur = conn.execute(
-        "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
-        "VALUES (?, ?, 'video', ?, ?, ?)",
-        (project["id"], title, agent["id"] if agent else None, now_iso(), now_iso()))
-    return {"id": cur.lastrowid, "title": title,
-            "agent_id": agent["id"] if agent else None}
+        return []
+    created = []
+    for kind, prefix in SHORTS_CHAIN_KINDS:
+        title = f"{prefix}{run_date} — {sched['name']}"
+        agent = assign_agent_for_kind(conn, project["id"], kind)
+        cur = conn.execute(
+            "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (project["id"], title, kind, agent["id"] if agent else None, now_iso(), now_iso()))
+        created.append({"id": cur.lastrowid, "title": title, "kind": kind,
+                        "agent_id": agent["id"] if agent else None})
+    return created
 
 
 def _create_shorts_publish_task(project_id: int):

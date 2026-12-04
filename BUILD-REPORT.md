@@ -1075,3 +1075,118 @@ resumable videos.insert, Made for Kids) — tanpa dependensi baru
   sebelumnya + 13 baru; satu jalan penuh sempat 270 passed + 1 gagal
   — test honest-reporting yang urutan-bergantung pada akun owner,
   diperbaiki dengan isolasi akun kedua, lalu jalan penuh hijau).
+
+## Aturan Standar Shorts + Rantai Penuh — 4 Desember 2026
+
+Perintah owner 10:56 WIB (setelah melihat balasan leader yang
+berulang di chatroom Connection): alur Shorts dibakukan menjadi
+Researcher -> Script Writer -> QC maks 1x revisi (kalau masih salah
+pakai yang terbaik) -> Video Creator -> Publisher langsung publish
+TANPA approval owner. Berlaku untuk SEMUA project termasuk yang baru
+dibuat. Tema test: teaser S1E1 The Red Balloon.
+
+### (a) Aturan QC Shorts 1x + best-effort (`app/services.py`)
+- Konstanta baru `SHORTS_QC_MAX_REVISIONS = 1` (di samping
+  `MAX_REVISIONS = 3` yang TIDAK berubah). Helper `_is_shorts_task`
+  (judul mengandung "shorts", case-insensitive — mencakup rantai jadwal
+  maupun task test manual "Shorts S1E1 ...") + `_qc_max_revisions`.
+- Executor kind "qc": bila task Shorts gagal QC setelah 1x auto-fix,
+  task ditandai DONE dengan catatan "QC tidak lolos penuh — dipakai
+  draft terbaik" + Log + pesan inbox level info ("...setelah 1x
+  revisi — dipakai draft terbaik, rantai lanjut ke video/publish") —
+  TANPA needs_owner, rantai lanjut ke video/publish. QC non-Shorts
+  TIDAK berubah: 3x revisi lalu needs_owner + inbox urgent "gagal QC
+  3x". `qc_check` sendiri tidak diubah (masih memakai MAX_REVISIONS
+  untuk pesan auto-fix); keputusan 1x vs 3x ada di executor.
+- Catatan: pesan urgent "Tick ... N butuh owner" yang muncul di
+  bootstrap project baru berasal dari gap koneksi di config check
+  (perilaku lama, bukan eskalasi QC).
+
+### (b) Rantai penuh dari jadwal (`app/services.py`)
+- `_create_shorts_video_task` + `_shorts_video_task_title` DIHAPUS,
+  diganti `_create_shorts_chain` (dipakai langkah (c) leader_tick):
+  jadwal Shorts yang due membuat 4 task sekaligus, BERURUTAN id
+  (research -> script -> qc -> video) sehingga content check (d)
+  mengeksekusinya dalam urutan itu pada tick yang sama. Judul:
+  "Riset/Naskah/QC/Video Shorts {tanggal} — {nama jadwal}" (tema dari
+  nama jadwal); agen via `KIND_TO_AGENT` (Researcher, Script Writer,
+  QC Agent, Video Creator). Idempotent per tanggal per project (cek
+  LIKE "%Shorts {tanggal}%" + "%Buat video Short {tanggal}%" untuk
+  kompatibilitas dengan task video gaya lama) — due dua kali tidak
+  duplikat. `run_schedule_now` dan jadwal long-form/non-Shorts TIDAK
+  berubah.
+
+### (c) Auto-publish tanpa approval — diverifikasi, bukan diubah
+- Jalur publish Shorts TIDAK punya approval gate: grep "approval" di
+  `app/services.py` + `app/routers/resources.py` = nol; executor
+  "publish" memanggil `_publish_ready_video` -> `youtube_upload_video`
+  langsung (refresh token + videos.insert resumable); "publish" tidak
+  ada di `LEADER_FORBIDDEN`. Aturan ini dicatat di blueprint §11 dan
+  BUILD-REPORT: "Publish Shorts otomatis tanpa approval owner
+  (perintah owner 4 Des 2026)". Tes menegaskan tidak ada baris
+  `approvals` yang dibuat saat publish Shorts sukses.
+
+### (d) Project baru — diverifikasi, bootstrap sudah cukup
+- Bootstrap (commit 342a06cd) sudah membuat jadwal Shorts otomatis
+  untuk project YouTube + auto-taut koneksi; tidak ada perubahan di
+  `app/routers/projects.py`. Tes baru membuktikan project baru dari
+  template Youtube otomatis mendapat jadwal Shorts, dan saat jadwal
+  itu due, tick membuat rantai lengkap 4 task. Tidak ada sistem
+  template baru.
+
+### (e) Shorts vertikal 9:16 (`app/services.py`, perintah owner 11:11 WIB)
+- Akar penyebab (ditemukan parent): `_poll_one_media_job` mengirim
+  `"aspect_ratio": "16:9"` secara HARDCODED saat submit video ke
+  provider — itu sebabnya semua klip selama ini landscape.
+- Submit job video: job project (`media_jobs.project_id` NOT NULL =
+  jalur Shorts) kini mengirim `"aspect_ratio": "9:16"`; job chatroom
+  ad-hoc (`project_id` NULL) tetap `"16:9"`.
+- Prompt video task Shorts: executor kind "video" menambahkan
+  instruksi "vertical 9:16 portrait format ..." ke prompt yang dikirim
+  ke model video (dan yang tersimpan di memory `video_prompt_ready`),
+  supaya komposisi gambarnya ikut vertikal. Task video non-Shorts
+  tidak mendapat instruksi ini.
+- 3 tes baru (mock httpx.post di `_poll_one_media_job`): job project
+  -> 9:16 + prompt menyebut "vertical 9:16 portrait"; job chatroom
+  -> 16:9; prompt video non-Shorts tanpa "9:16".
+
+### Tes
+- 8 tes baru di `tests/test_shorts_pipeline.py` (total 21 di file
+  ini): QC Shorts gagal 1x lalu DONE best-effort (bukan needs_owner,
+  inbox info "1x revisi", rantai lanjut ke video job); QC non-Shorts
+  tetap 3x lalu needs_owner (revisi 1->2->3 pending, tick ke-4
+  needs_owner + inbox urgent "gagal QC 3x"); rantai via API ("Shorts
+  S1E1 The Red Balloon") dieksekusi berurutan dalam satu tick
+  (research/script/QC done, video job dibuat; tick berikut video done
+  + task publish dibuat); publish Shorts sukses tanpa baris approvals;
+  bootstrap project baru -> jadwal Shorts due -> rantai lengkap;
+  submit job video project -> aspect_ratio 9:16 (prompt menyebut
+  vertikal 9:16); submit job video chatroom -> 16:9; prompt video
+  non-Shorts tanpa instruksi vertikal.
+  Test lama jadwal-due diperbarui ke rantai (4 task, bukan 1 task
+  video). Perbaikan tes: endpoint assign bible yang benar adalah
+  `POST /api/bibles/{id}/assign` (bukan `/api/projects/{id}/bibles`
+  — pemakaian lama di test_leader_tick.py itu tidak di-assert dan
+  mengembalikan 404).
+
+### Batasan jujur
+- Task test Shorts S1E1 dibuat owner lewat API
+  (`POST /api/projects/{id}/tasks`, kind research/script/qc/video,
+  judul mengandung "Shorts") — dieksekusi tick berikutnya (id
+  berurutan). Rantai jadwal memakai tema dari nama jadwal; tema
+  khusus (mis. "teaser S1E1 The Red Balloon") untuk jadwal harus
+  ditulis di nama/tugas jadwal itu sendiri.
+- QC Shorts best-effort berarti video bisa terbit dari naskah yang
+  belum lolos QC penuh — itu perintah owner; kekurangannya tercatat di
+  Log + inbox info supaya owner tahu.
+- **Vertikal 9:16 — BELUM terbukti di provider.** Unit test hanya
+  membuktikan HAFIZTECH mengirim `"aspect_ratio": "9:16"` + instruksi
+  portrait ke provider; apakah muse-video via muse2api benar-benar
+  menerima nilai 9:16 (atau mengabaikan/menolaknya) TIDAK bisa
+  dibuktikan unit test — pembuktiannya lewat task test live owner
+  (teaser S1E1) sesudah deploy, dengan memeriksa rasio file mp4 yang
+  diunduh poller. Bila provider menolak 9:16, fallback-nya konversi
+  ffmpeg sesudah unduh — fallback itu BELUM dibangun; dibangun hanya
+  bila test live membuktikan provider menolak.
+- Batasan lama tetap berlaku: retry upload putus bisa duplikat,
+  default privacy unlisted, video chatroom ad-hoc tetap 16:9.
