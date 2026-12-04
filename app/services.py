@@ -864,7 +864,7 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                     vo_mod.synthesize_vo_line(line["text"], line["voice_id"],
                                               line["speed"], tmp)
                     line_files.append(tmp)
-            except vo_mod.NoTTSProviderError:
+            except vo_mod.NoTTSProviderError as e:
                 for p in line_files:
                     p.unlink(missing_ok=True)
                 md = lf_mod.build_lf_vo_script_md(usable, run_date, project["name"])
@@ -881,7 +881,14 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                                        "speed": l["speed"], "text": l["text"]}
                                       for l in usable],
                             "missing": missing}), now_iso()))
-                note = (f"VO long-form belum bisa disintesis — tidak ada provider TTS di container; "
+                # 5 Des 2026 — alasan jujur per provider: bila saklar Piper
+                # aktif tapi sintesis gagal, sebut alasannya (bukan klaim
+                # "tidak ada provider"); bila shortwave (default), teks
+                # lama dipertahankan persis.
+                reason = (f"sintesis Piper gagal — {e}"
+                          if vo_mod.vo_provider() == "piper"
+                          else "tidak ada provider TTS di container")
+                note = (f"VO long-form belum bisa disintesis — {reason}; "
                         f"skrip VO tersimpan ({att['original_name']}, {len(usable)} baris)")
                 _leader_log(project_id,
                             f"Task '{task['title']}': {note}. "
@@ -889,7 +896,7 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                             f"{lf_mod.lf_vo_audio_filename(run_date)} di chatroom project.")
                 inbox_message(account_id, project_id, "info",
                               f"[Leader — {project['name']}] VO Long-form {run_date} belum bisa "
-                              "disintesis — tidak ada provider TTS di container. "
+                              f"disintesis — {reason}. "
                               f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
                               "buat audionya di luar lalu lampirkan "
                               f"{lf_mod.lf_vo_audio_filename(run_date)} ke chatroom project ini.")
@@ -957,7 +964,7 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 vo_mod.synthesize_vo_line(line["text"], line["voice_id"],
                                           line["speed"], tmp)
                 line_files.append(tmp)
-        except vo_mod.NoTTSProviderError:
+        except vo_mod.NoTTSProviderError as e:
             for p in line_files:
                 p.unlink(missing_ok=True)
             md = vo_mod.build_vo_script_md(usable, run_date, project["name"])
@@ -974,7 +981,13 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                                    "speed": l["speed"], "text": l["text"]}
                                   for l in usable],
                         "warnings": warnings, "missing": missing}), now_iso()))
-            note = (f"VO belum bisa disintesis — tidak ada provider TTS di container; "
+            # 5 Des 2026 — alasan jujur per provider (lihat handler
+            # long-form di atas): saklar Piper aktif tapi sintesis gagal
+            # -> sebut alasannya; shortwave (default) -> teks lama persis.
+            reason = (f"sintesis Piper gagal — {e}"
+                      if vo_mod.vo_provider() == "piper"
+                      else "tidak ada provider TTS di container")
+            note = (f"VO belum bisa disintesis — {reason}; "
                     f"skrip VO tersimpan ({att['original_name']}, {len(usable)} baris)")
             _leader_log(project_id,
                         f"Task '{task['title']}': {note}. Yang kurang: endpoint HTTP "
@@ -983,9 +996,7 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                         "di chatroom project.")
             inbox_message(account_id, project_id, "info",
                           f"[Leader — {project['name']}] VO Short {run_date} belum bisa "
-                          "disintesis — tidak ada provider TTS di container (biner tts "
-                          "x86-64 tidak jalan di ARM64; belum ada endpoint HTTP Shortwave / "
-                          "model TTS muse2api). "
+                          f"disintesis — {reason}. "
                           f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
                           "buat audionya di luar lalu lampirkan "
                           f"vo-{run_date}.mp3 ke chatroom project ini.")

@@ -1988,6 +1988,17 @@ def check_tool(tool_id: int, account: dict = CurrentAccount):
     if name == "blender":
         ok, version, detail = _run_version_cmd(["blender", "--version"])
         return {**base, "available": ok, "version": version, "detail": detail}
+    if "piper" in name:
+        # TTS (Piper) — provider TES 5 Des 2026: biner harus ada DAN
+        # sintesis 1 baris contoh harus benar-benar jalan (bukan sekadar
+        # --version). Cabang ini SEBELUM cabang "tts" generik di bawah
+        # karena nama "TTS (Piper)" juga mengandung "tts".
+        ok, version, detail = _run_version_cmd(["piper", "--version"])
+        if not ok:
+            return {**base, "available": False, "version": None, "detail": detail}
+        from ..vo import check_piper_synthesis
+        rok, rdetail = check_piper_synthesis()
+        return {**base, "available": rok, "version": version, "detail": rdetail}
     if "tts" in name:
         # TTS (Shortwave): tidak ada provider TTS di container (biner
         # /opt/hatch/bin/tts x86-64 tidak jalan di host ARM64; belum ada

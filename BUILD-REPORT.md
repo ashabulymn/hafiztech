@@ -1752,3 +1752,123 @@ scene itu (catatan di Log). Bila flag belum aktif, run memakai jalur lama
 `GET /api/tools/3/check` menyebut KaraokeLongform, dan run Selasa 8 Des
 19:00 WIB setelah flag diaktifkan.)
 
+
+---
+
+## Tambahan 5 Desember 2026 — Piper TTS (provider TES, perintah owner 02:45 WIB)
+
+**Perintah owner:** "Coba pasang dan test. Iya tidaknya nanti" — setelah
+dijelaskan bahwa sintesis Shortwave TIDAK BISA dipasang di HAFIZTECH
+(biner x86-64, CLI-only, autentikasi lewat soket internal runtime).
+Tujuan build ini: membuktikan sintesis suara BISA jalan di dalam
+container sebagai alternatif — supaya owner bisa MENDENGAR dan memutuskan
+nanti. **Piper BUKAN pengganti suara Domang yang terkunci sampai owner
+bilang "iya".**
+
+### Yang dipasang
+
+- `piper-tts==1.9.0` di `requirements.txt` (TERVERIFIKASI ada di PyPI
+  5 Des 2026, wheel `manylinux_2_17_aarch64` cp39-abi3 ~34 MB — jalan di
+  host ARM64; onnxruntime ikut sebagai dependensi).
+- 2 model suara Inggris medium dari `rhasspy/piper-voices` (repo MIT),
+  diunduh saat build Docker ke `/app/piper-voices/` (TIDAK masuk repo git
+  — masing-masing ~60 MB, repo publik tidak dibengkak):
+  `en_US-lessac-medium.onnx` (laki-laki, dataset lessac, 63.201.294
+  byte) + `en_US-amy-medium.onnx` (perempuan, dataset amy, 63.221.984
+  byte), masing-masing + file `.onnx.json` (sample rate 22050 Hz,
+  single-speaker). Lisensi dataset asal tiap suara tidak tercantum di
+  file model — pemakaian untuk konten sendiri, bukan redistribusi model.
+- Perkiraan ukuran image bertambah: ~34 MB (piper-tts) + ~15–20 MB
+  (onnxruntime) + ~120 MB (2 model) = **~170 MB**.
+
+### Wiring (app/vo.py, app/routers/resources.py, app/services.py)
+
+- Saklar env `HAFIZTECH_VO_PROVIDER`: `"shortwave"` (default) = perilaku
+  lama persis (tanpa sintesis di container, task VO menyimpan skrip);
+  `"piper"` = sintesis per baris via CLI `piper` di `synthesize_vo_line`
+  (satu-satunya perubahan jalur eksekusi VO — gate publish, rantai
+  Shorts/long-form, dan isu looping leader TIDAK disentuh).
+- Pemetaan TES `PIPER_VOICES` (9 karakter -> 2 model: Narrator/Domang/
+  Harmoni/Tesso/Imbo/Ganesha -> lessac; Seroja/Ria/Lisa -> amy).
+  **JELAS didokumentasikan di kode bahwa ini pemetaan tes, BUKAN voice
+  terkunci** — voice ID + speed Shortwave (VOICE_BIBLE.md v1.4) TIDAK
+  BERUBAH. Piper tidak boleh diklaim sebagai suara Domang/Narrator/dll.
+- Per baris: `piper --model <model> --length-scale <100/speed, jepit
+  0.5-2.0> --output_file <wav>` (teks via stdin) -> ffmpeg transcode ke
+  mp3 (kontrak eksekutor: file baris .mp3, digabung `concatenate_mp3`)
+  -> verifikasi audibilitas volumedetect > -60 dB. Gagal apa pun =
+  `NoTTSProviderError` -> eksekutor menyimpan skrip VO dan rantai lanjut
+  tanpa VO (pola KaraokeSkipped — tidak pernah memblokir publish).
+  Alasan gagal yang jujur diteruskan ke Log + inbox (services.py: alasan
+  per provider; teks lama dipertahankan persis bila saklar shortwave).
+- Tool record baru **"TTS (Piper)"** (POST /api/tools; seed
+  `seed_domang_murottal.py` juga ditambahkan, idempotent by name).
+  Tool 7 "TTS (Shortwave)" TIDAK DIUBAH (tetap unavailable).
+- Endpoint `GET /api/tools/{id}/check` untuk Piper (cabang SEBELUM
+  cabang "tts" generik): `piper --version` + `check_piper_synthesis()`
+  — sintesis NYATA 1 baris contoh ("Look, a red balloon!") dengan model
+  lessac, melaporkan model + durasi + mean_volume + status saklar.
+
+### File contoh untuk didengar (disintesis di VM agent)
+
+File-file ini dibuat dengan model yang SAMA dan MELALUI FUNGSI PIPELINE
+YANG SAMA (`vo_mod.synthesize_vo_line`, speed karakter) — jadi isinya
+persis seperti yang dihasilkan pipeline bila saklar Piper aktif; Piper
+offline deterministik, model + teks sama = audio sama dengan output
+container. Satu-satunya yang beda: file ini dibuat di VM (x86-64),
+karena file dari dalam container tidak bisa diambil langsung.
+
+- `~/workspace/hafiztech/piper-sample-lessac.mp3` — "Look, a red
+  balloon!", model lessac (laki-laki), speed Domang 70
+  (length-scale 1.43): 2,45 dtk, mean_volume -15,2 dB.
+- `~/workspace/hafiztech/piper-sample-amy.mp3` — "Look, a red
+  balloon!", model amy (perempuan), speed Seroja 60
+  (length-scale 1,67): 2,97 dtk, mean_volume -16,7 dB.
+
+### Tes (baru 10, di tests/test_piper_provider.py)
+
+- Pemetaan tes (9 speaker -> 2 model; VOICES terkunci tidak berubah),
+  `piper_model_for_voice` + `piper_length_scale` (termasuk jepit),
+  `vo_provider()` default shortwave.
+- Sintesis per baris end-to-end dengan piper PALSU di PATH (skrip yang
+  menghasilkan nada sine WAV via ffmpeg — pemanggilan CLI, transcode,
+  volumedetect, dan ffprobe semuanya NYATA; hanya suara Piper-nya yang
+  diganti nada): file mp3 ada, durasi ~0,5 dtk, audibilitas lolos.
+- Gagal jujur: biner tidak ada / model tidak ada -> NoTTSProviderError.
+- `check_piper_synthesis` (ok + gagal) dan endpoint check (Piper
+  available + versi 1.9.0 + detail; Shortwave tetap unavailable).
+- Integrasi rantai VO: saklar piper aktif -> task VO selesai dengan
+  memory `vo_file` nyata (2 baris, mean_db > -60, durasi > 0,5 dtk),
+  TANPA memory `vo_script` (bukan fallback), inbox tanpa "tidak ada
+  provider TTS".
+- Tambahan: sintesis NYATA lokal dengan biner + model asli (bukan
+  palsu) lewat `.venv` (piper-tts 1.9.0 diinstal di .venv untuk tes
+  ini): `check_piper_synthesis()` -> True ("sintesis contoh berhasil
+  dengan model piper:en_US-lessac-medium, 2,6 dtk, mean_volume -17,3
+  dB"); boot uvicorn lokal (DB temp, loop/poller mati) -> /health 200.
+- `node --check app/static/app.js` lolos. Full suite: **347 passed,
+  1 skipped, 6 warnings, 463 dtk** (5 Des 2026, kondisi bersih — 337
+  sebelumnya + 10 tes Piper baru).
+
+### Batasan jujur
+
+- **Suara BUKAN suara Domang / Narrator / karakter mana pun** — 9
+  karakter dipetakan ke 2 suara dewasa generik (lessac/amy). Domang
+  (anak 4 tahun) akan terdengar seperti pria dewasa; Seroja (bayi)
+  seperti wanita dewasa. Keputusan "iya/tidak" ada di owner.
+- Kualitas model "medium" (bukan high) — cukup jelas untuk tes
+  (mean -15 s.d. -17 dB pada kalimat contoh), bukan kualitas produksi.
+- Length-scale adalah perkiraan kasar dari speed Shortwave (100/speed)
+  — tempo mungkin perlu dikalibrasi ulang bila dipakai serius.
+- Image bertambah ~170 MB; build Docker lebih lama (unduh 120 MB model
+  + install piper-tts tiap build).
+- Bila owner bilang "tidak": matikan dengan TIDAK menyetel env
+  (default sudah shortwave) — tidak perlu deploy ulang; bila bilang
+  "iya": setel `HAFIZTECH_VO_PROVIDER=piper` di Dokploy env + redeploy,
+  lalu verifikasi lewat check endpoint + run Shorts berikutnya.
+
+### Verifikasi live sesudah deploy
+
+(TBD — diisi sesudah push + auto-deploy; yang harus dicek live: buat
+tool "TTS (Piper)" via POST /api/tools, lalu `GET /api/tools/{id}/check`
+-> available true + detail sintesis nyata dari container.)

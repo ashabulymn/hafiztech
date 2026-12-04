@@ -27,6 +27,23 @@ COPY . .
 COPY remotion-domang/fonts/*.ttf /usr/share/fonts/truetype/domang/
 RUN fc-cache -f && fc-list | grep -i "fredoka" && fc-list | grep -i "baloo 2"
 RUN cd /app/remotion-domang && npm ci --no-audit --no-fund
+# Piper TTS (5 Des 2026, TEST — perintah owner): 2 model suara Inggris
+# medium (~60 MB per file) dari rhasspy/piper-voices diunduh saat build
+# ke /app/piper-voices/ — TIDAK masuk repo git supaya repo publik tidak
+# membengkak 120 MB; diunduh ulang tiap build dari HuggingFace (butuh
+# jaringan saat build — sama seperti npm di atas). lessac = laki-laki,
+# amy = perempuan; pemetaan speaker->model HANYA untuk tes (app/vo.py
+# PIPER_VOICES) — BUKAN voice terkunci Domang. Repo piper-voices
+# berlisensi MIT (frontmatter README di HuggingFace).
+RUN mkdir -p /app/piper-voices && cd /app/piper-voices && \
+    for m in lessac amy; do \
+      curl -fsSL -o "en_US-$m-medium.onnx" \
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/$m/medium/en_US-$m-medium.onnx" && \
+      curl -fsSL -o "en_US-$m-medium.onnx.json" \
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/$m/medium/en_US-$m-medium.onnx.json"; \
+    done && ls -la /app/piper-voices/ && \
+    test -s /app/piper-voices/en_US-lessac-medium.onnx && \
+    test -s /app/piper-voices/en_US-amy-medium.onnx
 ENV HAFIZTECH_DB=/app/data/hafiztech.db
 ENV HAFIZTECH_HOST=0.0.0.0
 ENV HAFIZTECH_PORT=8000

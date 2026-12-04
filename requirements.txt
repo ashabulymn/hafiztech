@@ -15,6 +15,14 @@ python-multipart==0.0.34
 # PyPI 4 Des 2026 (https://pypi.org/pypi/faster-whisper/json — release_url
 # .../1.2.1/). Pelajaran 3 Des: jangan pin versi yang tidak ada.
 faster-whisper==1.2.1
+# Piper TTS (5 Des 2026, TEST — perintah owner): sintesis suara offline
+# (onnx) di container. Versi 1.9.0 TERVERIFIKASI ada di PyPI 5 Des 2026
+# (https://pypi.org/pypi/piper-tts/json) dengan wheel manylinux aarch64
+# (cp39-abi3, ~34 MB) — jalan di host ARM64. Model suara (.onnx, ~60 MB)
+# diunduh saat build di Dockerfile, BUKAN dari requirements. Default
+# provider tetap "shortwave" (tanpa sintesis) — Piper hanya aktif bila env
+# HAFIZTECH_VO_PROVIDER=piper (app/vo.py).
+piper-tts==1.9.0
 # Browser lokal (3 Des 2026): pin eksak 1.62.1 — versi ini terverifikasi
 # menyediakan Chromium native Linux ARM64 (butuh 1.57+).
 playwright==1.62.0

@@ -29,13 +29,35 @@ muse2api), isi hook itu dengan implementasi provider tersebut — dan JANGAN
 lupa verifikasi §8 (field ``"voice"`` di stdout JSON harus sama dengan ID
 yang diminta, tanpa pesan fallback di stderr; substitusi = gagal, output
 dihapus). JANGAN PERNAH memakai ``placeholder_tone`` sebagai VO palsu.
+
+PIPER — PROVIDER TES (5 Des 2026, perintah owner "Coba pasang dan test.
+Iya tidaknya nanti"): Piper (onnx, offline) ADALAH satu-satunya mesin TTS
+yang bisa jalan di container ARM64, jadi ia dipasang sebagai ALTERNATIF
+dengan saklar env ``HAFIZTECH_VO_PROVIDER`` (default "shortwave" = perilaku
+lama di atas; "piper" = sintesis per baris via CLI ``piper``). Dua model
+Inggris medium di-vendor ke image di ``/app/piper-voices/``:
+``en_US-lessac-medium`` (laki-laki, dataset lessac) dan
+``en_US-amy-medium`` (perempuan, dataset amy), dari rhasspy/piper-voices
+(repo MIT; ukuran ~60 MB per model). Pemetaan speaker -> model
+(``PIPER_VOICES``) HANYA untuk tes — sembilan karakter dipetakan ke dua
+model itu, dan Piper TIDAK BOLEH diklaim sebagai suara Domang / Narrator /
+karakter mana pun: voice ID + speed TERKUNCI di atas tetap milik Shortwave
+dan tidak berubah. Sampai owner bilang "iya", Piper TIDAK PERNAH menjadi
+default dan tidak pernah dipakai tanpa saklar. Verifikasi Piper per baris:
+file mp3 ada + audibilitas volumedetect > -60 dB (aturan yang sama dengan
+VO Shortwave); gagal = ``NoTTSProviderError`` supaya eksekutor VO
+menyimpan skrip dan rantai lanjut tanpa VO (pola KaraokeSkipped — jangan
+pernah memblokir publish karena VO).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -314,20 +336,172 @@ def verify_tts_result(stdout: str, stderr: str, requested_voice_id: str) -> str:
     return confirmed
 
 
+def vo_provider() -> str:
+    """Provider TTS aktif dari env HAFIZTECH_VO_PROVIDER.
+    "shortwave" (default) = perilaku lama (tanpa sintesis di container);
+    "piper" = sintesis Piper (provider TES 5 Des 2026)."""
+    return (os.environ.get("HAFIZTECH_VO_PROVIDER", "shortwave")
+            .strip().lower() or "shortwave")
+
+
+# ---------------------------------------------------------------------------
+# Piper — provider TES (5 Des 2026). BUKAN voice terkunci.
+# ---------------------------------------------------------------------------
+PIPER_VOICES_DIR = os.environ.get("PIPER_VOICES_DIR", "/app/piper-voices")
+PIPER_MODEL_MALE = "en_US-lessac-medium"      # laki-laki, dataset lessac
+PIPER_MODEL_FEMALE = "en_US-amy-medium"       # perempuan, dataset amy
+PIPER_SAMPLE_TEXT = "Look, a red balloon!"
+
+# Pemetaan TES speaker -> model Piper (9 karakter -> 2 model). Ini BUKAN
+# voice terkunci dan BUKAN suara karakter: hanya supaya rantai VO bisa
+# jalan end-to-end di container untuk dites owner. Jangan pernah menulis
+# nama karakter di laporan sebagai "suara Domang/Narrator" bila yang
+# dipakai adalah model Piper — sebut nama modelnya (lessac/amy).
+PIPER_VOICES: dict[str, str] = {
+    "Narrator": PIPER_MODEL_MALE, "Domang": PIPER_MODEL_MALE,
+    "Harmoni": PIPER_MODEL_MALE, "Tesso": PIPER_MODEL_MALE,
+    "Imbo": PIPER_MODEL_MALE, "Ganesha": PIPER_MODEL_MALE,
+    "Seroja": PIPER_MODEL_FEMALE, "Ria": PIPER_MODEL_FEMALE,
+    "Lisa": PIPER_MODEL_FEMALE,
+}
+_VOICE_ID_TO_SPEAKER = {v: k for k, v in VOICES.items()}
+
+
+def piper_length_scale(speed: int) -> float:
+    """Perkiraan kasar speed Shortwave (%) -> length-scale Piper.
+    Piper: length-scale 1.0 = tempo model; <1 lebih cepat, >1 lebih
+    lambat. speed 65 -> ~1.54, speed 80 -> 1.25; dijepit 0.5-2.0."""
+    return max(0.5, min(2.0, 100.0 / max(1, int(speed))))
+
+
+def piper_model_for_voice(voice_id: str) -> tuple[str, str]:
+    """(nama_model, speaker) Piper untuk voice ID Shortwave terkunci.
+    ValueError bila voice ID tidak dikenal — jangan pernah menebak model."""
+    speaker = _VOICE_ID_TO_SPEAKER.get(voice_id)
+    if speaker is None:
+        raise ValueError(f"voice ID tidak dikenal: {voice_id!r}")
+    return PIPER_VOICES[speaker], speaker
+
+
+def _synthesize_piper_line(text: str, voice_id: str, speed: int,
+                           out_path: str | Path, timeout: int = 120) -> str:
+    """Sintesis SATU baris via CLI Piper -> mp3 di out_path.
+    Kembalikan "piper:<model>". Gagal apa pun (biner/model tidak ada,
+    sintesis gagal, hasil tidak lolos audibilitas) = NoTTSProviderError
+    supaya eksekutor VO menyimpan skrip dan rantai lanjut tanpa VO.
+    Piper tidak punya substitusi diam-diam seperti Shortwave (model file
+    = suara), jadi verifikasi di sini adalah: file ada + audibilitas."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.which("piper") is None:
+        raise NoTTSProviderError(
+            "perintah 'piper' tidak ditemukan di container — piper-tts "
+            "belum terpasang di image")
+    try:
+        model, _speaker = piper_model_for_voice(voice_id)
+    except ValueError as e:
+        raise NoTTSProviderError(f"pemetaan Piper gagal: {e}")
+    model_path = Path(PIPER_VOICES_DIR) / f"{model}.onnx"
+    if not model_path.is_file():
+        raise NoTTSProviderError(
+            f"model Piper {model}.onnx tidak ada di {PIPER_VOICES_DIR} "
+            "(model diunduh saat build image — lihat Dockerfile)")
+    wav_path = out_path.with_suffix(".wav")
+    try:
+        result = subprocess.run(
+            ["piper", "--model", str(model_path),
+             "--length-scale", f"{piper_length_scale(speed):.2f}",
+             "--output_file", str(wav_path)],
+            input=text, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise NoTTSProviderError(
+            "perintah 'piper' tidak ditemukan di container — piper-tts "
+            "belum terpasang di image")
+    except subprocess.TimeoutExpired:
+        wav_path.unlink(missing_ok=True)
+        raise NoTTSProviderError(
+            f"sintesis Piper timeout setelah {timeout} dtk "
+            f"(teks: {text[:60]!r})")
+    if result.returncode != 0 or not wav_path.is_file() \
+            or wav_path.stat().st_size == 0:
+        wav_path.unlink(missing_ok=True)
+        err = ((result.stderr or result.stdout or "").strip()[-200:])
+        raise NoTTSProviderError(f"sintesis Piper gagal: {err}")
+    try:
+        conv = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path),
+             "-codec:a", "libmp3lame", "-q:a", "4", str(out_path)],
+            capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        wav_path.unlink(missing_ok=True)
+        raise NoTTSProviderError("ffmpeg tidak ditemukan di container")
+    finally:
+        wav_path.unlink(missing_ok=True)
+    if conv.returncode != 0 or not out_path.is_file():
+        raise NoTTSProviderError(
+            "konversi wav Piper ke mp3 gagal: "
+            f"{(conv.stderr or '').strip()[:200]}")
+    ok, _mean, detail = verify_audibility(out_path)
+    if not ok:
+        out_path.unlink(missing_ok=True)
+        raise NoTTSProviderError(
+            f"hasil sintesis Piper tidak lolos audibilitas ({detail})")
+    return f"piper:{model}"
+
+
+def check_piper_synthesis(timeout: int = 120) -> tuple[bool, str]:
+    """Sintesis NYATA 1 baris contoh dengan model laki-laki (lessac).
+    Dipakai endpoint GET /api/tools/{id}/check untuk TTS (Piper) —
+    supaya status 'available' berarti sintesis benar-benar jalan, bukan
+    sekadar biner terpasang. Kembalikan (ok, detail). Detail menyebut
+    model, durasi, mean_volume, dan apakah saklar provider sedang aktif."""
+    tmp = Path(tempfile.mkdtemp(prefix="piper-check-"))
+    try:
+        out = tmp / "sample.mp3"
+        try:
+            model = _synthesize_piper_line(
+                PIPER_SAMPLE_TEXT, VOICES["Narrator"], SPEEDS["Narrator"],
+                out, timeout=timeout)
+        except NoTTSProviderError as e:
+            return False, str(e)
+        duration = measure_duration(out)
+        ok, _mean, detail = verify_audibility(out)
+        active = ("provider AKTIF (HAFIZTECH_VO_PROVIDER=piper)"
+                  if vo_provider() == "piper"
+                  else "provider belum diaktifkan "
+                       "(HAFIZTECH_VO_PROVIDER=shortwave — default)")
+        if not ok:
+            return False, (f"sintesis Piper jalan tapi hasil tidak lolos "
+                           f"audibilitas ({detail}) — {active}")
+        dur_s = f"{duration:.1f} dtk" if duration else "durasi tidak terbaca"
+        return True, (f"sintesis contoh '{PIPER_SAMPLE_TEXT}' berhasil "
+                      f"dengan model {model} ({dur_s}, {detail}) — {active}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def synthesize_vo_line(text: str, voice_id: str, speed: int,
                        out_path: str | Path) -> str:
-    """HOOK provider TTS — hari ini TIDAK ADA provider yang terkonfigurasi
-    di container HAFIZTECH, jadi selalu raise NoTTSProviderError dengan
-    pesan yang menyebut persis apa yang kurang.
+    """HOOK provider TTS — saklar env HAFIZTECH_VO_PROVIDER:
+    - "shortwave" (default): TIDAK ADA provider yang terkonfigurasi di
+      container HAFIZTECH, jadi selalu raise NoTTSProviderError dengan
+      pesan yang menyebut persis apa yang kurang (perilaku sejak 4 Des
+      2026 — eksekutor VO menyimpan skrip, rantai lanjut tanpa VO).
+    - "piper" (TES 5 Des 2026): sintesis per baris via Piper (lihat
+      _synthesize_piper_line) — kembalikan "piper:<model>". Pemetaan
+      speaker->model HANYA untuk tes, BUKAN voice terkunci; voice ID +
+      speed Shortwave di atas TIDAK BERUBAH.
 
-    Bila provider tersedia nanti, isi fungsi ini dengan pemanggilan
-    provider itu (perintah referensi Shortwave:
+    Bila provider Shortwave tersedia nanti, isi cabang "shortwave" dengan
+    pemanggilan provider itu (perintah referensi:
     ``tts speak --voice <id> --language en --speed <n> --format mp3
     --text <text> --output <path>``) DAN bungkus hasilnya dengan
     ``verify_tts_result`` di atas — kembalikan ID yang dikonfirmasi,
     hapus output + raise bila substitusi. Jangan pernah mengembalikan
     sukses dari exit code 0 saja.
     """
+    if vo_provider() == "piper":
+        return _synthesize_piper_line(text, voice_id, speed, out_path)
     raise NoTTSProviderError(
         "tidak ada provider TTS terkonfigurasi di container HAFIZTECH: "
         "biner /opt/hatch/bin/tts (Shortwave, x86-64) tidak bisa jalan di "
