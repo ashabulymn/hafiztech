@@ -311,6 +311,12 @@ def test_tool_check_endpoint_reports_binaries_honestly(client, owner, monkeypatc
         return real_run(cmd, **kw)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    # Remotion check kini menjalankan render still nyata (karaoke.py) —
+    # mock di level itu supaya tes ini tetap ringan.
+    import app.karaoke as k_mod
+    monkeypatch.setattr(
+        k_mod, "check_remotion_render",
+        lambda timeout=300: (True, "render still KaraokeShort 1 frame berhasil dalam 12 dtk"))
     # Seed tools langsung (akun owner) — id urutan tidak diasumsikan.
     with connect() as conn:
         ids = {}

@@ -21,7 +21,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -130,24 +133,111 @@ def transcribe_words(vo_path: str) -> list[dict]:
     return words
 
 
+def _find_entry() -> str | None:
+    """Entry proyek Remotion (src/index.tsx dkk.) atau None bila belum
+    terpasang di container."""
+    proj = Path(REMOTION_PROJECT_DIR)
+    for cand in ("src/index.tsx", "src/index.ts", "src/index.jsx",
+                 "src/index.js"):
+        if (proj / cand).is_file():
+            return str(proj / cand)
+    return None
+
+
+def _project_ready() -> bool:
+    return bool(_find_entry()) and (Path(REMOTION_PROJECT_DIR) / "package.json").is_file()
+
+
+# Kata contoh untuk check render (frame 45/90 = 1,5 dtk, kata aktif "red").
+CHECK_SAMPLE_WORDS = [
+    {"w": "Look,", "start": 0.5, "end": 1.1},
+    {"w": "a", "start": 1.1, "end": 1.3},
+    {"w": "red", "start": 1.3, "end": 1.7},
+    {"w": "balloon!", "start": 1.7, "end": 2.4},
+]
+CHECK_DURATION_S = 3.0
+CHECK_FRAME = 45
+
+
+def _fonts_present() -> tuple[bool, str]:
+    """fc-list: font kanon Fredoka + Baloo 2 harus terpasang di image.
+    Kembalikan (ok, detail)."""
+    try:
+        result = subprocess.run(
+            ["fc-list", ":family"], capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return False, "fontconfig (fc-list) tidak ditemukan di container"
+    except Exception as e:
+        return False, f"fc-list gagal: {e}"
+    fams = (result.stdout or "").lower()
+    missing = [f for f in ("fredoka", "baloo 2") if f not in fams]
+    if missing:
+        return False, ("font kanon belum terpasang: "
+                       + ", ".join(missing) + " tidak ada di fc-list")
+    return True, "font kanon Fredoka + Baloo 2 terpasang"
+
+
+def check_remotion_render(timeout: int = 300) -> tuple[bool, str]:
+    """Render still NYATA 1 frame KaraokeShort (kata contoh, frame 45/90).
+    Dipakai endpoint GET /api/tools/{id}/check untuk Remotion — supaya
+    status 'available' berarti render benar-benar jalan, bukan sekadar
+    Node terpasang. Kembalikan (ok, detail)."""
+    if not _project_ready():
+        return False, (
+            "proyek Remotion belum terpasang di container "
+            f"(REMOTION_PROJECT_DIR={REMOTION_PROJECT_DIR} tidak berisi "
+            f"proyek Remotion)")
+    fonts_ok, fonts_detail = _fonts_present()
+    if not fonts_ok:
+        return False, fonts_detail
+    tmp = Path(tempfile.mkdtemp(prefix="remotion-check-"))
+    try:
+        props_file = tmp / "props.json"
+        props_file.write_text(json.dumps(
+            {"words": CHECK_SAMPLE_WORDS, "durationSec": CHECK_DURATION_S,
+             "fps": 30, "width": 720, "height": 1280}), encoding="utf-8")
+        out = tmp / "still.png"
+        t0 = time.monotonic()
+        result = subprocess.run(
+            ["npx", "remotion", "still", _find_entry(),
+             REMOTION_KARAOKE_COMP, str(out), f"--frame={CHECK_FRAME}",
+             "--props", str(props_file), "--overwrite"],
+            capture_output=True, text=True, timeout=timeout,
+            cwd=str(Path(REMOTION_PROJECT_DIR)))
+        dur = time.monotonic() - t0
+        if (result.returncode != 0 or not out.is_file()
+                or out.stat().st_size == 0):
+            return False, ("render still KaraokeShort gagal: "
+                           + ((result.stderr or result.stdout or "")
+                              .strip()[:300]))
+        return True, (
+            f"render still KaraokeShort 1 frame berhasil dalam {dur:.0f} dtk "
+            f"(frame {CHECK_FRAME}/90, {out.stat().st_size // 1024} KB PNG, "
+            f"font Fredoka + Baloo 2 terpasang)")
+    except subprocess.TimeoutExpired:
+        return False, (f"render still KaraokeShort timeout setelah "
+                       f"{timeout} dtk")
+    except FileNotFoundError:
+        return False, "perintah 'npx' tidak ditemukan di container"
+    except Exception as e:
+        return False, f"render still KaraokeShort gagal: {e}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def render_karaoke_overlay(words: list[dict], duration_s: float,
                            out_path: str | Path) -> Path:
     """Render lapisan teks karaoke via Remotion (transparan, ProRes 4444).
     Proyek Remotion dicari di REMOTION_PROJECT_DIR; komposisi dari
     REMOTION_KARAOKE_COMP. Raise KaraokeSkipped bila proyek belum
-    terpasang di container / render gagal. Perintah render ini BARU
-    tervalidasi penuh bila proyek Remotion sudah di-vendor ke image —
-    sampai saat itu, kegagalan di sini = dilewati dengan jujur.
-    """
+    terpasang di container / render gagal.
+    Dua flag WAJIB di perintah render (terbukti 4 Des 2026 — tanpa keduanya
+    alpha hilang): --image-format png (config proyek memakai jpeg) dan
+    --prores-profile 4444 (default Remotion adalah profil HQ/apch yang
+    membuang alpha)."""
     out_path = Path(out_path)
-    proj = Path(REMOTION_PROJECT_DIR)
-    entry = None
-    for cand in ("src/index.tsx", "src/index.ts", "src/index.jsx",
-                 "src/index.js"):
-        if (proj / cand).is_file():
-            entry = str(proj / cand)
-            break
-    if not entry or not (proj / "package.json").is_file():
+    entry = _find_entry()
+    if not entry or not (Path(REMOTION_PROJECT_DIR) / "package.json").is_file():
         raise vo_mod.KaraokeSkipped(
             f"proyek Remotion belum terpasang di container "
             f"(REMOTION_PROJECT_DIR={REMOTION_PROJECT_DIR} tidak berisi "
@@ -161,10 +251,11 @@ def render_karaoke_overlay(words: list[dict], duration_s: float,
         result = subprocess.run(
             ["npx", "remotion", "render", entry, REMOTION_KARAOKE_COMP,
              str(out_path), "--codec", "prores",
-             "--pixel-format", "yuva444p10le", "--overwrite",
-             "--props", str(props_file)],
+             "--pixel-format", "yuva444p10le",
+             "--image-format", "png", "--prores-profile", "4444",
+             "--overwrite", "--props", str(props_file)],
             capture_output=True, text=True, timeout=900,
-            cwd=str(proj))
+            cwd=str(Path(REMOTION_PROJECT_DIR)))
     finally:
         props_file.unlink(missing_ok=True)
     if result.returncode != 0 or not out_path.is_file():

@@ -1,0 +1,20 @@
+{
+  "name": "remotion",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "render": "remotion render src/index.tsx DomangTemplate /home/hatch/workspace/your_files/domang-template-remotion.mp4 --codec h264 --pixel-format yuv420p --overwrite",
+    "studio": "remotion studio src/index.tsx"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@remotion/cli": "^4.0.547",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.547"
+  }
+}

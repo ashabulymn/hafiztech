@@ -1,0 +1,11 @@
+# Jangan masuk ke image Docker: node_modules (di-install saat build),
+# cache/test, dan DB live (runtime memakai volume /app/data).
+node_modules
+__pycache__
+*.pyc
+.pytest_cache
+.git
+tests
+hafiztech.db
+chat_uploads
+remotion-domang/node_modules

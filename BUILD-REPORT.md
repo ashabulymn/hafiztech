@@ -1504,3 +1504,98 @@ Hasil: **TIDAK ADA jalur TTS in-container yang ditemukan.** Dicari berurutan:
 - Catatan verifikasi: tiga percobaan urllib ke `/check` gagal
   `RemoteDisconnected` berturut-turut (egress VM flaky) — curl
   `--retry --http1.1` yang berhasil; bukan cacat server.
+
+## Vendor Remotion + Font Kanon ke Image — 4 Desember 2026
+
+Perintah owner 4 Des 2026 14:57 WIB ("Ya, vendor-kan Remotion +
+font-nya"). Tujuan: langkah karaoke di `app/karaoke.py` bisa benar-benar
+render di container (sebelumnya dilewati karena proyek belum terpasang).
+
+### Yang di-vendor
+
+- **`remotion-domang/`** (baru, 1,9 MB — tanpa node_modules) di image
+  (`/app/remotion-domang`): `src/` lengkap dari
+  `~/workspace/domang-templates/remotion/` (termasuk komposisi lain —
+  hanya `KaraokeShort` yang pernah di-render pipeline), `package.json` +
+  `package-lock.json` (Remotion 4.0.547, React 18.3.1), `remotion.config.ts`,
+  `tsconfig.json`; `npm ci --no-audit --no-fund` saat build image.
+- **Komposisi generik baru `src/KaraokeShort.tsx`** (props-driven dari JSON
+  karaoke.py: `{words: [{w, start, end}], durationSec, fps, width,
+  height}`): subtitle TENGAH kata-per-kata, teks hitam tebal outline putih
+  ukuran 48, font Baloo 2, kata aktif merah kanon #E63946 + pop; durasi
+  dari `props.durationSec` via `calculateMetadata` di Root.tsx (bukan
+  angka tetap); tanpa video/audio (lapisan transparan untuk overlay
+  ffmpeg). Judul/spring-pop TIDAK ada — props tidak membawa judul.
+- **Font kanon** (OFL, gratis): Fredoka Bold/SemiBold + Baloo 2
+  Regular/Bold/ExtraBold (diunduh via Google Fonts css2 API; nama file
+  diverifikasi dengan `fc-scan` karena dua URL Fredoka tertukar bobotnya)
+  di `/usr/share/fonts/truetype/domang/` + `fc-cache` (paket `fontconfig`
+  ditambahkan ke apt). Baloo2-Bold.ttf berasal dari
+  `~/workspace/stiker-tesso-nilo/fonts/` (variable font).
+- **Chrome di-resolve dinamis** di `remotion.config.ts`:
+  `Config.setBrowserExecutable` (API Remotion 4 — `setChromiumExecutable`
+  TIDAK ADA di 4.0.547, terbukti dari error pertama) → env
+  `REMOTION_CHROMIUM_EXECUTABLE` → `PLAYWRIGHT_BROWSERS_PATH` →
+  `~/.cache/ms-playwright` → `/ms-playwright`; subdir `chrome-linux64`
+  DAN `chrome-linux` dicoba (Playwright 1.62 lokal memakai
+  `chrome-linux64`, health check container lama melaporkan
+  `chrome-linux`). Bila tidak ketemu, Remotion memakai default-nya.
+- **`.dockerignore`** (baru): `node_modules`, `__pycache__`, `tests`,
+  `hafiztech.db`, `chat_uploads` tidak masuk image.
+
+### Dua flag render yang WAJIB (temuan nyata, bukan asumsi)
+
+Perintah render di `app/karaoke.py` kini:
+`npx remotion render <entry> KaraokeShort <out.mov> --codec prores
+--pixel-format yuva444p10le --image-format png --prores-profile 4444
+--overwrite --props <props.json>`.
+- Tanpa `--image-format png`: render DITOLAK ("image format is not PNG")
+  karena config proyek memakai jpeg.
+- Tanpa `--prores-profile 4444`: Remotion memakai profil default HQ —
+  output `apch` (ProRes 422 HQ) TANPA alpha (frame hasil RGB, alpha
+  hilang), padahal pixel format sudah `yuva444p10le`.
+- Sesudah kedua flag: output `ap4h` (ProRes 4444), `pix_fmt=yuva444p12le`,
+  alpha terverifikasi (frame 45: 897.655 px transparan, 5.611 px opaque),
+  smoke overlay ffmpeg ke klip warna menghasilkan subtitle yang benar.
+
+### Verifikasi berlapis
+
+- **Lokal (VM, Node 24, proyek lokal):** still 1 frame KaraokeShort
+  (frame 45/90, kata aktif "red") 16,5 dtk — visual diperiksa: subtitle
+  tengah, "Look, a red balloon!", "red" merah + membesar, font Baloo 2,
+  PNG `rgba` (latar transparan); render ProRes 3 dtk (90 frame) ~27 dtk,
+  5,6 MB.
+- **Check endpoint diperluas:** `GET /api/tools/3/check` (Remotion) kini
+  menjalankan render still NYATA 1 frame KaraokeShort (kata contoh,
+  frame 45/90, timeout 300 dtk) + cek font via `fc-list` — `available`
+  berarti render benar-benar jalan, bukan sekadar Node terpasang.
+  Helper `check_remotion_render()` + `_fonts_present()` di
+  `app/karaoke.py`; `render_karaoke_overlay` memakai `_find_entry()`
+  yang sama.
+- **Tes:** 10 tes baru di `tests/test_remotion_vendor.py` (file vendor +
+  font, registrasi komposisi, resolve Chrome dinamis, flag alpha,
+  check-render mock sukses/gagal/tanpa proyek/font hilang, endpoint
+  dengan mock check); 1 tes lama di `test_publish_gate.py` disesuaikan
+  (mock `check_remotion_render` supaya tetap ringan). `node --check
+  app/static/app.js` lolos; FULL pytest **321 passed, 1 skipped**
+  (311 + 10 baru) dalam 346 dtk, dari kondisi bersih.
+- **Dokumen:** PANDUAN-SUBTITLE-KARAOKE.md §c + header diperbarui (status
+  render + kedua flag + check endpoint); blueprint §11 diperbarui
+  (proyek + font sudah di-vendor).
+
+### Yang MASIH kurang (jujur)
+
+- **Sintesis VO di container: tetap belum ada** (temuan build
+  sebelumnya — tidak berubah oleh build ini). Render karaoke bisa jalan,
+  tapi tetap butuh file VO terpisah; tanpa VO, langkah karaoke dilewati
+  dan Short publish tanpa karaoke. Cara pasang VO hari ini tetap: sintesis
+  di VM agent → `vo-YYYY-MM-DD.mp3` → lampirkan ke chatroom project.
+- **Kecepatan render di host ARM64 kecil belum terukur live** — angka
+  lokal (27 dtk untuk 3 dtk ProRes di VM) bukan patokan container; durasi
+  render still di check endpoint live akan menjadi angka pertamanya.
+  Render penuh 10 dtk ProRes di container kemungkinan ~1–2 menit (bukan
+  blocker — timeout karaoke.py 900 dtk, check endpoint 300 dtk).
+
+### Verifikasi live sesudah deploy (4 Des 2026, ~15:xx WIB)
+
+- (diisi sesudah auto-deploy — GET /api/tools/3/check live)

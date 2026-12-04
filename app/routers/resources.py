@@ -1977,9 +1977,14 @@ def check_tool(tool_id: int, account: dict = CurrentAccount):
                 "detail": (f"faster-whisper {detail}" if ok else detail)}
     if name == "remotion":
         ok, version, detail = _run_version_cmd(["node", "--version"])
-        return {**base, "available": ok, "version": version,
-                "detail": (f"Node.js {detail} — Node adalah runtime Remotion" if ok
-                           else detail)}
+        if not ok:
+            return {**base, "available": ok, "version": version, "detail": detail}
+        # Render nyata 1 frame KaraokeShort (bukan sekadar Node ada):
+        # proyek + font kanon + Chrome harus benar-benar jalan.
+        from ..karaoke import check_remotion_render
+        rok, rdetail = check_remotion_render()
+        return {**base, "available": rok, "version": version,
+                "detail": (f"Node.js {detail} — {rdetail}" if rok else rdetail)}
     if name == "blender":
         ok, version, detail = _run_version_cmd(["blender", "--version"])
         return {**base, "available": ok, "version": version, "detail": detail}

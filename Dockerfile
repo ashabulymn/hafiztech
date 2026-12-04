@@ -7,7 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # (dibutuhkan script setup nodesource), baru Node. Blender SENGAJA tidak
 # dipasang (keputusan owner 3 Des 2026 masih menggantung).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg curl ca-certificates gnupg \
+    ffmpeg curl ca-certificates gnupg fontconfig \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
@@ -20,6 +20,13 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN python -m playwright install-deps chromium && python -m playwright install chromium
 COPY . .
+# Remotion karaoke (4 Des 2026): proyek + font kanon di-vendor ke image.
+# node_modules TIDAK ikut konteks Docker (lihat .dockerignore) — install
+# saat build. Font: Fredoka Bold/SemiBold + Baloo 2 Regular/Bold/ExtraBold
+# (OFL, gratis) dari remotion-domang/fonts/ -> /usr/share/fonts.
+COPY remotion-domang/fonts/*.ttf /usr/share/fonts/truetype/domang/
+RUN fc-cache -f && fc-list | grep -i "fredoka" && fc-list | grep -i "baloo 2"
+RUN cd /app/remotion-domang && npm ci --no-audit --no-fund
 ENV HAFIZTECH_DB=/app/data/hafiztech.db
 ENV HAFIZTECH_HOST=0.0.0.0
 ENV HAFIZTECH_PORT=8000
