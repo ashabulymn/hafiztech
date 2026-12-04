@@ -1869,6 +1869,15 @@ karena file dari dalam container tidak bisa diambil langsung.
 
 ### Verifikasi live sesudah deploy
 
-(TBD — diisi sesudah push + auto-deploy; yang harus dicek live: buat
-tool "TTS (Piper)" via POST /api/tools, lalu `GET /api/tools/{id}/check`
--> available true + detail sintesis nyata dari container.)
+TERVERIFIKASI 5 Des 2026 ~03:03 WIB (push commit
+`04f080606a570d895aa82929b056861f54fe7327`, auto-deploy ~4–5 mnt —
+lebih lama dari biasa karena image +~170 MB): tool "TTS (Piper)" dibuat
+live via POST /api/tools (id 8; 7 tool lama utuh, Shortwave tetap
+unavailable). `GET /api/tools/8/check` 4x berturut-turut ->
+`available: true, version: "piper 1.9.0"`, detail: "sintesis contoh
+'Look, a red balloon!' berhasil dengan model piper:en_US-lessac-medium
+(2,4–2,7 dtk, mean_volume -15,6 s.d. -16,0 dB (> -60 dB)) — provider
+belum diaktifkan (HAFIZTECH_VO_PROVIDER=shortwave — default)". /health
+200 (smtp+oauth true). Satu cek pertama setelah deploy masih
+menjawab kode lama (available false) — deploy belum selesai saat itu,
+bukan cacat check.
