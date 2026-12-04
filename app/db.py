@@ -719,6 +719,11 @@ def init_db(db_path: str = None):
             conn.execute("ALTER TABLE media_jobs ADD COLUMN project_id INTEGER")
         if "task_id" not in cols:
             conn.execute("ALTER TABLE media_jobs ADD COLUMN task_id INTEGER")
+        # 5 Des 2026 — long-form: arah video per job. Shorts pakai
+        # "9:16", scene long-form pakai "16:9". NULL = jalur lama
+        # (heuristik project job -> 9:16, ad-hoc -> 16:9).
+        if "aspect_ratio" not in cols:
+            conn.execute("ALTER TABLE media_jobs ADD COLUMN aspect_ratio TEXT")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)

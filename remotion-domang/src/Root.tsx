@@ -64,9 +64,40 @@ export const RemotionRoot: React.FC = () => {
           height: 1280,
         }}
         calculateMetadata={({ props }) => {
-          const durSec = (props as { durationSec?: number }).durationSec ?? 10;
+          const p = props as { durationSec?: number; fps?: number };
+          const durSec = p.durationSec ?? 10;
+          const fps = p.fps ?? 30;
           return {
-            durationInFrames: Math.max(30, Math.ceil(durSec * 30)),
+            durationInFrames: Math.max(30, Math.ceil(durSec * fps)),
+          };
+        }}
+      />
+      <Composition
+        id="KaraokeLongform"
+        component={KaraokeShort}
+        durationInFrames={450} // default 30 detik @ 15fps — durasi nyata
+        // dihitung dari props.durationSec lewat calculateMetadata.
+        // 5 Des 2026 — long-form: komposisi HORIZONTAL (1280x720 @ 15fps)
+        // yang memakai komponen KaraokeShort yang sama; tipografi diskala
+        // dari props.width di dalam komponen. Render 1280x720 lalu
+        // di-upscale ffmpeg saat burn (app/karaoke.py) — JANGAN render
+        // vertikal untuk video landscape.
+        fps={15}
+        width={1280}
+        height={720}
+        defaultProps={{
+          words: [],
+          durationSec: 30,
+          fps: 15,
+          width: 1280,
+          height: 720,
+        }}
+        calculateMetadata={({ props }) => {
+          const p = props as { durationSec?: number; fps?: number };
+          const durSec = p.durationSec ?? 30;
+          const fps = p.fps ?? 15;
+          return {
+            durationInFrames: Math.max(15, Math.ceil(durSec * fps)),
           };
         }}
       />

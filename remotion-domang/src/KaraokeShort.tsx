@@ -7,6 +7,9 @@
 // TENGAH frame, teks hitam tebal outline putih ukuran 48, font Baloo 2;
 // kata yang sedang diucapkan merah kanon #E63946 + pop kecil.
 // Judul/spring-pop TIDAK ada di sini — props tidak membawa judul.
+// 5 Des 2026 — long-form: komposisi yang SAMA dipakai ulang untuk
+// KaraokeLongform (Root.tsx, 1280x720 @ 15fps); tipografi diskala dari
+// props.width supaya tidak render vertikal untuk video landscape.
 import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from "remotion";
 
 export type KaraokeShortWord = { w: string; start: number; end: number };
@@ -63,9 +66,17 @@ export function buildKaraokeLines(words: KaraokeShortWord[]): KaraokeLine[] {
   return lines;
 }
 
-export const KaraokeShort: React.FC<KaraokeShortProps> = ({ words }) => {
+export const KaraokeShort: React.FC<KaraokeShortProps> = ({ words, width }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
+  // 5 Des 2026 — long-form: skala tipografi dari props.width supaya
+  // komposisi yang sama bisa dipakai vertikal (720x1280, font 48px)
+  // maupun horizontal (1280x720, font ~72px). Acuan S1E1V5: 56–76px @
+  // 1920x1080 — font dibatasi maks 72px supaya subtitle tengah tidak
+  // terlalu besar di layar lebar.
+  const w = width || 720;
+  const fontSize = Math.min(72, Math.round(48 * (w / 720)));
+  const maxWidth = Math.min(1080, Math.round(640 * (w / 720)));
   const t = frame / fps;
   const lines = buildKaraokeLines(words ?? []);
   let active: KaraokeLine | null = null;
@@ -96,7 +107,7 @@ export const KaraokeShort: React.FC<KaraokeShortProps> = ({ words }) => {
         style={{
           opacity: lineIn * lineOut,
           textAlign: "center",
-          maxWidth: 640,
+          maxWidth,
           padding: "0 24px",
         }}
       >
@@ -123,7 +134,7 @@ export const KaraokeShort: React.FC<KaraokeShortProps> = ({ words }) => {
               key={`${i}-${word.w}`}
               style={{
                 fontFamily: FONT,
-                fontSize: 48,
+                fontSize,
                 fontWeight: 800,
                 color: isCurrent ? RED : INK,
                 opacity: wordOpacity,

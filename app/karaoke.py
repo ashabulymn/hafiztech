@@ -34,21 +34,31 @@ from .media_store import attachment_path, chat_uploads_dir
 
 REMOTION_PROJECT_DIR = os.environ.get("REMOTION_PROJECT_DIR", "/app/remotion-domang")
 REMOTION_KARAOKE_COMP = os.environ.get("REMOTION_KARAOKE_COMP", "KaraokeShort")
+# 5 Des 2026 — long-form: komposisi horizontal untuk video landscape.
+REMOTION_KARAOKE_LONGFORM_COMP = os.environ.get(
+    "REMOTION_KARAOKE_LONGFORM_COMP", "KaraokeLongform")
 # Toleransi: VO boleh lebih panjang dari klip sampai batas ini (jeda akhir);
 # selebihnya karaoke dilewati — kata tidak boleh terpotong di tengah.
 VO_OVER_VIDEO_TOLERANCE_S = 2.0
 
 
-def latest_vo_file(project_id: int) -> str | None:
+def latest_vo_file(project_id: int, scope: str = "short") -> str | None:
     """File audio VO terbaru project ini, atau None.
 
-    (1) memory 'vo_file' yang file-nya masih ada di disk; (2) lampiran
-    audio terbaru di chatroom project dengan nama diawali 'vo-'.
+    scope "short": memory 'vo_file' / lampiran audio 'vo-*.mp3' (bukan
+    vo-longform-*). scope "longform": memory 'lf_vo_file' / lampiran
+    audio 'vo-longform-*.mp3'. Nama long-form sengaja diawali
+    "vo-longform-" supaya TIDAK tertangkap jalur Shorts di hari yang
+    sama (dan sebaliknya).
     """
+    if scope not in ("short", "longform"):
+        scope = "short"
+    memory_kind = "lf_vo_file" if scope == "longform" else "vo_file"
+    prefix = "vo-longform-" if scope == "longform" else "vo-"
     with connect() as conn:
         rows = conn.execute(
-            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'vo_file' "
-            "ORDER BY id DESC LIMIT 5", (project_id,)).fetchall()
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = ? "
+            "ORDER BY id DESC LIMIT 5", (project_id, memory_kind)).fetchall()
     for r in rows:
         try:
             data = json.loads(r["content"])
@@ -75,7 +85,10 @@ def latest_vo_file(project_id: int) -> str | None:
         for a in atts:
             if a.get("kind") != "audio":
                 continue
-            if not (a.get("original_name") or "").lower().startswith("vo-"):
+            name = (a.get("original_name") or "").lower()
+            if not name.startswith(prefix):
+                continue
+            if scope == "short" and name.startswith("vo-longform-"):
                 continue
             path = attachment_path(a.get("stored_name"))
             if path:
@@ -88,20 +101,24 @@ def _probe(path: str) -> dict:
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
-             "format=duration:stream=codec_type",
+             "format=duration:stream=codec_type,width,height",
              "-of", "json", str(path)],
             capture_output=True, text=True, timeout=60)
         data = json.loads(result.stdout or "{}")
     except Exception:
         return {}
     streams = {s.get("codec_type") for s in data.get("streams", [])}
+    video = next((s for s in data.get("streams", [])
+                  if s.get("codec_type") == "video"), None)
     try:
         duration = float((data.get("format") or {}).get("duration") or 0) or None
     except (TypeError, ValueError):
         duration = None
     return {"duration": duration,
             "has_audio": "audio" in streams,
-            "has_video": "video" in streams}
+            "has_video": "video" in streams,
+            "width": (video or {}).get("width"),
+            "height": (video or {}).get("height")}
 
 
 def transcribe_words(vo_path: str) -> list[dict]:
@@ -178,10 +195,11 @@ def _fonts_present() -> tuple[bool, str]:
 
 
 def check_remotion_render(timeout: int = 300) -> tuple[bool, str]:
-    """Render still NYATA 1 frame KaraokeShort (kata contoh, frame 45/90).
-    Dipakai endpoint GET /api/tools/{id}/check untuk Remotion — supaya
-    status 'available' berarti render benar-benar jalan, bukan sekadar
-    Node terpasang. Kembalikan (ok, detail)."""
+    """Render still NYATA 1 frame KaraokeShort (kata contoh, frame 45/90)
+    + 1 frame KaraokeLongform (horizontal, 1280x720). Dipakai endpoint
+    GET /api/tools/{id}/check untuk Remotion — supaya status 'available'
+    berarti render benar-benar jalan, bukan sekadar Node terpasang.
+    Kembalikan (ok, detail)."""
     if not _project_ready():
         return False, (
             "proyek Remotion belum terpasang di container "
@@ -210,10 +228,34 @@ def check_remotion_render(timeout: int = 300) -> tuple[bool, str]:
             return False, ("render still KaraokeShort gagal: "
                            + ((result.stderr or result.stdout or "")
                               .strip()[:300]))
-        return True, (
+        detail_short = (
             f"render still KaraokeShort 1 frame berhasil dalam {dur:.0f} dtk "
             f"(frame {CHECK_FRAME}/90, {out.stat().st_size // 1024} KB PNG, "
             f"font Fredoka + Baloo 2 terpasang)")
+        # 5 Des 2026 — long-form: cek juga komposisi horizontal.
+        props_lf = tmp / "props-lf.json"
+        props_lf.write_text(json.dumps(
+            {"words": CHECK_SAMPLE_WORDS, "durationSec": CHECK_DURATION_S,
+             "fps": 15, "width": 1280, "height": 720}), encoding="utf-8")
+        out_lf = tmp / "still-lf.png"
+        t0 = time.monotonic()
+        result_lf = subprocess.run(
+            ["npx", "remotion", "still", _find_entry(),
+             REMOTION_KARAOKE_LONGFORM_COMP, str(out_lf), "--frame=22",
+             "--props", str(props_lf), "--overwrite"],
+            capture_output=True, text=True, timeout=timeout,
+            cwd=str(Path(REMOTION_PROJECT_DIR)))
+        dur_lf = time.monotonic() - t0
+        if (result_lf.returncode != 0 or not out_lf.is_file()
+                or out_lf.stat().st_size == 0):
+            return False, (detail_short + "; render still KaraokeLongform "
+                           "gagal: "
+                           + ((result_lf.stderr or result_lf.stdout or "")
+                              .strip()[:300]))
+        return True, (
+            detail_short + f"; render still KaraokeLongform 1 frame berhasil "
+            f"dalam {dur_lf:.0f} dtk (frame 22/45, "
+            f"{out_lf.stat().st_size // 1024} KB PNG, 1280x720)")
     except subprocess.TimeoutExpired:
         return False, (f"render still KaraokeShort timeout setelah "
                        f"{timeout} dtk")
@@ -226,16 +268,24 @@ def check_remotion_render(timeout: int = 300) -> tuple[bool, str]:
 
 
 def render_karaoke_overlay(words: list[dict], duration_s: float,
-                           out_path: str | Path) -> Path:
+                           out_path: str | Path,
+                           comp: str | None = None,
+                           width: int = 720, height: int = 1280,
+                           fps: int = 30) -> Path:
     """Render lapisan teks karaoke via Remotion (transparan, ProRes 4444).
-    Proyek Remotion dicari di REMOTION_PROJECT_DIR; komposisi dari
-    REMOTION_KARAOKE_COMP. Raise KaraokeSkipped bila proyek belum
-    terpasang di container / render gagal.
+    Proyek Remotion dicari di REMOTION_PROJECT_DIR; komposisi default
+    REMOTION_KARAOKE_COMP (KaraokeShort, vertikal 720x1280). Long-form
+    memakai comp=REMOTION_KARAOKE_LONGFORM_COMP (KaraokeLongform,
+    horizontal 1280x720 @ 15fps — render 1280x720 lalu di-upscale
+    ffmpeg saat burn; JANGAN render vertikal untuk video landscape).
+    Raise KaraokeSkipped bila proyek belum terpasang di container /
+    render gagal.
     Dua flag WAJIB di perintah render (terbukti 4 Des 2026 — tanpa keduanya
     alpha hilang): --image-format png (config proyek memakai jpeg) dan
     --prores-profile 4444 (default Remotion adalah profil HQ/apch yang
     membuang alpha)."""
     out_path = Path(out_path)
+    comp = comp or REMOTION_KARAOKE_COMP
     entry = _find_entry()
     if not entry or not (Path(REMOTION_PROJECT_DIR) / "package.json").is_file():
         raise vo_mod.KaraokeSkipped(
@@ -246,10 +296,10 @@ def render_karaoke_overlay(words: list[dict], duration_s: float,
     props_file.parent.mkdir(parents=True, exist_ok=True)
     with open(props_file, "w", encoding="utf-8") as f:
         json.dump({"words": words, "durationSec": duration_s,
-                   "fps": 30, "width": 720, "height": 1280}, f)
+                   "fps": fps, "width": width, "height": height}, f)
     try:
         result = subprocess.run(
-            ["npx", "remotion", "render", entry, REMOTION_KARAOKE_COMP,
+            ["npx", "remotion", "render", entry, comp,
              str(out_path), "--codec", "prores",
              "--pixel-format", "yuva444p10le",
              "--image-format", "png", "--prores-profile", "4444",
@@ -266,31 +316,45 @@ def render_karaoke_overlay(words: list[dict], duration_s: float,
 
 
 def burn_karaoke(video_path: str, overlay_path: str, vo_path: str,
-                 out_path: str | Path) -> Path:
+                 out_path: str | Path, shortest: bool = False) -> Path:
     """Tempel lapisan teks ke klip + mux audio VO (ffmpeg). Bila klip
     sudah punya audio, audio klip diturunkan (music bed) dan dicampur
-    dengan VO; bila klip bisu, VO jadi satu-satunya audio. Verifikasi
+    dengan VO; bila klip bisu, VO jadi satu-satunya audio. Lapisan
+    overlay di-scale ke ukuran video bila berbeda (karaoke long-form
+    di-render 1280x720 lalu di-upscale ke 1920x1080). Verifikasi
     audibilitas hasil akhir (> -60 dB) — gagal = KaraokeSkipped, klip
-    asli tetap dipakai."""
+    asli tetap dipakai. shortest=True: output dipotong di stream
+    terpendek (dipakai long-form supaya VO lebih panjang dari video
+    tidak membuat ekor diam)."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     probe = _probe(video_path)
+    overlay_probe = _probe(overlay_path)
+    v_w, v_h = probe.get("width"), probe.get("height")
+    o_w, o_h = overlay_probe.get("width"), overlay_probe.get("height")
+    if v_w and v_h and o_w and o_h and (o_w != v_w or o_h != v_h):
+        ov_filter = f"[1:v]scale={v_w}:{v_h}[ov];[0:v][ov]overlay=0:0:format=yuv420[v]"
+    else:
+        ov_filter = "[0:v][1:v]overlay=0:0:format=yuv420[v]"
     if probe.get("has_audio"):
-        fc = ("[0:v][1:v]overlay=0:0:format=yuv420[v];"
+        fc = (ov_filter + ";"
               "[0:a]volume=0.25[a0];[2:a]volume=1.0[a1];"
               "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]")
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(video_path),
                "-i", str(overlay_path), "-i", str(vo_path),
                "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-               "-movflags", "+faststart", "-c:a", "aac", str(out_path)]
+               "-movflags", "+faststart", "-c:a", "aac"]
     else:
-        fc = "[0:v][1:v]overlay=0:0:format=yuv420[v]"
+        fc = ov_filter
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(video_path),
                "-i", str(overlay_path), "-i", str(vo_path),
                "-filter_complex", fc, "-map", "[v]", "-map", "2:a",
                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-               "-movflags", "+faststart", "-c:a", "aac", str(out_path)]
+               "-movflags", "+faststart", "-c:a", "aac"]
+    if shortest:
+        cmd.append("-shortest")
+    cmd.append(str(out_path))
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     except FileNotFoundError:
@@ -347,3 +411,73 @@ def run_karaoke_for_short(project_id: int, video_path: str) -> dict:
         overlay.unlink(missing_ok=True)
     return {"applied": True, "path": str(final),
             "reason": f"karaoke diterapkan ({len(words)} kata, VO {vo_path})"}
+
+
+# ---------------------------------------------------------------- long-form
+def run_karaoke_for_longform(project_id: int, video_path: str) -> dict:
+    """Orkestrasi karaoke untuk satu EPISODE long-form (5 Des 2026).
+    Kembalikan {"applied": bool, "path": str|None, "reason": str}.
+    TIDAK PERNAH raise — semua kegagalan adalah skip dengan alasan
+    (episode publish dengan VO tanpa karaoke).
+
+    Berbeda dari Shorts:
+    - VO dicari scope "longform" (vo-longform-*.mp3 / memory lf_vo_file).
+    - Render komposisi KaraokeLongform, 1280x720 @ 15fps, lalu burn
+      meng-upscale overlay ke ukuran video.
+    - Bila video lebih panjang dari LONGFORM_KARAOKE_MAX_SECONDS,
+      karaoke DILEWATI duluan (render penuh akan melebihi anggaran
+      tick) — episode tetap publish dengan VO. Angka ini harus diukur
+      ulang di run nyata pertama; jangan menaikkan tanpa data.
+    - VO boleh lebih panjang dari video sampai
+      LONGFORM_VO_TOLERANCE_S; burn memakai -shortest supaya tidak ada
+      ekor diam (kata di luar durasi video terpotong).
+    """
+    from .longform import (LONGFORM_KARAOKE_FPS, LONGFORM_KARAOKE_HEIGHT,
+                           LONGFORM_KARAOKE_MAX_SECONDS,
+                           LONGFORM_KARAOKE_WIDTH, LONGFORM_VO_TOLERANCE_S)
+    vo_path = latest_vo_file(project_id, scope="longform")
+    if not vo_path:
+        return {"applied": False, "path": None,
+                "reason": "tidak ada file VO long-form — episode publish "
+                          "tanpa karaoke (VO belum dibuat/dipasang; lampirkan "
+                          "vo-longform-YYYY-MM-DD.mp3 ke chatroom project)"}
+    video_probe = _probe(video_path)
+    vo_probe = _probe(vo_path)
+    v_dur = video_probe.get("duration")
+    a_dur = vo_probe.get("duration")
+    if v_dur and v_dur > LONGFORM_KARAOKE_MAX_SECONDS:
+        return {"applied": False, "path": None,
+                "reason": f"episode {v_dur:.0f} dtk — karaoke long-form "
+                          f"dilewati (batas render {LONGFORM_KARAOKE_MAX_SECONDS:.0f} "
+                          f"dtk; episode publish dengan VO)"}
+    if v_dur and a_dur and a_dur > v_dur + LONGFORM_VO_TOLERANCE_S:
+        return {"applied": False, "path": None,
+                "reason": f"VO ({a_dur:.1f} dtk) lebih panjang dari episode "
+                          f"({v_dur:.1f} dtk) — karaoke dilewati supaya kata "
+                          f"tidak terpotong"}
+    uploads = Path(chat_uploads_dir())
+    uploads.mkdir(parents=True, exist_ok=True)
+    overlay = uploads / f"karaoke-lf-overlay-{uuid.uuid4().hex}.mov"
+    final = uploads / f"longform-karaoke-{uuid.uuid4().hex}.mp4"
+    try:
+        words = transcribe_words(vo_path)
+        render_karaoke_overlay(
+            words, v_dur or a_dur or 10.0, overlay,
+            comp=REMOTION_KARAOKE_LONGFORM_COMP,
+            width=LONGFORM_KARAOKE_WIDTH, height=LONGFORM_KARAOKE_HEIGHT,
+            fps=LONGFORM_KARAOKE_FPS)
+        burn_karaoke(video_path, overlay, vo_path, final, shortest=True)
+    except vo_mod.KaraokeSkipped as e:
+        overlay.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        return {"applied": False, "path": None, "reason": str(e)}
+    except Exception as e:
+        overlay.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        return {"applied": False, "path": None,
+                "reason": f"langkah karaoke long-form gagal: {e}"}
+    finally:
+        overlay.unlink(missing_ok=True)
+    return {"applied": True, "path": str(final),
+            "reason": f"karaoke long-form diterapkan ({len(words)} kata, "
+                      f"VO {vo_path})"}

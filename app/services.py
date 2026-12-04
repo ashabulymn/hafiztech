@@ -15,6 +15,8 @@ import httpx
 
 from .db import AGENT_CATALOG, LEADER_FORBIDDEN, connect, now_iso, row_to_dict, utcnow
 
+from . import longform as lf_mod
+
 MAX_REVISIONS = 3  # blueprint §15.27
 
 # Aturan standar Shorts (perintah owner 4 Des 2026): QC Shorts maks 1x
@@ -66,6 +68,8 @@ KIND_TO_AGENT = {
     "content": "Script Writer",
     "video": "Video Creator",
     "voice": "Voice Agent",
+    # 5 Des 2026 — long-form: rakitan episode (concat + mux VO + karaoke).
+    "assemble": "Video Creator",
     "qc": "QC Agent",
     "publish": "Publisher",
     "trend": "Trend Watcher",
@@ -461,12 +465,26 @@ def task_revise(conn, account_id: int, project_id: int, task: dict, reason: str 
 def run_schedule_now(conn, project: dict, sched: dict, account_id: int) -> dict:
     """Jalankan satu jadwal (dipakai endpoint /run dan leader tick).
     `conn` adalah koneksi terbuka milik pemanggil. Pipeline internal jalan
-    nyata (task, log, statistik). POSTING EKSTERNAL BELUM DIIMPLEMENTASIKAN:
-    fungsi ini TIDAK PERNAH mengunggah apa pun ke platform mana pun, jadi
-    `posted` SELALU False — berapa pun koneksi yang terhubung. Koneksi yang
-    efektif hanya dipakai untuk menjelaskan alasan di `note` (akun mana yang
-    terhubung, platform mana yang belum punya akun). Bila suatu hari upload
-    nyata dibangun, ubah fungsi ini DAN tesnya — jangan hanya membalik flag."""
+    nyata (task, log, statistik). POSTING EKSTERNAL BELUM DIIMPLEMENTASIKAN
+    untuk jadwal BUKAN long-form: fungsi ini TIDAK PERNAH mengunggah apa
+    pun ke platform mana pun, jadi `posted` SELALU False — berapa pun
+    koneksi yang terhubung. Koneksi yang efektif hanya dipakai untuk
+    menjelaskan alasan di `note` (akun mana yang terhubung, platform mana
+    yang belum punya akun). Bila suatu hari upload nyata dibangun, ubah
+    fungsi ini DAN tesnya — jangan hanya membalik flag.
+    PENGECUALIAN (5 Des 2026): jadwal long-form yang flag-nya aktif
+    (HAFIZTECH_LONGFORM_ENABLED=1) TIDAK menempuh jalur lama ini — ia
+    membuat rantai long-form (riset -> naskah -> QC -> VO -> video per
+    scene -> rakitan -> publish) yang akhirnya mengunggah ke YouTube
+    lewat eksekutor publish. Bila flag mati, jalur lama tetap dipakai
+    (posted=False)."""
+    if _is_longform_schedule(conn, project, sched, account_id):
+        if lf_mod.longform_enabled():
+            return _run_longform_schedule(conn, project, sched, account_id)
+        _leader_log(project["id"],
+                    f"Jadwal long-form '{sched['name']}' dijalankan dengan "
+                    f"jalur lama (HAFIZTECH_LONGFORM_ENABLED belum aktif) — "
+                    f"tidak ada upload; aktifkan flag sebelum run Selasa 8 Des 19:00 WIB.")
     target = (sched["task"] or "").lower()
     platforms = [p for p in ("tiktok", "youtube", "instagram", "facebook", "shopee")
                  if p in target]
@@ -644,10 +662,25 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
             + ("Untuk project Kids ini, baris Judul dan isi naskah berbahasa Inggris. "
                if _kids else "")
             + "Baris berikutnya adalah isi naskah.")
+        # Naskah long-form (5 Des 2026): BUKAN teks bebas — harus daftar
+        # scene JSON yang bisa dipecah jadi task video per scene. Baris
+        # 'Judul:' tetap di baris pertama (dipakai saat publish), lalu
+        # SATU blok ```json dengan {"scenes": [...]}.
+        _lf_scene_rule = ""
+        if kind == "script" and lf_mod.is_longform_task(task):
+            _lf_scene_rule = (
+                f"INI NASKAH LONG-FORM: sesudah baris 'Judul:', keluarkan SATU blok "
+                f"```json dengan {{\"scenes\": [...]}} — tiap scene {{\"n\": nomor, "
+                f"\"prompt\": prompt video untuk scene itu (deskripsi visual lengkap, "
+                f"bahasa Inggris), \"narration\": kalimat narasi yang dibacakan (bahasa "
+                f"Inggris), \"speaker\": nama karakter sesuai bible project, "
+                f"\"duration_s\": perkiraan durasi detik}}. MAKSIMAL "
+                f"{lf_mod.LONGFORM_MAX_SCENES} scene. Jangan menulis teks lain di luar "
+                f"baris Judul dan blok json.")
         system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
                   "Kerjakan tugas berikut dengan mengikuti semua aturan bible yang tercantum. "
                   "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang tidak kamu kerjakan. "
-                  + _title_rule)
+                  + _title_rule + _lf_scene_rule)
         draft, note = _call_chat_model(account_id, system, built["prompt"])
         if draft is None:
             if "belum ada model chat" in (note or ""):
@@ -664,6 +697,24 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 "INSERT INTO project_memory (project_id, content, kind, created_at) "
                 "VALUES (?, ?, 'agent_result', ?)",
                 (project_id, draft, now_iso()))
+        if kind == "script" and lf_mod.is_longform_task(task):
+            # Validasi naskah long-form: HARUS berisi daftar scene JSON
+            # yang bisa di-parse — bila tidak, task tetap pending supaya
+            # QC tidak memeriksa teks mentah yang tidak bisa dipecah
+            # jadi scene (task akan di-retry; Script Writer menulis ulang).
+            scenes = lf_mod.parse_scenes(draft)
+            if not scenes:
+                _finish("pending",
+                        "naskah long-form tidak berisi daftar scene JSON yang valid — "
+                        "menunggu naskah multi-scene (blok ```json dengan "
+                        "{scenes: [{n, prompt, narration, speaker?, duration_s?}]})",
+                        worked=False)
+                return {"executed": False, "reason": "naskah bukan JSON scene"}
+            if len(scenes) > lf_mod.LONGFORM_MAX_SCENES:
+                _leader_log(project_id,
+                            f"Naskah long-form {len(scenes)} scene — QC hanya memakai "
+                            f"{lf_mod.LONGFORM_MAX_SCENES} scene pertama (batas fase 1; "
+                            f"scene {lf_mod.LONGFORM_MAX_SCENES + 1}+ tidak diproduksi).")
         _finish("done", f"selesai — draft tersimpan di memory ({draft[:200]})")
         return {"executed": True, "reason": "done"}
 
@@ -679,6 +730,14 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         draft = draft_row["content"]
         result = qc_check(project_id, draft, revision=task.get("revision", 0))
         if result["passed"]:
+            if lf_mod.is_longform_task(task):
+                # QC long-form lolos -> wujudkan scene jadi task video +
+                # rakitan (scene datang dari draft yang lolos QC).
+                ok, reason = _materialize_longform_scenes(
+                    project_id, task, draft, account_id)
+                if not ok:
+                    _finish("pending", reason, worked=False)
+                    return {"executed": False, "reason": reason}
             _finish("done", "QC lolos — tidak ada pelanggaran")
             return {"executed": True, "reason": "qc passed"}
         max_rev = _qc_max_revisions(task)
@@ -726,6 +785,12 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                          (task["id"],))
         result2 = qc_check(project_id, fixed, revision=task.get("revision", 0) + 1)
         if result2["passed"]:
+            if lf_mod.is_longform_task(task):
+                ok, reason = _materialize_longform_scenes(
+                    project_id, task, fixed, account_id)
+                if not ok:
+                    _finish("pending", reason, worked=False)
+                    return {"executed": False, "reason": reason}
             _finish("done", "QC lolos setelah auto-fix")
             return {"executed": True, "reason": "qc passed after fix"}
         if _is_shorts_task(task) and task.get("revision", 0) + 1 >= SHORTS_QC_MAX_REVISIONS:
@@ -758,6 +823,102 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
 
         from . import vo as vo_mod
         from .media_store import attachment_path, chat_uploads_dir, store_bytes
+        if lf_mod.is_longform_task(task):
+            # --- VO long-form (5 Des 2026) ---
+            # Narasi per scene dari memory 'lf_scenes' (bukan draft teks
+            # bebas). Skrip + file VO memakai namespace long-form
+            # (lf_vo_script / lf_vo_file / vo-longform-YYYY-MM-DD.mp3)
+            # supaya tidak tertukar dengan Shorts di hari yang sama.
+            # Tanpa provider TTS: task tetap SELESAI dengan skrip VO
+            # tersimpan; rantai lanjut tanpa karaoke (pola Shorts).
+            run_date = lf_mod.longform_date(task) or utcnow().date().isoformat()
+            lf_scenes = _latest_lf_scenes(project_id, run_date)
+            if not lf_scenes:
+                _finish("pending", "tidak ada scene long-form untuk VO — menunggu QC lolos",
+                        worked=False)
+                return {"executed": False, "reason": "tidak ada scene long-form"}
+            lines = [{"speaker": s["speaker"], "text": s["narration"]}
+                     for s in lf_scenes.get("scenes") or []]
+            usable, missing = [], []
+            for i, line in enumerate(lines, start=1):
+                try:
+                    voice_id = vo_mod.voice_for_speaker(line["speaker"])
+                except ValueError as e:
+                    missing.append(f"scene {i} ({line['speaker']}): {e}")
+                    continue
+                usable.append({**line, "voice_id": voice_id,
+                               "speed": vo_mod.speed_for_speaker(line["speaker"])})
+            if missing:
+                _leader_log(project_id,
+                            f"Task '{task['title']}': baris VO yang tidak bisa disuarakan: "
+                            + "; ".join(missing))
+            if not usable:
+                _finish("done", "semua baris VO long-form tidak bisa disuarakan — lihat Log")
+                return {"executed": True, "reason": "tidak ada baris VO yang valid"}
+            uploads = Path(chat_uploads_dir())
+            uploads.mkdir(parents=True, exist_ok=True)
+            line_files: list[Path] = []
+            try:
+                for line in usable:
+                    tmp = uploads / f"vo-line-{uuid.uuid4().hex}.mp3"
+                    vo_mod.synthesize_vo_line(line["text"], line["voice_id"],
+                                              line["speed"], tmp)
+                    line_files.append(tmp)
+            except vo_mod.NoTTSProviderError:
+                for p in line_files:
+                    p.unlink(missing_ok=True)
+                md = lf_mod.build_lf_vo_script_md(usable, run_date, project["name"])
+                att = store_bytes(md.encode("utf-8"),
+                                  lf_mod.lf_vo_script_filename(run_date))
+                vo_script_path = attachment_path(att["stored_name"])
+                with connect() as conn:
+                    conn.execute(
+                        "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                        "VALUES (?, ?, 'lf_vo_script', ?)",
+                        (project_id, json.dumps({
+                            "date": run_date, "path": vo_script_path,
+                            "lines": [{"speaker": l["speaker"], "voice_id": l["voice_id"],
+                                       "speed": l["speed"], "text": l["text"]}
+                                      for l in usable],
+                            "missing": missing}), now_iso()))
+                note = (f"VO long-form belum bisa disintesis — tidak ada provider TTS di container; "
+                        f"skrip VO tersimpan ({att['original_name']}, {len(usable)} baris)")
+                _leader_log(project_id,
+                            f"Task '{task['title']}': {note}. "
+                            f"Audio bisa dibuat di luar lalu dipasang sebagai "
+                            f"{lf_mod.lf_vo_audio_filename(run_date)} di chatroom project.")
+                inbox_message(account_id, project_id, "info",
+                              f"[Leader — {project['name']}] VO Long-form {run_date} belum bisa "
+                              "disintesis — tidak ada provider TTS di container. "
+                              f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
+                              "buat audionya di luar lalu lampirkan "
+                              f"{lf_mod.lf_vo_audio_filename(run_date)} ke chatroom project ini.")
+                _finish("done", note + " — rantai lanjut tanpa karaoke")
+                return {"executed": True, "reason": "vo_tanpa_provider",
+                        "vo_script": vo_script_path}
+            final_path = uploads / f"vo-longform-{run_date}-{uuid.uuid4().hex}.mp3"
+            vo_mod.concatenate_mp3(line_files, final_path)
+            for p in line_files:
+                p.unlink(missing_ok=True)
+            ok, mean, detail = vo_mod.verify_audibility(final_path)
+            if not ok:
+                final_path.unlink(missing_ok=True)
+                _finish("failed", f"VO long-form hasil sintesis tidak lolos audibilitas ({detail})")
+                return {"executed": False,
+                        "reason": f"VO tidak lolos audibilitas: {detail}"}
+            duration = vo_mod.measure_duration(final_path)
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                    "VALUES (?, ?, 'lf_vo_file', ?)",
+                    (project_id, json.dumps({
+                        "date": run_date, "path": str(final_path),
+                        "duration": duration, "lines": len(usable),
+                        "mean_db": mean}), now_iso()))
+            _finish("done",
+                    f"VO long-form selesai — {len(usable)} baris, {duration}s, mean {mean} dB")
+            return {"executed": True, "reason": "vo_ready",
+                    "vo_file": str(final_path)}
         with connect() as conn:
             draft_row = conn.execute(
                 "SELECT * FROM project_memory WHERE project_id = ? AND kind = 'agent_result' "
@@ -860,6 +1021,105 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         # lewat jalur yang sama dengan chatroom — poller yang
         # menyelesaikan; tick TIDAK PERNAH blokir menunggu video selesai.
         job = _latest_video_job_for_task(task["id"])
+        if lf_mod.is_longform_scene_task(task):
+            # --- Video satu scene long-form (5 Des 2026) ---
+            # Prompt scene diambil dari memory 'lf_scenes' (bukan dari
+            # build_prompt). Job video dibuat 16:9 LANDSCAPE. Bila job
+            # selesai, klip diperiksa QC rakitan (durasi/stream/hitam/
+            # beku — lihat app/longform.check_clip); klip yang gagal
+            # keras DIBUANG dan job ditandai gagal supaya dibuat job baru
+            # (maks 3x, lalu needs_owner). Klip lolos dicatat di memory
+            # 'lf_scene_video' (bukan 'video_file' Shorts) dan TIDAK
+            # dibuatkan task publish — publish hanya dibuat task rakitan
+            # setelah SEMUA scene jadi.
+            run_date = lf_mod.longform_date(task) or utcnow().date().isoformat()
+            n = lf_mod.scene_number(task)
+            lf_scenes = _latest_lf_scenes(project_id, run_date)
+            scene = next((s for s in (lf_scenes or {}).get("scenes") or []
+                          if s["n"] == n), None)
+            if scene is None:
+                _finish("pending",
+                        f"scene {n} tidak ditemukan di memory lf_scenes — menunggu QC lolos",
+                        worked=False)
+                return {"executed": False, "reason": "scene tidak ditemukan"}
+            if job and job.get("status") in ("pending", "running"):
+                _park()
+                return {"executed": True, "reason": "video_masih_dibuat",
+                        "job_id": job["id"]}
+            if job and job.get("status") == "done":
+                path = _video_file_for_job(job)
+                if not path:
+                    _finish("failed", "video scene selesai tapi file-nya tidak ditemukan di disk — coba lagi")
+                    return {"executed": False, "reason": "video file hilang"}
+                qc = lf_mod.check_clip(path)
+                if qc["hard_fail"]:
+                    with connect() as conn:
+                        conn.execute(
+                            "UPDATE media_jobs SET status = 'failed', error = ?, updated_at = ? "
+                            "WHERE id = ?",
+                            (f"QC rakitan: {qc['reason']}", now_iso(), job["id"]))
+                    _leader_log(project_id,
+                                f"Scene {n} long-form {run_date} DIBUANG dari rakitan: "
+                                f"{qc['reason']} (klip {path}) — job baru akan dibuat.")
+                    job = {**job, "status": "failed",
+                           "error": f"QC rakitan: {qc['reason']}"}
+                else:
+                    for w in qc["warnings"]:
+                        _leader_log(project_id,
+                                    f"Scene {n} long-form {run_date}: peringatan QC rakitan: {w}.")
+                    with connect() as conn:
+                        conn.execute(
+                            "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                            "VALUES (?, ?, 'lf_scene_video', ?)",
+                            (project_id, json.dumps({
+                                "date": run_date, "scene": n, "task_id": task["id"],
+                                "job_id": job["id"], "path": path,
+                                "duration": qc["duration"]}), now_iso()))
+                    _finish("done", f"video scene {n} selesai — QC rakitan lolos ({path})")
+                    return {"executed": True, "reason": "video_ready", "video_file": path}
+            if job and job.get("status") == "failed":
+                failed_count = _failed_video_jobs_for_task(task["id"])
+                if failed_count >= MAX_REVISIONS:
+                    with connect() as conn:
+                        conn.execute("UPDATE tasks SET status = 'needs_owner', updated_at = ? "
+                                     "WHERE id = ?", (now_iso(), task["id"]))
+                        if agent:
+                            _set_status(conn, agent["id"], "idle", True)
+                    inbox_message(account_id, project_id, "urgent",
+                                  f"[Leader] Task '{task['title']}' gagal membuat video 3x "
+                                  f"(terakhir: {job.get('error') or 'tanpa keterangan'}) "
+                                  "— butuh tindakan owner.")
+                    _leader_log(project_id,
+                                f"Task '{task['title']}' gagal membuat video setelah 3x — needs_owner")
+                    return {"executed": False, "reason": "video gagal 3x"}
+                _leader_log(project_id,
+                            f"Task '{task['title']}': video job {job['id']} gagal "
+                            f"({job.get('error') or 'tanpa keterangan'}) — coba lagi "
+                            f"(percobaan {failed_count + 1}/3).")
+            # Belum ada job (atau job terakhir gagal dan masih ada percobaan)
+            # — buat job baru 16:9 dari prompt scene.
+            with connect() as conn:
+                room_id = _project_chatroom_id(conn, project_id)
+            if not room_id:
+                _finish("pending", "tidak ada chatroom project untuk video job", worked=False)
+                return {"executed": False, "reason": "tidak ada chatroom project"}
+            prompt = (scene["prompt"]
+                      + "\n\nFORMAT VIDEO: horizontal 16:9 landscape format — "
+                        "wide landscape orientation for a long-form YouTube video; "
+                        "frame the subject for a wide landscape frame.")
+            job, note = create_video_job(account_id, room_id, prompt,
+                                         task_id=task["id"], project_id=project_id,
+                                         aspect_ratio="16:9")
+            if job is None:
+                _finish("pending", f"video job tidak bisa dibuat: {note}", worked=False)
+                return {"executed": False, "reason": note or "model video tidak tersedia"}
+            with connect() as conn:
+                conn.execute("UPDATE tasks SET status = 'pending', result_url = ?, updated_at = ? "
+                             "WHERE id = ?", (f"video_job:{job['id']}", now_iso(), task["id"]))
+            _leader_log(project_id,
+                        f"Task '{task['title']}' ({agent_name}): video job {job['id']} dibuat "
+                        f"(scene {n}, 16:9) — menunggu model video (poller).")
+            return {"executed": True, "reason": "video_job_created", "job_id": job["id"]}
         if job and job.get("status") in ("pending", "running"):
             # Job sedang dibuat poller — jangan buat duplikat. Task tetap
             # pending; tick berikutnya mengecek lagi.
@@ -940,15 +1200,136 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                     "menunggu model video (poller).")
         return {"executed": True, "reason": "video_job_created", "job_id": job["id"]}
 
+    if kind == "assemble":
+        # --- Rakitan long-form (5 Des 2026) ---
+        # Gabung klip scene (ffmpeg concat, TANPA zoom-tail / TANPA
+        # gambar diam — hanya klip video asli) + mux VO + karaoke
+        # horizontal best-effort. Scene yang gagal total setelah 3x
+        # (task videonya needs_owner) DILEWATI dengan catatan jujur di
+        # Log — episode tetap dirakit tanpa scene itu, jangan mengarang
+        # pengganti. QC frame (gading/kaki/loop) TIDAK diperiksa di sini
+        # — tetap butuh mata manusia (lihat BUILD-REPORT).
+        from pathlib import Path
+
+        from . import karaoke as karaoke_mod
+        from .media_store import chat_uploads_dir
+        run_date = lf_mod.longform_date(task) or utcnow().date().isoformat()
+        lf_scenes = _latest_lf_scenes(project_id, run_date)
+        scenes = (lf_scenes or {}).get("scenes") or []
+        if not scenes:
+            _finish("pending", "tidak ada scene long-form untuk dirakit — menunggu QC lolos",
+                    worked=False)
+            return {"executed": False, "reason": "tidak ada scene long-form"}
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'lf_scene_video' "
+                "ORDER BY id DESC", (project_id,)).fetchall()
+            task_rows = conn.execute(
+                "SELECT title, status FROM tasks WHERE project_id = ? AND title LIKE ?",
+                (project_id, f"Video Long-form {run_date} Scene %")).fetchall()
+        by_scene: dict[int, str] = {}
+        for r in rows:
+            try:
+                data = json.loads(r["content"])
+            except Exception:
+                continue
+            if data.get("date") != run_date:
+                continue
+            path = data.get("path")
+            if path and os.path.isfile(path):
+                by_scene.setdefault(data.get("scene"), path)
+        status_by_scene: dict[int, str] = {}
+        for t in task_rows:
+            n = lf_mod.scene_number({"title": t["title"]})
+            if n is not None:
+                status_by_scene[n] = t["status"]
+        skipped = [s["n"] for s in scenes
+                   if s["n"] not in by_scene
+                   and status_by_scene.get(s["n"]) == "needs_owner"]
+        missing = [s["n"] for s in scenes
+                   if s["n"] not in by_scene and s["n"] not in skipped]
+        if missing:
+            # Masih ada scene yang belum jadi — tunggu (task tetap
+            # pending, tanpa spam inbox).
+            _park()
+            _leader_log_once(project_id,
+                             f"Rakitan long-form {run_date} menunggu scene "
+                             f"{', '.join(str(m) for m in missing)} selesai dibuat.",
+                             window_hours=24)
+            return {"executed": True, "reason": "menunggu scene"}
+        if skipped:
+            _leader_log(project_id,
+                        f"Rakitan long-form {run_date}: scene "
+                        f"{', '.join(str(s) for s in skipped)} DILEWATI (gagal total "
+                        f"setelah 3x percobaan) — episode dirakit tanpa scene itu.")
+        clip_paths = [by_scene[s["n"]] for s in scenes if s["n"] in by_scene]
+        if not clip_paths:
+            _finish("failed", "semua scene long-form gagal — tidak ada klip untuk dirakit")
+            return {"executed": False, "reason": "semua scene gagal"}
+        vo_path = karaoke_mod.latest_vo_file(project_id, scope="longform")
+        uploads = Path(chat_uploads_dir())
+        uploads.mkdir(parents=True, exist_ok=True)
+        out_path = uploads / f"longform-{run_date}-{uuid.uuid4().hex}.mp4"
+        try:
+            result = lf_mod.assemble_episode(clip_paths, vo_path, out_path)
+        except Exception as e:
+            _finish("failed", f"rakitan long-form gagal: {e}")
+            return {"executed": False, "reason": f"rakitan gagal: {e}"}
+        final_path = result["path"]
+        # Karaoke horizontal (best-effort — gagal/skip = episode tetap
+        # publish dengan VO; TIDAK PERNAH memblokir).
+        karaoke_note = ""
+        try:
+            kr = karaoke_mod.run_karaoke_for_longform(project_id, final_path)
+            if kr["applied"]:
+                final_path = kr["path"]
+                karaoke_note = f"; karaoke diterapkan ({kr['reason']})"
+            else:
+                karaoke_note = f"; karaoke dilewati: {kr['reason']}"
+        except Exception as e:
+            karaoke_note = f"; karaoke gagal: {e}"
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                "VALUES (?, ?, 'lf_video_file', ?)",
+                (project_id, json.dumps({
+                    "date": run_date, "path": final_path,
+                    "duration": result["duration"],
+                    "scenes": len(clip_paths),
+                    "skipped_scenes": skipped,
+                    "vo": bool(vo_path)}), now_iso()))
+        pub = _create_longform_publish_task(project_id, run_date)
+        notes = "; ".join(result["notes"])
+        _finish("done",
+                f"episode long-form {run_date} dirakit — {len(clip_paths)} scene, "
+                f"{result['duration']:.0f} dtk ({final_path})"
+                + (f" — {notes}" if notes else "") + karaoke_note
+                + (f"; task publish '{pub['title']}' dibuat" if pub else ""))
+        return {"executed": True, "reason": "episode_ready", "video_file": final_path}
+
     if kind == "publish":
         # Jalur Shorts otomatis (4 Des 2026): upload video yang sudah jadi
         # ke YouTube. Task publish yang dibuat otomatis oleh video task
         # (judul diawali "Publish Short ") HANYA memakai jalur ini — tidak
         # pernah menyelesaikan diri tanpa upload.
         is_shorts = (task.get("title") or "").startswith(SHORTS_PUBLISH_TASK_PREFIX)
-        ready = _latest_ready_video(project_id)
+        is_longform = (task.get("title") or "").startswith(
+            lf_mod.LONGFORM_PUBLISH_TASK_PREFIX)
+        if is_longform:
+            # Jalur long-form otomatis (5 Des 2026): upload EPISODE yang
+            # sudah dirakit (memory 'lf_video_file' tanggal itu) sebagai
+            # video panjang (watch URL, bukan Shorts). Karaoke SUDAH
+            # diterapkan (atau dilewati) di rakitan — jangan ulangi di
+            # sini. Task publish long-form HANYA memakai jalur ini.
+            run_date = lf_mod.longform_date(task)
+            ready = _latest_lf_video(project_id, run_date)
+            publish_kwargs = {"is_short": False, "apply_karaoke": False}
+        else:
+            ready = _latest_ready_video(project_id)
+            publish_kwargs = {}
         if ready:
-            res = _publish_ready_video(task, project, account_id, ready)
+            res = _publish_ready_video(task, project, account_id, ready,
+                                       **publish_kwargs)
             if res.get("ok"):
                 _finish("done",
                         f"ter-posting ke YouTube: {res['url']} (video {res['video_id']})")
@@ -989,6 +1370,14 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                              f"Task '{task['title']}' menunggu video Short selesai dibuat.",
                              window_hours=24)
             return {"executed": True, "reason": "menunggu video"}
+        if is_longform:
+            # Belum ada episode — tunggu rakitan selesai (task tetap
+            # pending, tanpa spam inbox).
+            _park()
+            _leader_log_once(project_id,
+                             f"Task '{task['title']}' menunggu episode long-form selesai dirakit.",
+                             window_hours=24)
+            return {"executed": True, "reason": "menunggu episode"}
         # Publish task manual / non-Shorts: perilaku lama (jalankan jadwal
         # due / laporkan koneksi secara jujur).
         with connect() as conn:
@@ -1286,8 +1675,22 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                 counts["schedules_skipped"] += 1
                 continue
             with connect() as conn:
-                run_schedule_now(conn, project, s, account_id)
+                result = run_schedule_now(conn, project, s, account_id)
             counts["schedules_run"] += 1
+            # Jalur long-form otomatis (5 Des 2026): run_schedule_now
+            # membuat rantai long-form dan mengembalikannya di
+            # result["chain"] (bila flag aktif) — catat di hitungan tick
+            # supaya Log + statistik jujur.
+            lf_created = (result or {}).get("chain") or []
+            if lf_created:
+                counts["tasks_created"] += len(lf_created)
+                counts["tasks_assigned"] += sum(
+                    1 for t in lf_created if t.get("agent_id"))
+                _leader_log(project_id,
+                            f"Jadwal long-form '{s['name']}' due — rantai long-form "
+                            f"{local_date} dibuat ({len(lf_created)} task awal: riset, "
+                            "naskah, QC, VO; video per scene + rakitan + publish "
+                            "dibuat eksekutor berikutnya).")
             # Jalur Shorts otomatis (4 Des 2026): jadwal Shorts yang due
             # membuat RANTAI LENGKAP hari ini (riset -> naskah -> QC ->
             # video) — dieksekusi berurutan di content check (d) pada
@@ -2116,10 +2519,14 @@ def _poll_one_media_job(job: dict, counts: dict):
         _media_job_fail(job, "pembuatan video melewati batas waktu 30 menit", counts)
         return
     if job["status"] == "pending":
-        # Shorts HARUS vertikal 9:16 (perintah owner 4 Des 2026). Job
-        # project (project_id terisi) = jalur Shorts; job chatroom ad-hoc
-        # (project_id NULL) tetap landscape 16:9.
-        aspect = "9:16" if job.get("project_id") is not None else "16:9"
+        # Arah video: job yang menyertakan aspect_ratio memakainya
+        # (Shorts "9:16", scene long-form "16:9"). Job lama tanpa kolom
+        # ini memakai heuristik lama: Shorts HARUS vertikal 9:16
+        # (perintah owner 4 Des 2026) — job project (project_id terisi)
+        # = jalur Shorts; job chatroom ad-hoc (project_id NULL) tetap
+        # landscape 16:9.
+        aspect = job.get("aspect_ratio") or (
+            "9:16" if job.get("project_id") is not None else "16:9")
         try:
             resp = httpx.post(base_url + "/videos",
                               headers={"Authorization": f"Bearer {prov['api_key']}",
@@ -2214,12 +2621,15 @@ YOUTUBE_UPLOAD_CHUNK = 8 * 1024 * 1024
 
 
 def create_video_job(account_id: int, chatroom_id: int, prompt: str,
-                     task_id: int | None = None, project_id: int | None = None):
+                     task_id: int | None = None, project_id: int | None = None,
+                     aspect_ratio: str | None = None):
     """Buat media_jobs video (ASYNC — poller latar yang mengerjakannya).
     Jalur yang SAMA dengan chatroom (tambahan 6): submit POST /videos,
     poll, unduh mp4, simpan sebagai attachment. Kembalikan (job, note):
     job None bila tidak bisa dibuat (job TIDAK dibuat bila tidak ada
-    model video / provider tidak didukung / tidak ada API key)."""
+    model video / provider tidak didukung / tidak ada API key).
+    aspect_ratio: "9:16" (Shorts) / "16:9" (long-form) — bila None,
+    poller memakai heuristik lama (project job -> 9:16, ad-hoc -> 16:9)."""
     picked = router_pick(account_id, "video")
     model = picked.get("model")
     if not model:
@@ -2236,10 +2646,10 @@ def create_video_job(account_id: int, chatroom_id: int, prompt: str,
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO media_jobs (chatroom_id, account_id, kind, prompt, status, "
-            "provider_id, model, project_id, task_id, created_at, updated_at) "
-            "VALUES (?, ?, 'video', ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            "provider_id, model, project_id, task_id, aspect_ratio, created_at, updated_at) "
+            "VALUES (?, ?, 'video', ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
             (chatroom_id, account_id, prompt, model["provider_id"], model["model"],
-             project_id, task_id, now_iso(), now_iso()))
+             project_id, task_id, aspect_ratio, now_iso(), now_iso()))
         job = {"id": cur.lastrowid}
     return job, None
 
@@ -2307,7 +2717,8 @@ def _latest_ready_video(project_id: int):
 
 
 def youtube_upload_video(row: dict, video_path: str, title: str, description: str = "",
-                         privacy: str = "unlisted", made_for_kids: bool = False) -> dict:
+                         privacy: str = "unlisted", made_for_kids: bool = False,
+                         is_short: bool = True) -> dict:
     """Upload satu file video ke YouTube lewat koneksi OAuth `row`
     (videos.insert resumable, pola uploader Domang yang terbukti jalan —
     tanpa google-api-python-client, httpx saja). Mengembalikan
@@ -2315,7 +2726,8 @@ def youtube_upload_video(row: dict, video_path: str, title: str, description: st
     gagal di langkah mana pun. TIDAK PERNAH mengembalikan video id
     karangan. Batasan: bila gagal sesudah YouTube menerima video
     (mis. koneksi putus di chunk terakhir), percobaan ulang bisa membuat
-    video duplikat di YouTube — tidak ada dedup sisi server di sini."""
+    video duplikat di YouTube — tidak ada dedup sisi server di sini.
+    is_short=True -> URL Shorts; False -> URL watch biasa (long-form)."""
     if not os.path.isfile(video_path):
         raise ValueError(f"File video tidak ditemukan: {video_path}")
     title = (title or "").strip()[:100]
@@ -2386,8 +2798,9 @@ def youtube_upload_video(row: dict, video_path: str, title: str, description: st
             start = end + 1
     if not video_id:
         raise ValueError("Upload selesai tapi YouTube tidak mengembalikan video id.")
-    return {"video_id": video_id,
-            "url": f"https://www.youtube.com/shorts/{video_id}"}
+    url = (f"https://www.youtube.com/shorts/{video_id}" if is_short
+           else f"https://www.youtube.com/watch?v={video_id}")
+    return {"video_id": video_id, "url": url}
 
 
 def _is_shorts_schedule(conn, project: dict, sched: dict, account_id: int) -> bool:
@@ -2395,8 +2808,11 @@ def _is_shorts_schedule(conn, project: dict, sched: dict, account_id: int) -> bo
     menyebut 'short' DAN (menyebut 'youtube' ATAU project punya koneksi
     YouTube yang efektif). Heuristik eksplisit — jadwal Shorts yang
     dibuat otomatis (bootstrap) maupun yang dibuat owner manual
-    ('Daily Short', 'Shorts ...') sama-sama dikenali."""
+    ('Daily Short', 'Shorts ...') sama-sama dikenali. Jadwal long-form
+    TIDAK PERNAH dikenali sebagai Shorts (guard 5 Des 2026)."""
     text = ((sched.get("name") or "") + " " + (sched.get("task") or "")).lower()
+    if "long-form" in text or "longform" in text:
+        return False
     if "short" not in text:
         return False
     if "youtube" in text:
@@ -2479,6 +2895,219 @@ def _create_shorts_publish_task(project_id: int):
         return {"id": cur.lastrowid, "title": title}
 
 
+# ---------------------------------------------------------------- jalur long-form otomatis (5 Des 2026)
+# Rantai: jadwal long-form due -> riset -> naskah multi-scene (JSON) ->
+# QC teks -> VO per scene (best-effort, tanpa provider TTS task VO
+# selesai dengan skrip VO tersimpan dan rantai lanjut) -> video per
+# scene 16:9 -> RAKITAN (concat ffmpeg + mux VO) -> publish (karaoke
+# horizontal best-effort di dalam rakitan, gate, lalu upload watch URL).
+# Batas jujur: maks LONGFORM_MAX_SCENES scene per episode (lihat
+# app/longform.py); QC frame (gading/kaki/loop) TETAP BUTUH mata manusia;
+# thumbnail di luar fase 1; sintesis VO di container belum ada.
+LONGFORM_CHAIN_KINDS = (
+    ("research", "Riset Long-form "),
+    ("script", "Naskah Long-form "),
+    ("qc", "QC Long-form "),
+    ("voice", "VO Long-form "),
+)
+
+
+def _is_longform_schedule(conn, project: dict, sched: dict, account_id: int) -> bool:
+    """True bila jadwal ini adalah jadwal long-form YouTube: nama/tugas
+    menyebut 'long-form'/'longform' (bukan 'short') DAN (menyebut
+    'youtube' ATAU project punya koneksi YouTube yang efektif).
+    Heuristik cerminan _is_shorts_schedule — jadwal long-form yang
+    dibuat otomatis (bootstrap 'Long-form Domang's World') maupun yang
+    dibuat owner manual sama-sama dikenali."""
+    text = ((sched.get("name") or "") + " " + (sched.get("task") or "")).lower()
+    if "long-form" not in text and "longform" not in text:
+        return False
+    if "short" in text:
+        return False
+    if "youtube" in text:
+        return True
+    effective = project_connections_for(conn, project["id"], account_id,
+                                        platform="youtube")
+    return any(c.get("status") == "connected" for c in effective)
+
+
+def _create_longform_chain(conn, project: dict, sched: dict, account_id: int,
+                           run_date: str):
+    """Buat rantai long-form untuk satu jalan jadwal (idempotent per
+    tanggal: satu rantai per hari per project — bila rantai hari ini
+    sudah ada, kembalikan []). Task video per scene + rakitan + publish
+    dibuat BELAKANGAN oleh eksekutor QC / video / rakitan (scene datang
+    dari draft yang lolos QC, bukan dari jadwal). `conn` koneksi terbuka
+    milik pemanggil."""
+    existing = conn.execute(
+        "SELECT id FROM tasks WHERE project_id = ? AND title LIKE ?",
+        (project["id"], f"%Long-form {run_date}%")).fetchone()
+    if existing:
+        return []
+    created = []
+    for kind, prefix in LONGFORM_CHAIN_KINDS:
+        title = f"{prefix}{run_date} — {sched['name']}"
+        agent = assign_agent_for_kind(conn, project["id"], kind)
+        if agent is None and kind == "voice":
+            # Voice Agent belum ada di project ini — buat dari katalog
+            # (pola yang sama dengan rantai Shorts).
+            from .db import AGENT_CATALOG
+            if "Voice Agent" in AGENT_CATALOG:
+                cur = conn.execute(
+                    "INSERT INTO agents (project_id, name, role, jobdesk, status, created_at) "
+                    "VALUES (?, 'Voice Agent', 'agent', ?, 'idle', ?)",
+                    (project["id"], AGENT_CATALOG["Voice Agent"], now_iso()))
+                agent = {"id": cur.lastrowid, "name": "Voice Agent"}
+        cur = conn.execute(
+            "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (project["id"], title, kind, agent["id"] if agent else None, now_iso(), now_iso()))
+        created.append({"id": cur.lastrowid, "title": title, "kind": kind,
+                        "agent_id": agent["id"] if agent else None})
+    return created
+
+
+def _create_longform_publish_task(project_id: int, run_date: str):
+    """Buat task publish untuk episode long-form yang sudah dirakit
+    (idempotent per tanggal — satu episode per hari per project untuk
+    rantai otomatis; publish manual tetap bisa lewat task publish biasa)."""
+    title = f"{lf_mod.LONGFORM_PUBLISH_TASK_PREFIX}{run_date} ke YouTube"
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id FROM tasks WHERE project_id = ? AND title = ?",
+            (project_id, title)).fetchone()
+        if existing:
+            return None
+        agent = assign_agent_for_kind(conn, project_id, "publish")
+        cur = conn.execute(
+            "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+            "VALUES (?, ?, 'publish', ?, ?, ?)",
+            (project_id, title, agent["id"] if agent else None, now_iso(), now_iso()))
+        return {"id": cur.lastrowid, "title": title}
+
+
+def _run_longform_schedule(conn, project: dict, sched: dict, account_id: int) -> dict:
+    """Jalankan jadwal long-form: buat rantai (idempotent per tanggal)
+    dan tandai jadwal selesai. Upload terjadi BELAKANGAN lewat eksekutor
+    publish rantai — fungsi ini TIDAK PERNAH mengunggah langsung.
+    Mengembalikan dict yang sama bentuknya dengan run_schedule_now
+    (status + chain + note) supaya tick bisa mencatatnya."""
+    tz = ZoneInfo(project.get("timezone") or "UTC")
+    run_date = datetime.now(tz).date().isoformat()
+    created = _create_longform_chain(conn, project, sched, account_id, run_date)
+    conn.execute(
+        "UPDATE schedules SET last_run_at = ?, last_status = ?, retry_count = 0 WHERE id = ?",
+        (now_iso(), "completed", sched["id"]))
+    conn.execute(
+        "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+        (project["id"], now_iso(), "info",
+         f"Jadwal long-form '{sched['name']}' dijalankan: rantai long-form "
+         f"{run_date} dibuat ({len(created)} task awal: riset, naskah, QC, VO; "
+         f"video per scene + rakitan + publish dibuat eksekutor berikutnya)."))
+    return {"schedule_id": sched["id"], "status": "completed", "posted": False,
+            "chain": created,
+            "note": (f"Rantai long-form {run_date} dibuat ({len(created)} task awal); "
+                     "upload terjadi lewat eksekutor publish setelah rakitan selesai.")}
+
+
+def _latest_lf_scenes(project_id: int, run_date: str | None = None):
+    """Scene JSON long-form terbaru (memory kind 'lf_scenes')."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'lf_scenes' "
+            "ORDER BY id DESC LIMIT 5", (project_id,)).fetchall()
+    for r in rows:
+        try:
+            data = json.loads(r["content"])
+        except Exception:
+            continue
+        if run_date and data.get("date") != run_date:
+            continue
+        return data
+    return None
+
+
+def _materialize_longform_scenes(project_id: int, task: dict, draft: str,
+                                 account_id: int) -> tuple[bool, str]:
+    """Setelah QC long-form lolos: simpan scene JSON (memory 'lf_scenes')
+    dan buat task video per scene + task rakitan. Idempotent per tanggal
+    — bila task scene hari itu sudah ada, tidak dibuat dua kali.
+    Kembalikan (ok, reason). ok=False -> eksekutor QC mem-parkir task
+    (menunggu naskah yang bisa dipecah jadi scene)."""
+    run_date = lf_mod.longform_date(task) or utcnow().date().isoformat()
+    scenes = lf_mod.parse_scenes(draft)
+    if not scenes:
+        return False, ("naskah long-form tidak berisi daftar scene JSON yang valid — "
+                       "menunggu naskah multi-scene")
+    if len(scenes) > lf_mod.LONGFORM_MAX_SCENES:
+        scenes = scenes[:lf_mod.LONGFORM_MAX_SCENES]
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id FROM tasks WHERE project_id = ? AND title LIKE ?",
+            (project_id, f"Video Long-form {run_date} Scene %")).fetchone()
+        if existing:
+            return True, f"{len(scenes)} scene (task scene sudah ada)"
+        conn.execute(
+            "INSERT INTO project_memory (project_id, content, kind, created_at) "
+            "VALUES (?, ?, 'lf_scenes', ?)",
+            (project_id, json.dumps({"date": run_date, "scenes": scenes}), now_iso()))
+        for s in scenes:
+            title = f"Video Long-form {run_date} Scene {s['n']:02d}"
+            agent = assign_agent_for_kind(conn, project_id, "video")
+            conn.execute(
+                "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+                "VALUES (?, ?, 'video', ?, ?, ?)",
+                (project_id, title, agent["id"] if agent else None, now_iso(), now_iso()))
+        agent = assign_agent_for_kind(conn, project_id, "assemble")
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+            "VALUES (?, ?, 'assemble', ?, ?, ?)",
+            (project_id, f"Rakitan Long-form {run_date}",
+             agent["id"] if agent else None, now_iso(), now_iso()))
+    _leader_log(project_id,
+                f"QC long-form {run_date} lolos — {len(scenes)} scene dibuat "
+                f"({len(scenes)} task video 16:9 + 1 task rakitan).")
+    return True, f"{len(scenes)} scene"
+
+
+def _latest_lf_video(project_id: int, run_date: str | None = None):
+    """Episode long-form yang sudah dirakit (memory kind 'lf_video_file'
+    yang file-nya masih ada di disk; bila run_date diberikan, hanya
+    episode tanggal itu). Kembalikan dict JSON-nya atau None."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'lf_video_file' "
+            "ORDER BY id DESC LIMIT 5", (project_id,)).fetchall()
+    for r in rows:
+        try:
+            data = json.loads(r["content"])
+        except Exception:
+            continue
+        if run_date and data.get("date") != run_date:
+            continue
+        path = data.get("path")
+        if path and os.path.isfile(path):
+            return data
+    return None
+
+
+def _latest_lf_script(project_id: int, run_date: str | None = None):
+    """Skrip VO long-form terbaru (memory kind 'lf_vo_script')."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'lf_vo_script' "
+            "ORDER BY id DESC LIMIT 5", (project_id,)).fetchall()
+    for r in rows:
+        try:
+            data = json.loads(r["content"])
+        except Exception:
+            continue
+        if run_date and data.get("date") != run_date:
+            continue
+        return data
+    return None
+
+
 # ---------------------------------------------------------------- judul/deskripsi publish
 # (perintah owner 4 Des 2026, 13:14 + 13:16 WIB — cacat judul S1E1:
 # video terposting berjudul "Berikut revisi QC (Revision 1) — riset yang
@@ -2547,8 +3176,12 @@ def _is_kids_niche(project: dict) -> bool:
 
 def _clean_task_title(task: dict) -> str:
     """Judul task dibersihkan dari prefix + tanggal + 'ke YouTube' —
-    fallback terakhir bila tidak ada draft yang bisa dipakai."""
+    fallback terakhir bila tidak ada draft yang bisa dipakai. Prefix
+    publish long-form juga dibersihkan (5 Des 2026) — bila tidak, judul
+    fallback long-form jadi 'Publish Long-form' yang lolos gate padahal
+    tidak bermakna (gate harus gagal 'judul kosong' seperti Shorts)."""
     title = (task.get("title") or "").replace(SHORTS_PUBLISH_TASK_PREFIX, "").strip()
+    title = title.replace(lf_mod.LONGFORM_PUBLISH_TASK_PREFIX, "").strip()
     for prefix in ("Video Shorts", "Riset Shorts", "Naskah Shorts", "QC Shorts"):
         if title.lower().startswith(prefix.lower()):
             title = title[len(prefix):].strip(" —-")
@@ -2637,14 +3270,18 @@ def check_publish_gate(title: str, description: str, is_kids: bool) -> tuple[boo
     return (not reasons), reasons
 
 
-def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict) -> dict:
+def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict,
+                         is_short: bool = True, apply_karaoke: bool = True) -> dict:
     """Upload video siap ke YouTube. Sukses -> {"ok": True, "video_id",
     "url", "title"} (hasil dicatat: memory 'publish_result', statistik
     posts +1, Log, inbox berisi link). Gagal -> {"ok": False, "reason"}.
     Gate publish gagal -> {"ok": False, "gate_failed": True, "reason"}
     (judul/deskripsi tidak layak publik — upload TIDAK dilakukan).
     Tidak ada koneksi OAuth -> {"ok": False, "waiting": True} (task
-    tetap pending — owner perlu Reauth/hubungkan dulu)."""
+    tetap pending — owner perlu Reauth/hubungkan dulu).
+    is_short=True -> URL Shorts; False -> URL watch biasa (long-form).
+    apply_karaoke=False -> karaoke TIDAK diterapkan di sini (long-form:
+    karaoke sudah diterapkan/dilewati di rakitan — jangan ulangi)."""
     project_id = task["project_id"]
     video_path = ready.get("path")
     if not video_path or not os.path.isfile(video_path):
@@ -2670,23 +3307,28 @@ def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict
         return {"ok": False, "gate_failed": True,
                 "reason": "judul/deskripsi tidak layak publik: " + "; ".join(reasons)}
     title = title[:100]
+    label = "Short" if is_short else "Long-form"
     # Langkah karaoke (4 Des 2026): bila file VO sudah ada (hasil
     # sintesis pipeline ATAU vo-YYYY-MM-DD.mp3 yang dipasang owner di
     # chatroom), terapkan karaoke ke klip SEBELUM upload. Best-effort:
     # bila VO tidak ada / karaoke dilewati, Short tetap publish dengan
     # klip asli — JANGAN PERNAH memblokir publish karena karaoke.
-    from .karaoke import run_karaoke_for_short
-    kara = run_karaoke_for_short(project_id, video_path)
-    if kara.get("applied"):
-        video_path = kara["path"]
-        _leader_log(project_id,
-                    f"Karaoke diterapkan ke Short sebelum publish: {kara['reason']}")
-    else:
-        _leader_log(project_id,
-                    f"Short publish tanpa karaoke: {kara.get('reason')}")
+    # Long-form (5 Des 2026): karaoke sudah diterapkan/dilewati di
+    # rakitan (apply_karaoke=False) — langkah ini dilewati.
+    if apply_karaoke:
+        from .karaoke import run_karaoke_for_short
+        kara = run_karaoke_for_short(project_id, video_path)
+        if kara.get("applied"):
+            video_path = kara["path"]
+            _leader_log(project_id,
+                        f"Karaoke diterapkan ke Short sebelum publish: {kara['reason']}")
+        else:
+            _leader_log(project_id,
+                        f"Short publish tanpa karaoke: {kara.get('reason')}")
     try:
         result = youtube_upload_video(row, video_path, title, description,
-                                      privacy="unlisted", made_for_kids=made_for_kids)
+                                      privacy="unlisted", made_for_kids=made_for_kids,
+                                      is_short=is_short)
     except Exception as e:
         return {"ok": False, "reason": str(e)[:200]}
     video_id, url = result["video_id"], result["url"]
@@ -2705,8 +3347,8 @@ def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict
             "DO UPDATE SET posts = posts + 1",
             (project_id, today))
     _leader_log(project_id,
-                f"Short ter-posting ke YouTube: '{title}' — {url} (video {video_id}, unlisted).")
+                f"{label} ter-posting ke YouTube: '{title}' — {url} (video {video_id}, unlisted).")
     inbox_message(account_id, project_id, "info",
-                  f"[Leader — {project['name']}] Short ter-posting: {title} — {url}",
+                  f"[Leader — {project['name']}] {label} ter-posting: {title} — {url}",
                   link_url=url)
     return {"ok": True, "video_id": video_id, "url": url, "title": title}

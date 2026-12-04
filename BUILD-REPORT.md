@@ -1610,3 +1610,145 @@ Perintah render di `app/karaoke.py` kini:
   pertama di host ARM64 kecil: 29 dtk untuk 1 still (termasuk bundling);
   render penuh ProRes 10 dtk (300 frame) diperkirakan beberapa menit —
   masih dalam timeout karaoke.py (900 dtk) dan check (300 dtk).
+
+## Otomatisasi Long-form Penuh — 5 Desember 2026
+
+Perintah owner 5 Des 2026 01:50 WIB: "lanjut sampai bisa benar2
+otomatis untuk garap dan upload video, bukan lagi hanya shorts".
+
+### Yang dibangun
+
+Rantai long-form dari jadwal (generik per project; pilot project 1
+Domang's World; Murottal mewarisi rantai yang sama tapi automation-nya
+OFF jadi tidak jalan):
+
+```
+jadwal long-form due → riset → naskah multi-scene (JSON) → QC teks →
+VO per scene → video per scene (16:9) → RAKITAN (ffmpeg concat + mux VO)
+→ karaoke horizontal (best-effort) → GATE publish (yang sama) →
+upload YouTube (watch URL, unlisted, Made for Kids bila niche Kids)
+```
+
+- **`app/longform.py` (baru):** `parse_scenes()` (blok ```json atau JSON
+  mentah; scene `{n, prompt, narration, speaker?, duration_s?}`),
+  `LONGFORM_MAX_SCENES = 12`, `probe_clip` / `check_clip` (QC rakitan:
+  durasi ≥ 1 dtk, stream video, blackdetect + freezedetect — frame hitam/
+  beku > 50% = hard fail, klip DIBUANG), `concat_clips` (concat demuxer +
+  re-encode 1920x1080@30 yuv420p, TANPA crossfade/zoom/gambar diam),
+  `mux_vo` (audio klip 0.25 + VO 1.0, atau VO saja bila klip bisu,
+  `-shortest`), `assemble_episode` (concat → mux → verifikasi akhir;
+  gagal bila VO dipasang tapi hasil akhir tidak lolos audibilitas
+  > -60 dB).
+- **`app/db.py`:** migrasi `media_jobs.aspect_ratio` (PRAGMA-guarded;
+  NULL = heuristik lama).
+- **`app/services.py`:** `create_video_job(..., aspect_ratio)`; poller
+  memakai aspect tersimpan (Shorts "9:16" eksplisit, scene long-form
+  "16:9" eksplisit, job lama tetap heuristik); `youtube_upload_video(...,
+  is_short)` (Shorts → `/shorts/{id}`, long-form → `/watch?v={id}`);
+  `_is_longform_schedule` + `_create_longform_chain` (riset/naskah/QC/VO,
+  idempotent per tanggal) + `_run_longform_schedule` (run_schedule_now
+  long-form lama diganti: flag aktif → rantai baru; flag mati → jalur
+  lama posted=False); `_is_shorts_schedule` tidak lagi mengenali jadwal
+  long-form; tick membaca `result["chain"]` untuk hitungan; eksekutor
+  naskah (validasi JSON scene + instruksi scene di prompt),
+  QC (materialize scene → task video per scene + rakitan, di dua jalur
+  lolos), VO (namespace long-form: `lf_scenes` → `lf_vo_script` /
+  `lf_vo_file` / `vo-longform-YYYY-MM-DD.mp3`), video scene (prompt dari
+  `lf_scenes`, job 16:9, QC klip → gagal keras = job gagal → retry 3x),
+  rakitan kind baru `"assemble"` (Video Creator; scene needs_owner
+  DILEWATI dengan catatan Log, episode tetap dirakit; karaoke horizontal
+  best-effort di dalam rakitan; lalu task publish dibuat), publish
+  (task `Publish Long-form …` memakai `lf_video_file` tanggal itu,
+  `_publish_ready_video(..., is_short=False, apply_karaoke=False)` —
+  karaoke TIDAK diulang di publish); `_clean_task_title` juga
+  membersihkan prefix `Publish Long-form ` (tanpa ini fallback judul
+  jadi "Publish Long-form" yang lolos gate — ditemukan lewat tes).
+- **`app/karaoke.py`:** `latest_vo_file(..., scope)` ("longform" hanya
+  melihat `lf_vo_file` / `vo-longform-*`; "short" tidak pernah melihat
+  `vo-longform-*`); `render_karaoke_overlay(..., comp, width, height,
+  fps)`; `burn_karaoke(..., shortest)` + scale overlay ke ukuran video;
+  `run_karaoke_for_longform()` (komposisi KaraokeLongform 1280x720 @
+  15fps; skip bila episode > 30 dtk atau VO lebih panjang dari episode
+  +10 dtk); `check_remotion_render()` kini juga merender 1 still
+  KaraokeLongform.
+- **`remotion-domang/src/KaraokeShort.tsx` + `Root.tsx`:** tipografi
+  diskala dari `props.width` (48px @ 720 lebar, maks 72px); komposisi
+  baru `KaraokeLongform` (1280x720 @ 15fps, memakai komponen yang sama,
+  `calculateMetadata` props-driven). JANGAN render vertikal untuk video
+  landscape.
+- **Flag rollout:** `HAFIZTECH_LONGFORM_ENABLED` (default MATI — run
+  Sabtu 5 Des 19:00 WIB masih jalur lama; nyalakan di Dokploy + redeploy
+  sebelum run Selasa 8 Des 19:00 WIB). Flag hanya menggerbang pembuatan
+  rantai dari jadwal; eksekutor tetap generik.
+- **Dokumen:** blueprint §11 (rantai long-form + flag + batas);
+  PANDUAN-SUBTITLE-KARAOKE.md §c (rantai long-form + namespace VO +
+  KaraokeLongform + cara pasang `vo-longform-YYYY-MM-DD.mp3`).
+
+### Batas yang JUJUR (baca sebelum menilai)
+
+- **Maks 12 scene per episode** (fase 1). S1E1 punya 35 scene — rantai
+  pertama ini sengaja dibatasi supaya satu run selesai dalam waktu yang
+  wajar; scene ke-13+ dipotong dengan catatan di Log. Episode 12 scene
+  ≈ 2 menit (tiap klip ~10 dtk karena backend mengembalikan 10 dtk).
+- **QC frame (gading/kaki/loop) TETAP BUTUH mata manusia.** Yang ada di
+  rakitan hanyalah pemeriksaan murah yang nyata: durasi, stream
+  audio/video, frame hitam + frame beku, audibilitas VO. Rantai ini
+  best-effort dan TIDAK BOLEH diklaim setara QC manual S1E1. (Temuan
+  saat membangun: `freezedetect` tidak pernah menutup freeze yang
+  berjalan sampai akhir klip — hanya ada `freeze_start` tanpa
+  `freeze_duration` — jadi `check_clip` menghitung freeze tak tertutup
+  sampai durasi klip; `blackdetect` tidak punya masalah ini.)
+- **Karaoke long-form dibatasi 30 dtk** (`LONGFORM_KARAOKE_MAX_SECONDS`):
+  render ProRes penuh episode 2 menit di container kecil kemungkinan
+  melebihi anggaran tick (~10 menit), jadi karaoke dilewati untuk
+  episode lebih panjang — episode tetap publish dengan VO. Angka ini
+  harus diukur ulang di run nyata pertama; jangan menaikkan tanpa data.
+  Render karaoke 1280x720 @ 15fps lalu di-upscale ffmpeg saat burn.
+- **Thumbnail TIDAK masuk fase 1** — episode ter-upload tanpa thumbnail
+  khusus (thumbnail default YouTube).
+- **Sintesis VO di container tetap belum ada** (tool id 7 unavailable —
+  tidak berubah). VO long-form juga butuh file VO dari luar:
+  `vo-longform-YYYY-MM-DD.mp3` dilampirkan ke chatroom project (cara:
+  sintesis di VM agent → volumedetect > -60 dB → lampirkan). Tanpa VO,
+  episode publish bisu dengan catatan jujur; karaoke berlaku untuk
+  episode berikutnya bila VO dipasang sesudah episode ter-posting.
+- **Run Sabtu 5 Des 19:00 WIB MASIH jalur lama** (build ini tidak
+  selesai sebelum itu). Target realistis: **run Selasa 8 Des 19:00 WIB**.
+
+### Perilaku run Selasa 8 Des 19:00 WIB yang diharapkan
+
+Bila flag sudah aktif sebelum 19:00 WIB: jadwal long-form due → tick
+membuat rantai (riset, naskah JSON 2–12 scene, QC, VO) dalam satu tick;
+tick berikutnya task video per scene membuat media job 16:9 (poller
+menyelesaikan, klip diperiksa QC rakitan); setelah semua scene jadi,
+rakitan menggabung + mux VO (bila ada) + karaoke horizontal bila episode
+≤ 30 dtk dan VO ada; lalu task publish mengunggah sebagai video panjang
+(unlisted, Made for Kids) dengan judul dari baris `Judul:` yang lolos
+gate. Bila ada scene gagal total setelah 3x, episode tetap dirakit tanpa
+scene itu (catatan di Log). Bila flag belum aktif, run memakai jalur lama
+(posted=False) — tidak ada upload.
+
+### Tes (baru 16, di tests/test_longform_pipeline.py; total suite 336 passed, 1 failed, 1 skipped, full suite dari kondisi bersih 5 Des 2026, 437 dtk — satu-satunya gagal adalah tripwire `fontSize: 48` di tests/test_remotion_vendor.py yang memang diubah kontraknya oleh skala tipografi (diperbaiki jadi `48 * (w / 720)` + `Math.min(72,`); sesudah perbaikan, 5 file terdampak — remotion/longform/shorts/gate/vo — 79 passed; `node --check app/static/app.js` lolos)
+
+- Unit `parse_scenes` (fence / JSON mentah / tanpa JSON / scene tak
+  lengkap / jepit durasi), helper long-form, `build_lf_vo_script_md`.
+- Unit ffmpeg asli: `check_clip` (klip bagus lolos; hitam penuh + beku
+  penuh hard-fail; file palsu hard-fail), `concat_clips` + `mux_vo`
+  (1920x1080, audio ada), `assemble_episode` (dengan/tanpa VO; VO sunyi
+  gagal jujur; tanpa klip gagal).
+- Unit karaoke long-form: pemisahan scope `latest_vo_file`, skip tanpa
+  VO / episode terlalu panjang / VO terlalu panjang, `burn_karaoke`
+  meng-scale overlay 1280x720 ke video 1920x1080.
+- Integrasi: deteksi jadwal long-form vs Shorts; flag mati → jalur lama;
+  jadwal due → rantai 7 task sekali saja (tanpa rantai Shorts); rantai
+  penuh → publish dengan URL watch + posts=1; gate memblokir judul
+  revisi QC untuk long-form; rakitan melewati scene needs_owner.
+- Perbaikan yang ditemukan tes: `_clean_task_title` untuk prefix
+  long-form + `freezedetect` EOF (di atas).
+
+### Verifikasi live sesudah deploy
+
+(TBD — diisi sesudah push + auto-deploy; yang harus dicek live:
+`GET /api/tools/3/check` menyebut KaraokeLongform, dan run Selasa 8 Des
+19:00 WIB setelah flag diaktifkan.)
+

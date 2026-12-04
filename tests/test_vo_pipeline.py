@@ -318,15 +318,17 @@ def test_publish_without_vo_uploads_original_video(client, owner, monkeypatch, t
     called = {}
 
     def fake_upload(row, video_path, title, description="",
-                    privacy="unlisted", made_for_kids=False):
+                    privacy="unlisted", made_for_kids=False, is_short=True):
         called["path"] = video_path
         called["title"] = title
+        called["is_short"] = is_short
         return {"video_id": "vid-1",
                 "url": "https://www.youtube.com/shorts/vid-1"}
 
     monkeypatch.setattr(svc, "youtube_upload_video", fake_upload)
     _tick(client, u, pid)
     assert called.get("path") == str(clip)  # klip asli, bukan hasil karaoke
+    assert called.get("is_short") is True  # Shorts: URL Shorts
     assert called.get("title") == "The Red Balloon | Learn RED with Domang | Domang's World"
     tasks = _tasks(client, u, pid)
     pub = [t for t in tasks if t["kind"] == "publish"][0]

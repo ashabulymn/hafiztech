@@ -43,7 +43,10 @@ def test_karaoke_short_registered_in_root():
 def test_karaoke_short_style_markers():
     src = (VENDORED / "src" / "KaraokeShort.tsx").read_text(encoding="utf-8")
     assert "'Baloo 2'" in src
-    assert "fontSize: 48" in src
+    # 5 Des 2026 — long-form: font diskala dari props.width; 48px adalah
+    # ukuran DASAR di lebar 720 (vertikal), maks 72px di layar lebar.
+    assert "48 * (w / 720)" in src
+    assert "Math.min(72," in src
     assert "#E63946" in src
     assert "buildKaraokeLines" in src
 
