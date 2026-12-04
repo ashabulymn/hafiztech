@@ -1352,6 +1352,21 @@ tool ffmpeg/Whisper/Remotion + id-nya).
   diganti draft Inggris berbaris `Judul:` — draft lama akan gagal gate
   Kids yang baru).
 
-### Verifikasi live sesudah deploy (4 Des 2026)
+### Verifikasi live sesudah deploy (4 Des 2026, ~13:32 WIB)
 
-- (diisi sesudah push + auto-deploy; polling /health + check endpoint)
+- Push commit `083e77c3` (GitHub, terverifikasi via raw fetch); auto-deploy
+  selesai ~2,5 menit sesudah push (endpoint check 404 → 200 pukul 13:32 WIB).
+- `GET /api/tools/2/check` (ffmpeg): `available=true`, `ffmpeg version
+  7.1.5-0+deb13u1`. `GET /api/tools/3/check` (Remotion): `available=true`,
+  Node `v20.20.2`. `GET /api/tools/5/check` (Whisper): `available=true`,
+  `faster-whisper 1.2.1`. `GET /api/tools/1/check` (Blender):
+  `available=false`, "perintah 'blender' tidak ditemukan di container" —
+  benar, sesuai keputusan. `GET /api/tools/4/check` (muse-video) dan
+  `/6/check` (Muse-Canvas): `available=false`, "layanan remote — tidak bisa
+  dicek lokal".
+- `GET /api/owner/leader-rules` live: 8 aturan, aturan 8 teks gate publish.
+- Pengayaan skill diterapkan live via `PUT /api/skills/{id}` (id tetap):
+  id 2 → 8 langkah, id 5 → 7 langkah, id 6 → 7 langkah (terverifikasi via
+  GET /api/skills).
+- Pelajaran S1E1 disimpan sebagai project_memory kind `lesson` di project 1
+  (Domang's World) via `POST /api/projects/1/memory` → id 34.
