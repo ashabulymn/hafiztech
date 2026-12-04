@@ -1486,7 +1486,21 @@ Hasil: **TIDAK ADA jalur TTS in-container yang ditemukan.** Dicari berurutan:
 - `node --check app/static/app.js` lolos; FULL pytest hijau (lihat laporan
   akhir).
 
-### Verifikasi live sesudah deploy (4 Des 2026)
+### Verifikasi live sesudah deploy (4 Des 2026, ~15:00 WIB)
 
-- (Diisi sesudah push + auto-deploy — tool record + skill id 2 diterapkan
-  live via API.)
+- Push commit `ca2d6604` (GitHub, terverifikasi via raw fetch — `app/vo.py`
+  + penanda `run_karaoke_for_short`/`synthesize_vo_line` ada di remote);
+  auto-deploy selesai sebelum 15:00 WIB — bukti kode baru live: record
+  tool tersimpan dengan status `unavailable` (kode lama meng-hardcode
+  `available`) + cabang check TTS di endpoint baru.
+- `POST /api/tools` (status `unavailable`) → tool id 7 "TTS (Shortwave)"
+  tersimpan `unavailable` (respons pertama sempat hilang karena egress VM
+  putus — dicek via GET dulu sebelum mengulang; tidak ada duplikat).
+  `GET /api/tools/7/check` → `available=false`, "tidak ada provider TTS
+  di container — biner tts (Shortwave, x86-64) tidak bisa jalan di host
+  ARM64; belum ada endpoint HTTP Shortwave atau model TTS di muse2api".
+- Pengayaan skill diterapkan live via `PUT /api/skills/2` (steps dari seed):
+  id 2 → **12 langkah** (terverifikasi via `GET /api/skills`).
+- Catatan verifikasi: tiga percobaan urllib ke `/check` gagal
+  `RemoteDisconnected` berturut-turut (egress VM flaky) — curl
+  `--retry --http1.1` yang berhasil; bukan cacat server.
