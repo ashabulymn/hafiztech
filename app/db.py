@@ -709,6 +709,16 @@ def init_db(db_path: str = None):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
         if "attachments" not in cols:
             conn.execute("ALTER TABLE chat_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+        # 4 Des 2026 (jalur Shorts otomatis): media job bisa ditautkan ke
+        # project + task leader yang membuatnya (video task), supaya tick
+        # berikutnya bisa mengambil file video yang sudah jadi tanpa
+        # menebak dari pesan chatroom. Job chatroom lama (task_id NULL)
+        # tidak berubah.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(media_jobs)").fetchall()}
+        if "project_id" not in cols:
+            conn.execute("ALTER TABLE media_jobs ADD COLUMN project_id INTEGER")
+        if "task_id" not in cols:
+            conn.execute("ALTER TABLE media_jobs ADD COLUMN task_id INTEGER")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)

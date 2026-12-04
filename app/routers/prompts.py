@@ -21,6 +21,7 @@ from ..media_store import (
 from ..services import (
     active_rules,
     assigned_bibles,
+    create_video_job,
     leader_knowledge_snapshot,
     merged_leader_rules,
     project_memory,
@@ -466,29 +467,9 @@ def _generate_image(account_id: int, prompt: str):
 def _start_video_job(account_id: int, chatroom_id: int, prompt: str):
     """Buat media_jobs video (ASYNC — poller latar yang mengerjakannya).
     Kembalikan (job, note): job None bila tidak bisa dibuat (job TIDAK
-    dibuat bila tidak ada model video)."""
-    picked = router_pick(account_id, "video")
-    model = picked.get("model")
-    if not model:
-        return None, "belum ada model video yang terdaftar di Provider"
-    if model.get("provider_type") not in OPENAI_COMPATIBLE_TYPES:
-        return None, (f"provider '{model.get('provider_name')}' bertipe "
-                      f"{model.get('provider_type')} — belum didukung untuk video")
-    with connect() as conn:
-        prov = row_to_dict(conn.execute(
-            "SELECT api_key FROM providers WHERE id = ? AND account_id = ?",
-            (model["provider_id"], account_id)).fetchone())
-    if not prov or not prov.get("api_key"):
-        return None, f"provider '{model.get('provider_name')}' belum punya API key"
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO media_jobs (chatroom_id, account_id, kind, prompt, status, "
-            "provider_id, model, created_at, updated_at) VALUES (?, ?, 'video', ?, "
-            "'pending', ?, ?, ?, ?)",
-            (chatroom_id, account_id, prompt, model["provider_id"], model["model"],
-             now_iso(), now_iso()))
-        job = {"id": cur.lastrowid}
-    return job, None
+    dibuat bila tidak ada model video). Pembuatan job yang sama dipakai
+    leader video task (services.create_video_job) — satu jalur saja."""
+    return create_video_job(account_id, chatroom_id, prompt)
 
 
 class MessageIn(BaseModel):

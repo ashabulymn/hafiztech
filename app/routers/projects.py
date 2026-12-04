@@ -14,6 +14,8 @@ from ..db import connect, now_iso, row_to_dict, utcnow
 from ..services import (
     CALENDAR_EVENT_KINDS,
     KIND_TO_AGENT,
+    SHORTS_SCHEDULE_DAYS,
+    SHORTS_SCHEDULE_TIME,
     assign_agent_for_kind,
     build_calendar_view,
     create_leader,
@@ -83,14 +85,18 @@ def _get_project(conn, project_id: int, account_id: int) -> dict:
 
 
 def create_project_record(account_id: int, name: str, description: str = "",
-                          template_id: int | None = None, niche: str = "") -> dict:
+                          template_id: int | None = None, niche: str = "",
+                          timezone: str = "Asia/Jakarta") -> dict:
     """Create a project: leader is auto-created, agents + schedules come
     from the template, and a project chatroom is opened. Bootstrap (3 Des
     2026): leader_check + satu leader_tick langsung (best-effort, supaya
     agen langsung bekerja tanpa menunggu loop 5 menit), lalu pesan pertama
     chatroom ditulis SETELAH tick — penilaian nyata dari keadaan live,
     bukan teks generik. Aturan leader akun berlaku otomatis lewat system
-    prompt (tidak ada langkah manual)."""
+    prompt (tidak ada langkah manual). Bootstrap Shorts (4 Des 2026):
+    koneksi YouTube tertaut otomatis bila akun punya tepat satu yang
+    terhubung; project YouTube tanpa jadwal Shorts mendapat jadwal
+    Shorts Sen–Jum 06:00 di timezone project."""
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO projects (account_id, name, description, template_id, niche, created_at) "
@@ -110,6 +116,64 @@ def create_project_record(account_id: int, name: str, description: str = "",
                         (pid, s.get("name", "Jadwal"), s.get("time", "08:00"),
                          s.get("timezone") or "Asia/Jakarta", s.get("task", ""),
                          s.get("days") or None, now_iso()))
+        # Bootstrap Shorts otomatis (4 Des 2026) — di transaksi yang sama
+        # dengan pembuatan project, supaya project tidak pernah setengah-jadi.
+        # 1) Auto-taut koneksi YouTube: bila akun punya TEPAT SATU koneksi
+        # YouTube berstatus 'connected', tautkan otomatis. Nol/lebih dari
+        # satu -> tidak ditautkan + alasan jujur di Log.
+        yt = [dict(r) for r in conn.execute(
+            "SELECT * FROM connections WHERE account_id = ? AND platform = 'youtube' "
+            "AND status = 'connected' ORDER BY id", (account_id,)).fetchall()]
+        if len(yt) == 1:
+            conn.execute(
+                "INSERT OR IGNORE INTO project_connections (project_id, connection_id, created_at) "
+                "VALUES (?, ?, ?)", (pid, yt[0]["id"], now_iso()))
+            conn.execute(
+                "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+                (pid, now_iso(), "info",
+                 f"Koneksi YouTube '{yt[0].get('account_name') or yt[0]['id']}' tertaut otomatis "
+                 "ke project ini (satu-satunya akun YouTube yang terhubung)."))
+        elif len(yt) == 0:
+            conn.execute(
+                "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+                (pid, now_iso(), "info",
+                 "Tidak ada koneksi YouTube yang terhubung — project tidak ditautkan ke akun "
+                 "YouTube (hubungkan dulu di menu Connection)."))
+        else:
+            conn.execute(
+                "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+                (pid, now_iso(), "info",
+                 f"Ada {len(yt)} koneksi YouTube yang terhubung — project tidak ditautkan "
+                 "otomatis (pilih salah satu di halaman project)."))
+        # 2) Jadwal Shorts otomatis untuk project YouTube: template
+        # berkategori 'youtube' atau niche menyebut youtube/shorts. Hanya
+        # bila template belum menyalin jadwal Shorts sendiri (mis. template
+        # Global Kids sudah punya "Daily Short") — jangan duplikat.
+        is_youtube = False
+        if template_id:
+            tpl_row = conn.execute(
+                "SELECT category FROM templates WHERE id = ?", (template_id,)).fetchone()
+            if tpl_row and tpl_row["category"] == "youtube":
+                is_youtube = True
+        if not is_youtube and any(
+                w in (niche or "").lower() for w in ("youtube", "shorts", "short")):
+            is_youtube = True
+        if is_youtube:
+            has_shorts = conn.execute(
+                "SELECT id FROM schedules WHERE project_id = ? AND lower(name) LIKE '%short%'",
+                (pid,)).fetchone()
+            if not has_shorts:
+                conn.execute(
+                    "INSERT INTO schedules (project_id, name, time, timezone, task, days, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (pid, f"Shorts {name}", SHORTS_SCHEDULE_TIME, timezone,
+                     f"Buat dan publish Short {name} ke YouTube",
+                     SHORTS_SCHEDULE_DAYS, now_iso()))
+                conn.execute(
+                    "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+                    (pid, now_iso(), "info",
+                     f"Jadwal Shorts otomatis dibuat (Sen–Jum {SHORTS_SCHEDULE_TIME} "
+                     f"{timezone}) — video dibuat lalu diupload otomatis bila YouTube terhubung."))
         cur = conn.execute(
             "INSERT INTO chatrooms (account_id, name, kind, project_id, created_at) "
             "VALUES (?, ?, 'project', ?, ?)",
@@ -194,7 +258,9 @@ def create_project(body: ProjectIn, account: dict = CurrentAccount):
             if not tpl:
                 raise HTTPException(status_code=404, detail="Template tidak ditemukan")
     project = create_project_record(account["id"], body.name, body.description,
-                                    body.template_id, body.niche)
+                                    body.template_id, body.niche, timezone=body.timezone)
+    # Timezone sudah diteruskan ke create_project_record (untuk jadwal
+    # Shorts otomatis); UPDATE ini dipertahankan agar konsisten.
     with connect() as conn:
         conn.execute("UPDATE projects SET timezone = ? WHERE id = ?",
                      (body.timezone, project["id"]))

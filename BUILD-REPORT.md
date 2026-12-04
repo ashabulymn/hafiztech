@@ -958,3 +958,120 @@ Send di kanan saja.
   kanan. ID elemen dan perilaku tidak berubah (klik ikon tetap membuka
   pemilih file; chip lampiran + teks bantuan tetap seperti semula).
 - Tes: 258 passed, 1 skipped.
+
+## Jalur Shorts YouTube Otomatis Penuh — 4 Desember 2026
+
+Perintah user 08:31 WIB (pilihan "YouTube dulu — kejar Shorts otomatis
+sampai terposting", target Minggu 6 Des 2026): project YouTube baru
+harus otomatis siap (leader, agen, akun, video, sampai benar-benar
+terposting). Dibangun di atas jalur yang sudah ada — leader tick 300
+dtk, media job + poller 60 dtk (jalur yang sama dengan chatroom), dan
+pola uploader Domang yang terbukti (`youtube_upload.py`: OAuth refresh,
+resumable videos.insert, Made for Kids) — tanpa dependensi baru
+(google-api-python-client TIDAK dipakai; upload memakai httpx mentah).
+
+### (a) Bootstrap project YouTube (`app/routers/projects.py`)
+- `create_project_record(..., timezone="Asia/Jakarta")` — endpoint
+  `POST /api/projects` meneruskan `body.timezone`; pemanggil lain
+  (from-template, chat "buatkan project") memakai default.
+- Auto-taut koneksi YouTube, di transaksi yang sama dengan pembuatan
+  project: bila akun punya TEPAT SATU koneksi YouTube berstatus
+  'connected' -> INSERT `project_connections` + baris Log
+  ("tertaut otomatis"); bila nol -> Log jujur ("Tidak ada koneksi
+  YouTube yang terhubung — ..."); bila >1 -> Log jujur
+  ("Ada N koneksi YouTube ... pilih salah satu di halaman project").
+- Jadwal Shorts otomatis untuk project YouTube (template berkategori
+  'youtube' ATAU niche menyebut youtube/shorts/short): bila template
+  belum menyalin jadwal Shorts sendiri, dibuat jadwal
+  "Shorts {nama}" Sen–Jum 06:00 di timezone project, tugas "Buat dan
+  publish Short {nama} ke YouTube". Template Global Kids sudah punya
+  "Daily Short" 18:00 -> tidak diduplikat. Project non-YouTube tidak
+  berubah. Catatan: project template Quran (kategori youtube) juga
+  mendapat jadwal Shorts — sesuai spesifikasi "project non-YouTube"
+  sebagai satu-satunya pengecualian.
+
+### (b) Task video leader (`app/services.py`)
+- `create_video_job(account_id, chatroom_id, prompt, task_id=None,
+  project_id=None)` — jalur pembuatan media job yang SAMA dengan
+  chatroom (router_pick video, provider openai/deepseek, cek API key,
+  INSERT media_jobs dengan kolom baru `project_id` + `task_id`,
+  migrasi di `app/db.py`). `prompts.py::_start_video_job` sekarang
+  mendelegasikan ke fungsi ini (satu jalur saja).
+- Executor kind "video" ditulis ulang: job pending/running -> tunggu
+  (tanpa duplikat); job done -> file diambil dari attachment pesan
+  hasil poller (`_video_file_for_job`), disimpan sebagai memory kind
+  'video_file' + task publish dibuat (`_create_shorts_publish_task`,
+  idempotent per tanggal, judul "Publish Short YYYY-MM-DD ke
+  YouTube"); job failed -> job baru (maks 3x) lalu needs_owner +
+  inbox urgent; belum ada job -> prompt dibangun sekali
+  ('video_prompt_ready') + job dibuat; tidak ada model/key -> hasil
+  jujur, task tetap pending. Tick TIDAK PERNAH blokir menunggu video
+  selesai — poller yang menyelesaikan, tick berikutnya mengambil file.
+- Perbaikan bug yang ditemukan tes (4 Des): tiga jalur "menunggu"
+  (video_masih_dibuat, publish menunggu koneksi, publish menunggu
+  video) mengembalikan hasil tanpa mengubah status task — task
+  tertahan di 'running' dan tidak pernah dieksekusi lagi (tick hanya
+  mengambil task 'pending'). Ditambah helper `_park()` di
+  `execute_agent_task` (kembalikan ke 'pending' + agen idle, tanpa
+  Log) yang dipakai ketiga jalur itu; pesan sekali-per-24-jam tetap
+  lewat `_leader_log_once`.
+
+### (c) Task publish leader + jadwal Shorts due (`app/services.py`)
+- `youtube_upload_video(row, video_path, title, description,
+  privacy="unlisted", made_for_kids=False)` — refresh token lewat
+  `_google_refresh_tokens` (resources.py, import lokal anti-cycle),
+  lalu videos.insert resumable: POST sesi (snippet: title <=100,
+  description <=5000, categoryId "27", defaultLanguage "en"; status:
+  privacyStatus + selfDeclaredMadeForKids), PUT chunk 8 MB dengan
+  Content-Range, 308 lanjut, 200/201 + {"id"} -> {"video_id", "url":
+  "https://www.youtube.com/shorts/{id}"}. Gagal di langkah mana pun
+  -> ValueError jujur. TIDAK PERNAH mengembalikan video id karangan.
+- Executor kind "publish" ditulis ulang untuk task Shorts (judul
+  diawali "Publish Short "): video siap ada -> upload; sukses ->
+  task done + result_url = URL tonton, memory 'publish_result'
+  (video_id, url, title, privacy, made_for_kids, posted: True),
+  content_stats.posts +1 hari itu, Log, inbox berisi link. Gagal ->
+  `_finish("failed")` -> retry max 3 mekanisme yang sudah ada ->
+  needs_owner. Tidak ada koneksi OAuth efektif / file hilang -> task
+  tetap pending + hasil jujur (tanpa klaim posted). Belum ada video
+  -> tunggu. Task publish manual / non-Shorts memakai perilaku lama
+  (jalankan jadwal due / laporkan koneksi secara jujur) — tidak
+  berubah.
+- Judul/deskripsi dari naskah terakhir (memory 'agent_result';
+  fallback judul task tanpa awalan). Made for Kids = true bila niche
+  menyebut "kids"/"anak". Privacy default "unlisted" (bukti pertama
+  tidak mencemari channel) — belum ada preferensi privacy per project
+  di sistem; bila owner mau default lain, itu setelan baru.
+- Tick langkah (c): jadwal Shorts yang due (heuristik `_is_shorts_schedule`:
+  nama/tugas menyebut "short" DAN menyebut "youtube" ATAU project
+  punya koneksi YouTube efektif) membuat task video hari itu
+  (idempotent per tanggal + nama jadwal) — dieksekusi di content
+  check (d) pada tick yang SAMA.
+
+### Batasan jujur
+- `run_schedule_now` TIDAK diubah: pipeline jadwal internal tetap
+  `posted: False` (perbaikan kejujuran 3 Des). Yang ter-posting
+  adalah rantai task video -> publish; jadwal due hanya memicu task
+  video + mencatat jadwal berjalan (completed_no_post) seperti
+  sebelumnya.
+- Upload gagal sesudah YouTube menerima video (mis. koneksi putus di
+  chunk terakhir) lalu retry bisa membuat video DUPLIKAT di YouTube —
+  tidak ada dedup sisi server di sini.
+- Koneksi YouTube OAuth id 5 (Domang's World) masih status 'error'
+  (refresh token ditolak Google 400, ditemukan 3 Des) — kode TIDAK
+  mencoba "memperbaiki" token itu; owner harus Reauth dari halaman
+  Connection. Jalur upload di atas diuji dengan MOCK saja; uji live
+  end-to-end Short sungguhan masih menunggu Reauth itu.
+- Video yang dibuat leader memakai model video via muse2api (16:9,
+  durasi 6 dtk per panggilan poller) — Short vertikal 9:16 dan
+  perakitan multi-klip belum ada di jalur ini.
+- Tes: 13 tes baru di `tests/test_shorts_pipeline.py` (bootstrap
+  auto-link 1/0/banyak + jadwal Shorts template, task video ->
+  media job -> file di tick berikut, retry job gagal, publish
+  sukses -> posted True + video id tersimpan + posts +1 + inbox
+  berisi link, publish tanpa koneksi -> pending tanpa klaim,
+  refresh gagal -> failed jujur, jadwal Shorts due -> satu task
+  video tanpa duplikat). Suite penuh: 271 passed, 1 skipped (258
+  sebelumnya + 13 baru; satu jalan penuh sempat 270 passed + 1 gagal
+  — test honest-reporting yang urutan-bergantung pada akun owner,
+  diperbaiki dengan isolasi akun kedua, lalu jalan penuh hijau).

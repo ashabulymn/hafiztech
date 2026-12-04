@@ -5,6 +5,7 @@ gets the project's bible rules + relevant project memory injected, so the
 model does not guess on anything already determined.
 """
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -580,6 +581,20 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
             _leader_log(project_id, f"Task '{task['title']}' ({agent_name}): {note}")
         return status
 
+    def _park():
+        """Kembalikan task ke 'pending' tanpa menandai selesai/gagal dan
+        tanpa menulis Log — untuk kondisi MENUNGGU (video belum jadi /
+        belum ada koneksi). _finish dengan note akan membanjiri Log bila
+        dipanggil tiap tick; pesan sekali-per-24-jam ditulis terpisah
+        lewat _leader_log_once oleh pemanggil. Tanpa ini task tertahan di
+        status 'running' dan tidak pernah dieksekusi lagi (tick hanya
+        mengambil task 'pending')."""
+        with connect() as conn:
+            conn.execute("UPDATE tasks SET status = 'pending', updated_at = ? WHERE id = ?",
+                         (now_iso(), task["id"]))
+            if agent:
+                _set_status(conn, agent["id"], "idle", False)
+
     with connect() as conn:
         conn.execute("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?",
                      (now_iso(), task["id"]))
@@ -660,6 +675,56 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         return {"executed": False, "reason": "qc masih gagal"}
 
     if kind == "video":
+        # Jalur Shorts otomatis (4 Des 2026): task video membuat media job
+        # lewat jalur yang sama dengan chatroom — poller yang
+        # menyelesaikan; tick TIDAK PERNAH blokir menunggu video selesai.
+        job = _latest_video_job_for_task(task["id"])
+        if job and job.get("status") in ("pending", "running"):
+            # Job sedang dibuat poller — jangan buat duplikat. Task tetap
+            # pending; tick berikutnya mengecek lagi.
+            _park()
+            return {"executed": True, "reason": "video_masih_dibuat",
+                    "job_id": job["id"]}
+        if job and job.get("status") == "done":
+            path = _video_file_for_job(job)
+            if not path:
+                _finish("failed", "video selesai tapi file-nya tidak ditemukan di disk — coba lagi")
+                return {"executed": False, "reason": "video file hilang"}
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                    "VALUES (?, ?, 'video_file', ?)",
+                    (project_id, json.dumps({
+                        "task_id": task["id"], "job_id": job["id"], "path": path,
+                        "title": task["title"]}), now_iso()))
+            pub = _create_shorts_publish_task(project_id)
+            _finish("done", f"video selesai — file siap diupload ({path})"
+                    + (f"; task publish '{pub['title']}' dibuat" if pub else ""))
+            return {"executed": True, "reason": "video_ready", "video_file": path}
+        if job and job.get("status") == "failed":
+            # Job gagal. Coba lagi dengan job baru (maks 3x) — backend
+            # video sering gagal sesaat; bila sudah 3x gagal, eskalasi ke
+            # owner (bukan mengulang tanpa henti).
+            failed_count = _failed_video_jobs_for_task(task["id"])
+            if failed_count >= MAX_REVISIONS:
+                with connect() as conn:
+                    conn.execute("UPDATE tasks SET status = 'needs_owner', updated_at = ? "
+                                 "WHERE id = ?", (now_iso(), task["id"]))
+                    if agent:
+                        _set_status(conn, agent["id"], "idle", True)
+                inbox_message(account_id, project_id, "urgent",
+                              f"[Leader] Task '{task['title']}' gagal membuat video 3x "
+                              f"(terakhir: {job.get('error') or 'tanpa keterangan'}) "
+                              "— butuh tindakan owner.")
+                _leader_log(project_id,
+                            f"Task '{task['title']}' gagal membuat video setelah 3x — needs_owner")
+                return {"executed": False, "reason": "video gagal 3x"}
+            _leader_log(project_id,
+                        f"Task '{task['title']}': video job {job['id']} gagal "
+                        f"({job.get('error') or 'tanpa keterangan'}) — coba lagi "
+                        f"(percobaan {failed_count + 1}/3).")
+        # Belum ada job (atau job terakhir gagal dan masih ada percobaan)
+        # — buat job baru. Prompt dibangun sekali di sini.
         built = build_prompt(project_id,
                              "Buat prompt video untuk task ini (siap dipakai model video).",
                              task["title"])
@@ -668,10 +733,60 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 "INSERT INTO project_memory (project_id, content, kind, created_at) "
                 "VALUES (?, ?, 'video_prompt_ready', ?)",
                 (project_id, built["prompt"], now_iso()))
-        _finish("done", "prompt video siap — menunggu model video")
-        return {"executed": True, "reason": "video prompt ready"}
+            room_id = _project_chatroom_id(conn, project_id)
+        if not room_id:
+            _finish("pending", "tidak ada chatroom project untuk video job", worked=False)
+            return {"executed": False, "reason": "tidak ada chatroom project"}
+        job, note = create_video_job(account_id, room_id, built["prompt"],
+                                     task_id=task["id"], project_id=project_id)
+        if job is None:
+            _finish("pending", f"video job tidak bisa dibuat: {note}", worked=False)
+            return {"executed": False, "reason": note or "model video tidak tersedia"}
+        with connect() as conn:
+            conn.execute("UPDATE tasks SET status = 'pending', result_url = ?, updated_at = ? "
+                         "WHERE id = ?", (f"video_job:{job['id']}", now_iso(), task["id"]))
+        _leader_log(project_id,
+                    f"Task '{task['title']}' ({agent_name}): video job {job['id']} dibuat — "
+                    "menunggu model video (poller).")
+        return {"executed": True, "reason": "video_job_created", "job_id": job["id"]}
 
     if kind == "publish":
+        # Jalur Shorts otomatis (4 Des 2026): upload video yang sudah jadi
+        # ke YouTube. Task publish yang dibuat otomatis oleh video task
+        # (judul diawali "Publish Short ") HANYA memakai jalur ini — tidak
+        # pernah menyelesaikan diri tanpa upload.
+        is_shorts = (task.get("title") or "").startswith(SHORTS_PUBLISH_TASK_PREFIX)
+        ready = _latest_ready_video(project_id)
+        if ready:
+            res = _publish_ready_video(task, project, account_id, ready)
+            if res.get("ok"):
+                _finish("done",
+                        f"ter-posting ke YouTube: {res['url']} (video {res['video_id']})")
+                with connect() as conn:
+                    conn.execute("UPDATE tasks SET result_url = ? WHERE id = ?",
+                                 (res["url"], task["id"]))
+                return {"executed": True, "reason": "posted", "posted": True,
+                        "video_id": res["video_id"], "url": res["url"]}
+            if res.get("waiting"):
+                # Belum bisa upload (tidak ada koneksi / file hilang) —
+                # task tetap pending, tanpa spam inbox (eskalasi koneksi
+                # sudah ditangani temuan config check di tick).
+                _park()
+                _leader_log_once(project_id,
+                                 f"Task '{task['title']}': {res['reason']} — "
+                                 "video menunggu (posted:false).", window_hours=24)
+                return {"executed": True, "reason": res["reason"]}
+            _finish("failed", f"upload YouTube gagal: {res['reason']}")
+            return {"executed": False, "reason": res["reason"]}
+        if is_shorts:
+            # Belum ada video — tunggu (task tetap pending, tanpa spam inbox).
+            _park()
+            _leader_log_once(project_id,
+                             f"Task '{task['title']}' menunggu video Short selesai dibuat.",
+                             window_hours=24)
+            return {"executed": True, "reason": "menunggu video"}
+        # Publish task manual / non-Shorts: perilaku lama (jalankan jadwal
+        # due / laporkan koneksi secara jujur).
         with connect() as conn:
             scheds = [dict(r) for r in conn.execute(
                 "SELECT * FROM schedules WHERE project_id = ? AND enabled = 1",
@@ -969,6 +1084,22 @@ def leader_tick(project_id: int, account_id: int) -> dict:
             with connect() as conn:
                 run_schedule_now(conn, project, s, account_id)
             counts["schedules_run"] += 1
+            # Jalur Shorts otomatis (4 Des 2026): jadwal Shorts yang due
+            # membuat task video hari ini — dieksekusi di content check
+            # (d) pada tick yang SAMA (video job dibuat, poller yang
+            # menyelesaikan; task publish dibuat saat video selesai).
+            created = None
+            with connect() as conn:
+                if _is_shorts_schedule(conn, project, s, account_id):
+                    created = _create_shorts_video_task(conn, project, s, account_id,
+                                                        local_date)
+            if created:
+                counts["tasks_created"] += 1
+                if created.get("agent_id"):
+                    counts["tasks_assigned"] += 1
+                _leader_log(project_id,
+                            f"Jadwal Shorts '{s['name']}' due — task video "
+                            f"'{created['title']}' dibuat.")
 
         # (d) Content check — task pending bertugas ke agen; task gagal
         # di-retry maks 3x; yang sudah needs_owner tidak disentuh.
@@ -1856,3 +1987,318 @@ def _poll_one_media_job(job: dict, counts: dict):
         _media_job_fail(job, err, counts)
         return
     counts["waiting"] += 1
+
+
+# ---------------------------------------------------------------- jalur Shorts YouTube otomatis (4 Des 2026)
+# Rantai: jadwal Shorts due -> task video -> media job (poller yang
+# menyelesaikan, jalur yang sama dengan chatroom) -> task publish ->
+# upload YouTube (videos.insert resumable). Aturan jujur (MUTLAK):
+# posted=True HANYA bila YouTube mengembalikan video id; video diklaim
+# ada HANYA bila file-nya benar-benar ada di disk.
+
+SHORTS_VIDEO_TASK_PREFIX = "Buat video Short "
+SHORTS_PUBLISH_TASK_PREFIX = "Publish Short "
+SHORTS_SCHEDULE_TIME = "06:00"
+SHORTS_SCHEDULE_DAYS = "Mon,Tue,Wed,Thu,Fri"
+YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+YOUTUBE_UPLOAD_CHUNK = 8 * 1024 * 1024
+
+
+def create_video_job(account_id: int, chatroom_id: int, prompt: str,
+                     task_id: int | None = None, project_id: int | None = None):
+    """Buat media_jobs video (ASYNC — poller latar yang mengerjakannya).
+    Jalur yang SAMA dengan chatroom (tambahan 6): submit POST /videos,
+    poll, unduh mp4, simpan sebagai attachment. Kembalikan (job, note):
+    job None bila tidak bisa dibuat (job TIDAK dibuat bila tidak ada
+    model video / provider tidak didukung / tidak ada API key)."""
+    picked = router_pick(account_id, "video")
+    model = picked.get("model")
+    if not model:
+        return None, "belum ada model video yang terdaftar di Provider"
+    if model.get("provider_type") not in ("openai", "deepseek"):
+        return None, (f"provider '{model.get('provider_name')}' bertipe "
+                      f"{model.get('provider_type')} — belum didukung untuk video")
+    with connect() as conn:
+        prov = row_to_dict(conn.execute(
+            "SELECT api_key FROM providers WHERE id = ? AND account_id = ?",
+            (model["provider_id"], account_id)).fetchone())
+    if not prov or not prov.get("api_key"):
+        return None, f"provider '{model.get('provider_name')}' belum punya API key"
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO media_jobs (chatroom_id, account_id, kind, prompt, status, "
+            "provider_id, model, project_id, task_id, created_at, updated_at) "
+            "VALUES (?, ?, 'video', ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            (chatroom_id, account_id, prompt, model["provider_id"], model["model"],
+             project_id, task_id, now_iso(), now_iso()))
+        job = {"id": cur.lastrowid}
+    return job, None
+
+
+def _project_chatroom_id(conn, project_id: int):
+    """Chatroom project (tempat pesan follow-up video job mendarat)."""
+    row = conn.execute(
+        "SELECT id FROM chatrooms WHERE project_id = ? AND kind = 'project' "
+        "ORDER BY id LIMIT 1", (project_id,)).fetchone()
+    return row["id"] if row else None
+
+
+def _latest_video_job_for_task(task_id: int):
+    with connect() as conn:
+        return row_to_dict(conn.execute(
+            "SELECT * FROM media_jobs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (task_id,)).fetchone())
+
+
+def _failed_video_jobs_for_task(task_id: int) -> int:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM media_jobs WHERE task_id = ? AND status = 'failed'",
+            (task_id,)).fetchone()[0]
+
+
+def _video_file_for_job(job: dict):
+    """Path file mp4 dari job yang done — None bila tidak ada / hilang.
+    File diambil dari attachment pesan hasil poller (result_message_id)."""
+    if not job or job.get("status") != "done" or not job.get("result_message_id"):
+        return None
+    with connect() as conn:
+        msg = row_to_dict(conn.execute(
+            "SELECT attachments FROM chat_messages WHERE id = ?",
+            (job["result_message_id"],)).fetchone())
+    if not msg:
+        return None
+    try:
+        atts = json.loads(msg.get("attachments") or "[]")
+    except Exception:
+        return None
+    for a in atts:
+        if a.get("kind") == "video":
+            from .media_store import attachment_path
+            return attachment_path(a.get("stored_name"))
+    return None
+
+
+def _latest_ready_video(project_id: int):
+    """Video siap upload terbaru project ini (memory kind 'video_file'
+    yang file-nya masih ada di disk). Kembalikan dict JSON-nya atau None."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'video_file' "
+            "ORDER BY id DESC LIMIT 5", (project_id,)).fetchall()
+    for r in rows:
+        try:
+            data = json.loads(r["content"])
+        except Exception:
+            continue
+        path = data.get("path")
+        if path and os.path.isfile(path):
+            return data
+    return None
+
+
+def youtube_upload_video(row: dict, video_path: str, title: str, description: str = "",
+                         privacy: str = "unlisted", made_for_kids: bool = False) -> dict:
+    """Upload satu file video ke YouTube lewat koneksi OAuth `row`
+    (videos.insert resumable, pola uploader Domang yang terbukti jalan —
+    tanpa google-api-python-client, httpx saja). Mengembalikan
+    {"video_id", "url"}; melempar ValueError dengan alasan jujur bila
+    gagal di langkah mana pun. TIDAK PERNAH mengembalikan video id
+    karangan. Batasan: bila gagal sesudah YouTube menerima video
+    (mis. koneksi putus di chunk terakhir), percobaan ulang bisa membuat
+    video duplikat di YouTube — tidak ada dedup sisi server di sini."""
+    if not os.path.isfile(video_path):
+        raise ValueError(f"File video tidak ditemukan: {video_path}")
+    title = (title or "").strip()[:100]
+    if not title:
+        raise ValueError("Judul video kosong — tidak bisa upload tanpa judul")
+    description = (description or "")[:5000]
+    # Refresh access token dulu (local import: hindari import cycle).
+    from .routers.resources import _google_refresh_tokens
+    row = _google_refresh_tokens(row)
+    access = row.get("access_token")
+    if not access:
+        raise ValueError("Google tidak mengembalikan access token baru.")
+    size = os.path.getsize(video_path)
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description,
+            "categoryId": "27",
+            "defaultLanguage": "en",
+            "defaultAudioLanguage": "en",
+        },
+        "status": {
+            "privacyStatus": privacy,
+            "selfDeclaredMadeForKids": bool(made_for_kids),
+        },
+    }
+    # 1) Buka sesi resumable.
+    try:
+        resp = httpx.post(
+            YOUTUBE_UPLOAD_URL,
+            params={"uploadType": "resumable", "part": "snippet,status"},
+            headers={"Authorization": f"Bearer {access}",
+                     "Content-Type": "application/json",
+                     "X-Upload-Content-Length": str(size),
+                     "X-Upload-Content-Type": "video/mp4"},
+            json=body, timeout=30)
+    except Exception as e:
+        raise ValueError(f"Gagal menghubungi YouTube: {e}")
+    if resp.status_code != 200:
+        raise ValueError(
+            f"YouTube menolak pembukaan sesi upload (HTTP {resp.status_code})")
+    headers = resp.headers or {}
+    session_url = headers.get("location") or headers.get("Location")
+    if not session_url:
+        raise ValueError("YouTube tidak mengembalikan URL sesi upload.")
+    # 2) Kirim file per chunk (8 MB, pola uploader yang terbukti).
+    video_id = None
+    with open(video_path, "rb") as f:
+        start = 0
+        while start < size:
+            chunk = f.read(YOUTUBE_UPLOAD_CHUNK)
+            end = start + len(chunk) - 1
+            try:
+                resp = httpx.put(
+                    session_url,
+                    headers={"Content-Type": "video/mp4",
+                             "Content-Length": str(len(chunk)),
+                             "Content-Range": f"bytes {start}-{end}/{size}"},
+                    content=chunk, timeout=180)
+            except Exception as e:
+                raise ValueError(f"Gagal mengirim chunk video: {e}")
+            if resp.status_code in (200, 201):
+                video_id = (resp.json() or {}).get("id")
+                break
+            if resp.status_code != 308:
+                raise ValueError(
+                    f"YouTube menolak chunk upload (HTTP {resp.status_code})")
+            start = end + 1
+    if not video_id:
+        raise ValueError("Upload selesai tapi YouTube tidak mengembalikan video id.")
+    return {"video_id": video_id,
+            "url": f"https://www.youtube.com/shorts/{video_id}"}
+
+
+def _is_shorts_schedule(conn, project: dict, sched: dict, account_id: int) -> bool:
+    """True bila jadwal ini adalah jadwal Shorts YouTube: nama/tugas
+    menyebut 'short' DAN (menyebut 'youtube' ATAU project punya koneksi
+    YouTube yang efektif). Heuristik eksplisit — jadwal Shorts yang
+    dibuat otomatis (bootstrap) maupun yang dibuat owner manual
+    ('Daily Short', 'Shorts ...') sama-sama dikenali."""
+    text = ((sched.get("name") or "") + " " + (sched.get("task") or "")).lower()
+    if "short" not in text:
+        return False
+    if "youtube" in text:
+        return True
+    effective = project_connections_for(conn, project["id"], account_id,
+                                        platform="youtube")
+    return any(c.get("status") == "connected" for c in effective)
+
+
+def _shorts_video_task_title(run_date: str, sched_name: str) -> str:
+    return f"{SHORTS_VIDEO_TASK_PREFIX}{run_date} — {sched_name}"
+
+
+def _create_shorts_video_task(conn, project: dict, sched: dict, account_id: int,
+                              run_date: str):
+    """Buat task video untuk satu jalan Shorts (idempotent per tanggal +
+    nama jadwal). `conn` koneksi terbuka milik pemanggil. Kembalikan task
+    yang dibuat atau None bila sudah ada."""
+    title = _shorts_video_task_title(run_date, sched["name"])
+    existing = conn.execute(
+        "SELECT id FROM tasks WHERE project_id = ? AND title = ?",
+        (project["id"], title)).fetchone()
+    if existing:
+        return None
+    agent = assign_agent_for_kind(conn, project["id"], "video")
+    cur = conn.execute(
+        "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+        "VALUES (?, ?, 'video', ?, ?, ?)",
+        (project["id"], title, agent["id"] if agent else None, now_iso(), now_iso()))
+    return {"id": cur.lastrowid, "title": title,
+            "agent_id": agent["id"] if agent else None}
+
+
+def _create_shorts_publish_task(project_id: int):
+    """Buat task publish untuk video Short yang sudah jadi (idempotent
+    per tanggal — satu Short per hari per project untuk rantai otomatis;
+    publish manual tetap bisa lewat task publish biasa)."""
+    today = utcnow().date().isoformat()
+    title = f"{SHORTS_PUBLISH_TASK_PREFIX}{today} ke YouTube"
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id FROM tasks WHERE project_id = ? AND title = ?",
+            (project_id, title)).fetchone()
+        if existing:
+            return None
+        agent = assign_agent_for_kind(conn, project_id, "publish")
+        cur = conn.execute(
+            "INSERT INTO tasks (project_id, title, kind, agent_id, created_at, updated_at) "
+            "VALUES (?, ?, 'publish', ?, ?, ?)",
+            (project_id, title, agent["id"] if agent else None, now_iso(), now_iso()))
+        return {"id": cur.lastrowid, "title": title}
+
+
+def _publish_ready_video(task: dict, project: dict, account_id: int, ready: dict) -> dict:
+    """Upload video siap ke YouTube. Sukses -> {"ok": True, "video_id",
+    "url", "title"} (hasil dicatat: memory 'publish_result', statistik
+    posts +1, Log, inbox berisi link). Gagal -> {"ok": False, "reason"}.
+    Tidak ada koneksi OAuth -> {"ok": False, "waiting": True} (task
+    tetap pending — owner perlu Reauth/hubungkan dulu)."""
+    project_id = task["project_id"]
+    video_path = ready.get("path")
+    if not video_path or not os.path.isfile(video_path):
+        return {"ok": False, "waiting": True,
+                "reason": "video siap tercatat tapi file-nya tidak ada di disk"}
+    with connect() as conn:
+        effective = project_connections_for(conn, project_id, account_id,
+                                            platform="youtube")
+    oauth_rows = [c for c in effective
+                  if c.get("status") == "connected" and c.get("auth_method") == "oauth"]
+    if not oauth_rows:
+        return {"ok": False, "waiting": True,
+                "reason": "tidak ada koneksi YouTube OAuth yang bisa dipakai untuk upload"}
+    row = oauth_rows[0]
+    # Judul/deskripsi dari naskah terakhir (agent_result); fallback judul task.
+    title = (task.get("title") or "").replace(SHORTS_PUBLISH_TASK_PREFIX, "").strip()
+    description = ""
+    with connect() as conn:
+        draft_row = conn.execute(
+            "SELECT content FROM project_memory WHERE project_id = ? AND kind = 'agent_result' "
+            "ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
+    if draft_row and draft_row["content"]:
+        draft = draft_row["content"].strip()
+        first_line = draft.split("\n")[0].strip()
+        if first_line:
+            title = first_line
+        description = draft
+    niche = (project.get("niche") or "").lower()
+    made_for_kids = ("kids" in niche) or ("anak" in niche)
+    try:
+        result = youtube_upload_video(row, video_path, title, description,
+                                      privacy="unlisted", made_for_kids=made_for_kids)
+    except Exception as e:
+        return {"ok": False, "reason": str(e)[:200]}
+    video_id, url = result["video_id"], result["url"]
+    today = utcnow().date().isoformat()
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO project_memory (project_id, content, kind, created_at) "
+            "VALUES (?, ?, 'publish_result', ?)",
+            (project_id, json.dumps({
+                "task_id": task["id"], "video_id": video_id, "url": url,
+                "title": title, "privacy": "unlisted",
+                "made_for_kids": made_for_kids, "posted": True}), now_iso()))
+        conn.execute(
+            "INSERT INTO content_stats (project_id, date, views, likes, followers, posts) "
+            "VALUES (?, ?, 0, 0, 0, 1) ON CONFLICT(project_id, date) "
+            "DO UPDATE SET posts = posts + 1",
+            (project_id, today))
+    _leader_log(project_id,
+                f"Short ter-posting ke YouTube: '{title}' — {url} (video {video_id}, unlisted).")
+    inbox_message(account_id, project_id, "info",
+                  f"[Leader — {project['name']}] Short ter-posting: {title} — {url}",
+                  link_url=url)
+    return {"ok": True, "video_id": video_id, "url": url, "title": title}

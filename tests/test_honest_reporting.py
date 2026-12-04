@@ -4,7 +4,7 @@
 - Pesan inbox eskalasi menyebut data konkret (nama, alasan, retry)."""
 import sqlite3
 
-from conftest import make_project
+from conftest import make_project, second_user
 
 import app.routers.prompts as pr
 import app.routers.resources as res
@@ -105,11 +105,18 @@ def test_tick_empty_project_counts_zero_and_no_false_claims(client, owner):
 
 
 def test_chat_prompt_shows_real_unverified_status(client, owner, monkeypatch):
-    p = make_project(client, owner, name="Honest Snap Proj")
+    # Akun kedua yang masih bersih (4 Des 2026): tes ini bergantung pada
+    # "tidak ada koneksi YouTube 'connected' di akun" — akun owner sudah
+    # punya koneksi YouTube 'connected' sisa dari test_connections_providers
+    # (DomangWorld), dan bootstrap project baru menautkannya otomatis
+    # (jalur Shorts), sehingga koneksi unverified di bawah tidak lagi
+    # menjadi koneksi efektif project itu. Isolasi akun kedua memulihkan
+    # premis tes tanpa mengubah perilaku yang diuji.
+    u = second_user(client, owner, email="honest-snap@test.id")
+    p = make_project(client, u, name="Honest Snap Proj")
     pid = p["id"]
     conn = sqlite3.connect(settings.db_path)
-    acc = conn.execute("SELECT id FROM accounts WHERE email = 'owner@test.id'"
-                       ).fetchone()[0]
+    acc = client.get("/api/auth/me", headers=u).json()["id"]
     conn.execute(
         "INSERT INTO connections (account_id, platform, account_name, auth_method, "
         "status, created_at) VALUES (?, 'youtube', 'YT Belum Verif', 'api', "
@@ -119,9 +126,9 @@ def test_chat_prompt_shows_real_unverified_status(client, owner, monkeypatch):
     conn.close()
     r = client.post("/api/providers", json={
         "type": "openai", "name": "P", "base_url": "https://x.example/v1",
-        "api_key": "k", "models": "muse-spark"}, headers=owner)
+        "api_key": "k", "models": "muse-spark"}, headers=u)
     assert r.status_code == 200, r.text
-    r = client.get("/api/chatrooms", headers=owner)
+    r = client.get("/api/chatrooms", headers=u)
     rid = [c for c in r.json()["chatrooms"] if c.get("project_id") == pid][0]["id"]
     seen = {}
 
@@ -131,7 +138,7 @@ def test_chat_prompt_shows_real_unverified_status(client, owner, monkeypatch):
 
     monkeypatch.setattr(pr.httpx, "post", fake_post)
     r = client.post(f"/api/chatrooms/{rid}/messages",
-                    json={"body": "Apakah YouTube sudah terhubung?"}, headers=owner)
+                    json={"body": "Apakah YouTube sudah terhubung?"}, headers=u)
     assert r.status_code == 200, r.text
     system = seen["system"]
     # Snapshot yang dikirim ke model mengandung status SEBENARNYA.
