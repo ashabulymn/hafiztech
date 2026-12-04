@@ -947,3 +947,14 @@ sekali tidak terbuka", baik lewat panel maupun perintah chatroom.
   render pesan; blob lama di-revoke sebelum render ulang).
 - Tes: 258 passed, 1 skipped (tidak ada tes backend baru — perubahan
   murni frontend; verifikasi via browser sungguhan setelah deploy).
+
+## Perubahan 4 Desember 2026 — Tata letak baris ketik chat
+
+Perintah user 08:20 WIB: tombol lampiran di kiri hanya ikon, tombol
+Send di kanan saja.
+
+- Baris ketik chatroom diubah: tombol lampiran (ikon penjepit kertas
+  SVG, tanpa teks) di kiri, kotak ketik di tengah, tombol Send di
+  kanan. ID elemen dan perilaku tidak berubah (klik ikon tetap membuka
+  pemilih file; chip lampiran + teks bantuan tetap seperti semula).
+- Tes: 258 passed, 1 skipped.

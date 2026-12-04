@@ -1249,8 +1249,8 @@ async function pageChatroom(page, id) {
     '<p class="muted small mt8" id="lb-save-result">Login dulu di browser lokal, lalu pilih platform dan simpan sesinya — cookie hanya diambil untuk platform yang dipilih, nilainya tidak pernah ditampilkan.</p></div>' +
     '<div class="card"><div id="chat-video-indicator" class="alert amber mt8" style="display:' + ((room.media_jobs || []).length ? "block" : "none") + '">Membuat video… video akan dikirim di sini bila selesai.</div>' +
     '<div class="chat-box" id="chat-box" style="max-height:56vh;overflow-y:auto">' + msgsHtml + '</div>' +
-    '<div class="row mt16"><textarea id="chat-input" rows="2" style="flex:1;resize:vertical" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off"></textarea>' +
-    '<button class="btn secondary" id="chat-attach" title="Lampirkan file">Attach</button>' +
+    '<div class="row mt16"><button class="btn secondary" id="chat-attach" title="Lampirkan file" aria-label="Lampirkan file" style="padding:8px 10px;line-height:0"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>' +
+    '<textarea id="chat-input" rows="2" style="flex:1;resize:vertical" placeholder="Tulis pesan... (mis. “buatkan project X”, “semua accept dan otomatis”)" autocomplete="off"></textarea>' +
     '<button class="btn" id="chat-send">Send</button></div>' +
     '<input type="file" id="chat-files" multiple style="display:none">' +
     '<div id="chat-chips" class="mt8"></div>' +
