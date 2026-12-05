@@ -2167,9 +2167,23 @@ Yang diubah (`app/vo.py`):
 
 ### Verifikasi live sesudah deploy
 
-(MENUNGGU — diisi sesudah push + auto-deploy; cek: /health 200, lalu
-leader tick manual POST /api/projects/1/leader/tick dan status task 19 +
-apakah scene terbentuk.)
+TERVERIFIKASI 5 Des 2026 ~23:05 WIB (push commit
+`0409fcb3b854072e948b84e8fda5a2757eb59f17`, auto-deploy; /health 200).
+Tick manual `POST /api/projects/1/leader/tick` (~23:04 WIB): checked 10,
+0 dijalankan, 2 gagal, 1 butuh owner. **Kode baru TERBUKTI jalan di live:**
+task 19 revision 0 -> 1 (pertama kalinya revision naik — sebelumnya rev 0
+sesudah 15+ gagal) dan Log membawa kalimat baru "naskah long-form tidak
+berisi daftar scene JSON yang valid — percobaan ke-1 dari 3 (status:
+pending)". **TAPI scene BELUM terbentuk:** model tetap mengembalikan
+hanya baris Judul pada percobaan pertama DAN perbaikan (memory id 84/85,
+masing-masing 64 karakter: "The Blue Puddle" dan "The Red Balloon |
+Learn RED with Domang!"). Task 19 tetap pending (rev 1); sesuai desain,
+bila 2 tick berikutnya juga gagal, task jadi needs_owner + inbox urgent.
+Penyebab di sisi model BELUM dapat ditentukan dari data yang ada
+(dugaan: degradasi provider — kalimat error "Sorry, I ran into a
+problem..." muncul 11x di memory hari ini; atau prompt sistem yang
+terlalu panjang untuk model ini). TIDAK dipaksa berulang — satu tick
+manual sesuai perintah.
 
 ### Batasan jujur
 
