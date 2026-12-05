@@ -27,23 +27,35 @@ COPY . .
 COPY remotion-domang/fonts/*.ttf /usr/share/fonts/truetype/domang/
 RUN fc-cache -f && fc-list | grep -i "fredoka" && fc-list | grep -i "baloo 2"
 RUN cd /app/remotion-domang && npm ci --no-audit --no-fund
-# Piper TTS (5 Des 2026, TEST — perintah owner): 2 model suara Inggris
-# medium (~60 MB per file) dari rhasspy/piper-voices diunduh saat build
+# Piper TTS (5 Des 2026, TEST — perintah owner): 9 model suara Inggris
+# medium (~63 MB per file) dari rhasspy/piper-voices diunduh saat build
 # ke /app/piper-voices/ — TIDAK masuk repo git supaya repo publik tidak
-# membengkak 120 MB; diunduh ulang tiap build dari HuggingFace (butuh
-# jaringan saat build — sama seperti npm di atas). lessac = laki-laki,
-# amy = perempuan; pemetaan speaker->model HANYA untuk tes (app/vo.py
-# PIPER_VOICES) — BUKAN voice terkunci Domang. Repo piper-voices
+# membengkak; diunduh ulang tiap build dari HuggingFace (butuh jaringan
+# saat build — sama seperti npm di atas). Satu model per karakter
+# (pemetaan TES di app/vo.py PIPER_VOICES) — BUKAN voice terkunci Domang.
+# KOREKSI 5 Des 2026: "lessac" yang dulu dipasang sebagai suara LAKI-LAKI
+# ternyata PEREMPUAN (pembicara Catherine Byers, Blizzard 2013) — modelnya
+# DIHAPUS dari daftar ini dan pemetaannya dibangun ulang dari pengukuran
+# nada (median F0, YIN + autokorelasi, dari sampel resmi piper-samples):
+# laki-laki joe 93 / norman 102 / john 114 / mike 120 / bryce 129 Hz,
+# sam 147 Hz (suara non-biner by design — androgini, untuk Ganesha bayi);
+# perempuan kathleen 147 / amy 187 / hifi_tts_92 207 Hz. Model
+# multi-speaker (arctic, libritts, vctk, dsb.) TIDAK dipakai — kode tidak
+# punya dukungan --speaker. Lisensi: CC0/domain publik kecuali
+# hifi_tts_92 (CC BY 4.0 — butuh atribusi) dan amy (Mimic3 — per repo).
+# DITOLAK: ryan + hfc_male/hfc_female (CC BY-NC-SA — non-komersial,
+# bertentangan dengan target monetisasi YPP channel). Repo piper-voices
 # berlisensi MIT (frontmatter README di HuggingFace).
 RUN mkdir -p /app/piper-voices && cd /app/piper-voices && \
-    for m in lessac amy; do \
+    for m in joe bryce hifi_tts_92 mike john kathleen amy norman sam; do \
       curl -fsSL -o "en_US-$m-medium.onnx" \
         "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/$m/medium/en_US-$m-medium.onnx" && \
       curl -fsSL -o "en_US-$m-medium.onnx.json" \
         "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/$m/medium/en_US-$m-medium.onnx.json"; \
     done && ls -la /app/piper-voices/ && \
-    test -s /app/piper-voices/en_US-lessac-medium.onnx && \
-    test -s /app/piper-voices/en_US-amy-medium.onnx
+    for m in joe bryce hifi_tts_92 mike john kathleen amy norman sam; do \
+      test -s "/app/piper-voices/en_US-$m-medium.onnx" || exit 1; \
+    done
 ENV HAFIZTECH_DB=/app/data/hafiztech.db
 ENV HAFIZTECH_HOST=0.0.0.0
 ENV HAFIZTECH_PORT=8000

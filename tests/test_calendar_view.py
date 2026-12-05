@@ -122,15 +122,24 @@ def test_tick_creates_one_prep_task_and_priority_marks(client, owner):
     assert tasks[0][1] == "plan"
     assert tasks[0][2] is not None  # ter-assign ke Planner
     # Mark priority hijau 3 hari sebelum event.
+    # CATATAN 5 Des 2026: hitung HANYA mark untuk event ini (filter judul)
+    # — seed tanggal nyata (mis. Harbolnas 12 Des) ikut masuk horizon
+    # 7 hari tick begitu "today" mencapai 5 Des, dan mark-nya (judul
+    # "Persiapan Harbolnas") menumpang di tanggal yang sama. Tanpa filter
+    # judul, tes ini rapuh terhadap tanggal (lolos saat today <= 4 Des,
+    # gagal mulai 5 Des) padahal perilaku tick-nya benar.
     ev = date.fromisoformat(ev_date)
     for delta in (3, 2, 1):
         d = (ev - timedelta(days=delta)).isoformat()
         n = conn.execute(
             "SELECT COUNT(*) FROM calendar_events WHERE project_id = ? AND date = ? "
-            "AND kind = 'priority' AND source = 'leader'", (pid, d)).fetchone()[0]
+            "AND kind = 'priority' AND source = 'leader' "
+            "AND title = 'Persiapan Uji Event Lima Hari'", (pid, d)).fetchone()[0]
         assert n == 1, f"tidak ada mark priority untuk {d}"
     conn.close()
     # Tick kedua: TIDAK menduplikasi task maupun mark.
+    # (Filter judul — alasan sama seperti di atas: mark seed Harbolnas
+    # ikut terhitung bila dihitung semua.)
     _tick(client, owner, pid)
     conn = _db()
     n_tasks = conn.execute(
@@ -138,7 +147,8 @@ def test_tick_creates_one_prep_task_and_priority_marks(client, owner):
         (pid, title)).fetchone()[0]
     n_marks = conn.execute(
         "SELECT COUNT(*) FROM calendar_events WHERE project_id = ? "
-        "AND kind = 'priority' AND source = 'leader'", (pid,)).fetchone()[0]
+        "AND kind = 'priority' AND source = 'leader' "
+        "AND title = 'Persiapan Uji Event Lima Hari'", (pid,)).fetchone()[0]
     conn.close()
     assert n_tasks == 1
     assert n_marks == 3
@@ -157,9 +167,13 @@ def test_tick_ignores_past_events(client, owner):
     n = conn.execute(
         "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND title LIKE 'Persiapan Event Lewat%'",
         (pid,)).fetchone()[0]
+    # Hitung HANYA mark untuk event yang lewat (filter judul) — mark seed
+    # (mis. Harbolnas 12 Des, masuk horizon 7 hari sejak today 5 Des)
+    # bukan bukti tick menyentuh event yang lewat.
     m = conn.execute(
         "SELECT COUNT(*) FROM calendar_events WHERE project_id = ? "
-        "AND kind = 'priority' AND source = 'leader'", (pid,)).fetchone()[0]
+        "AND kind = 'priority' AND source = 'leader' "
+        "AND title LIKE 'Persiapan Event Lewat%'", (pid,)).fetchone()[0]
     conn.close()
     assert n == 0
     assert m == 0

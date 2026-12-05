@@ -52,7 +52,7 @@ def fake_piper(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
     voices = tmp_path / "voices"
     voices.mkdir()
-    for model in (vo_mod.PIPER_MODEL_MALE, vo_mod.PIPER_MODEL_FEMALE):
+    for model in vo_mod.PIPER_MODELS:
         (voices / f"{model}.onnx").write_bytes(b"FAKE-ONNX")
         (voices / f"{model}.onnx.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(vo_mod, "PIPER_VOICES_DIR", str(voices))
@@ -61,23 +61,54 @@ def fake_piper(monkeypatch, tmp_path):
 
 # ---------------------------------------------------------------- saklar + pemetaan
 def test_piper_mapping_covers_all_speakers_and_is_test_only():
-    # Semua 9 speaker punya pemetaan tes; nilainya HANYA 2 model tes.
+    # Semua 9 speaker punya pemetaan tes; nilainya 9 model BERBEDA
+    # (satu per karakter — koreksi 5 Des 2026, sebelumnya 9 -> 2).
     assert set(vo_mod.PIPER_VOICES) == set(vo_mod.VOICES)
-    assert set(vo_mod.PIPER_VOICES.values()) <= {
-        vo_mod.PIPER_MODEL_MALE, vo_mod.PIPER_MODEL_FEMALE}
-    assert vo_mod.PIPER_VOICES["Domang"] == vo_mod.PIPER_MODEL_MALE
-    assert vo_mod.PIPER_VOICES["Seroja"] == vo_mod.PIPER_MODEL_FEMALE
-    assert vo_mod.PIPER_VOICES["Ria"] == vo_mod.PIPER_MODEL_FEMALE
+    assert len(set(vo_mod.PIPER_VOICES.values())) == 9
+    assert set(vo_mod.PIPER_VOICES.values()) == set(vo_mod.PIPER_MODELS)
+    assert vo_mod.PIPER_VOICES["Narrator"] == "en_US-joe-medium"
+    assert vo_mod.PIPER_VOICES["Domang"] == "en_US-bryce-medium"
+    assert vo_mod.PIPER_VOICES["Seroja"] == "en_US-hifi_tts_92-medium"
+    assert vo_mod.PIPER_VOICES["Harmoni"] == "en_US-mike-medium"
+    assert vo_mod.PIPER_VOICES["Tesso"] == "en_US-john-medium"
+    assert vo_mod.PIPER_VOICES["Ria"] == "en_US-kathleen-medium"
+    assert vo_mod.PIPER_VOICES["Lisa"] == "en_US-amy-medium"
+    assert vo_mod.PIPER_VOICES["Imbo"] == "en_US-norman-medium"
+    assert vo_mod.PIPER_VOICES["Ganesha"] == "en_US-sam-medium"
+    # KOREKSI 5 Des 2026: lessac ternyata PEREMPUAN (Catherine Byers) —
+    # tidak boleh ada lagi di pemetaan mana pun.
+    assert "en_US-lessac-medium" not in vo_mod.PIPER_VOICES.values()
+    assert "en_US-lessac-medium" not in vo_mod.PIPER_MODELS
     # Pemetaan tes TIDAK mengubah voice ID terkunci Shortwave.
     assert vo_mod.VOICES["Domang"] == "avocado_v2:vdc_NOID72"
     assert vo_mod.VOICES["Narrator"] == "avocado_v2:MAI_03"
 
 
+def test_piper_dockerfile_vendors_every_mapped_model():
+    """Dockerfile mengunduh persis model yang dipetakan (tidak kurang,
+    tidak lebih) — dan lessac tidak ada lagi di daftar unduhan.
+    Daftar model ada di loop `for m in ...` (bukan literal
+    `en_US-<nama>-medium`, karena URL memakai variabel `$m`)."""
+    import re
+    from pathlib import Path
+
+    dockerfile = Path(__file__).resolve().parent.parent / "Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8")
+    loops = re.findall(r"for m in ([a-z0-9_ ]+); do", text)
+    in_docker = {name for loop in loops for name in loop.split()}
+    mapped = {m.removeprefix("en_US-").removesuffix("-medium")
+              for m in vo_mod.PIPER_VOICES.values()}
+    assert loops, "tidak ada loop `for m in ...` di Dockerfile"
+    assert mapped <= in_docker, f"model terpetakan tapi tidak di-Dockerfile: {mapped - in_docker}"
+    assert "lessac" not in in_docker
+    assert in_docker == mapped, f"Dockerfile mengunduh model di luar pemetaan: {in_docker - mapped}"
+
+
 def test_piper_model_for_voice_and_length_scale():
     model, speaker = vo_mod.piper_model_for_voice("avocado_v2:vdc_NOID72")
-    assert (model, speaker) == (vo_mod.PIPER_MODEL_MALE, "Domang")
+    assert (model, speaker) == ("en_US-bryce-medium", "Domang")
     model, speaker = vo_mod.piper_model_for_voice("avocado_v2:qvd_03323")
-    assert (model, speaker) == (vo_mod.PIPER_MODEL_FEMALE, "Seroja")
+    assert (model, speaker) == ("en_US-hifi_tts_92-medium", "Seroja")
     with pytest.raises(ValueError):
         vo_mod.piper_model_for_voice("avocado_v2:tidak-ada")
     assert vo_mod.piper_length_scale(65) == pytest.approx(100 / 65)
@@ -108,7 +139,7 @@ def test_synthesize_piper_line_end_to_end(monkeypatch, fake_piper, tmp_path):
     out = tmp_path / "line.mp3"
     got = vo_mod.synthesize_vo_line(
         "Look, a red balloon!", "avocado_v2:vdc_NOID72", 70, out)
-    assert got == f"piper:{vo_mod.PIPER_MODEL_MALE}"
+    assert got == "piper:en_US-bryce-medium"
     assert out.is_file() and out.stat().st_size > 0
     dur = vo_mod.measure_duration(out)
     assert dur is not None and abs(dur - 0.5) < 0.2
@@ -140,7 +171,9 @@ def test_check_piper_synthesis_ok_and_missing(monkeypatch, fake_piper):
     monkeypatch.setenv("HAFIZTECH_VO_PROVIDER", "piper")
     ok, detail = vo_mod.check_piper_synthesis()
     assert ok is True
-    assert "lessac" in detail and "mean_volume" in detail
+    assert "joe" in detail and "mean_volume" in detail
+    assert "model terpasang (9)" in detail
+    assert "bryce" in detail and "hifi_tts_92" in detail
     assert "AKTIF" in detail
     # Tanpa biner piper di PATH -> gagal jujur.
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
@@ -167,7 +200,8 @@ def test_check_tool_piper_endpoint(client, owner, monkeypatch, fake_piper):
     body = r.json()
     assert body["available"] is True
     assert body["version"] == "piper 1.9.0"
-    assert "lessac" in body["detail"] and "mean_volume" in body["detail"]
+    assert "joe" in body["detail"] and "mean_volume" in body["detail"]
+    assert "model terpasang (9)" in body["detail"]
     # Tool Shortwave tetap unavailable walau Piper ada.
     r = client.post("/api/tools", json={
         "name": "TTS (Shortwave)", "kind": "audio", "detail": "x",

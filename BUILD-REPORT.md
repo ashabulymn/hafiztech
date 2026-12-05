@@ -1881,3 +1881,157 @@ belum diaktifkan (HAFIZTECH_VO_PROVIDER=shortwave — default)". /health
 200 (smtp+oauth true). Satu cek pertama setelah deploy masih
 menjawab kode lama (available false) — deploy belum selesai saat itu,
 bukan cacat check.
+
+## Tambahan 5 Desember 2026 — Piper: 1 suara per karakter + KOREKSI lessac (perintah owner 08:33 WIB)
+
+**Perintah owner:** "Tolong tambah beberapa suara lain dan sesuaikan dengan
+masing-masing karakter gajah. Buatkan contoh suaranya" — lanjutan build
+Piper: 9 karakter Domang's World masing-masing punya suara sendiri
+(1 file contoh per karakter). Tetap TES — saklar
+`HAFIZTECH_VO_PROVIDER` default `'shortwave'` (Piper TIDAK aktif);
+owner memutuskan iya/tidak nanti setelah mendengar.
+
+### KOREKSI PENTING — "lessac" ternyata PEREMPUAN
+
+Build Piper pertama (03:06 WIB) memasang `en_US-lessac-medium` sebagai
+suara LAKI-LAKI dan memetakan keenam karakter laki-laki ke sana, lalu
+contoh `piper-sample-lessac.mp3` disampaikan ke owner sebagai suara
+laki-laki. Itu SALAH. Verifikasi 5 Des 2026 08:xx WIB: pembicara dataset
+Lessac (Blizzard 2013, CSTR Edinburgh) adalah **Catherine Byers —
+perempuan** ("biography of her"), dan pengukuran nada median (YIN +
+autokorelasi, dua estimator independen, sampel resmi piper-samples)
+menguatkan: lessac ~188 Hz — di klaster perempuan (amy 187, hfc_female
+199, ljspeech 200 Hz), jauh di atas laki-laki (93–147 Hz). Model
+`lessac` DIHAPUS dari Dockerfile + pemetaan; file contoh lama
+`piper-sample-lessac.mp3` diganti namanya menjadi
+`piper-sample-lessac-SUPERSEDED-female.mp3` supaya tidak membingungkan.
+Koreksi ini harus disampaikan ke owner secara eksplisit (ia mendengar
+lessac dengan label laki-laki). Pelajaran: jenis kelamin suara JANGAN
+diasumsikan dari nama model — verifikasi dari dataset + pengukuran nada.
+
+### Cara memilih 9 suara (terukur, bukan tebakan buta)
+
+Median F0 diukur dari sampel resmi piper-samples (paragraf Wikipedia
+yang sama untuk semua suara) dengan dua estimator independen (autokorelasi
++ YIN via aubio) — hasilnya cocok sampai ±10 Hz:
+
+| Model | Median F0 | Jenis | Lisensi |
+|---|---|---|---|
+| en_US-joe-medium | 93 Hz | laki-laki | CC0 |
+| en_US-norman-medium | 102 Hz | laki-laki | domain publik (Librivox) |
+| en_US-john-medium | 114 Hz | laki-laki | domain publik (Librivox) |
+| en_US-mike-medium | 120 Hz | laki-laki | CC0 |
+| en_US-bryce-medium | 129 Hz | laki-laki | domain publik |
+| en_US-sam-medium | 147 Hz | NON-BINER by design | Apache 2.0 |
+| en_US-kathleen-medium | 147 Hz | perempuan | CC0 |
+| en_US-amy-medium | 187 Hz | perempuan | Mimic3 (per repo — tidak dirinci di model card) |
+| en_US-hifi_tts_92-medium | 207 Hz | perempuan (Cori Samuel, "her recordings") | CC BY 4.0 (butuh atribusi) |
+
+Pemetaan (urutan nada relatif mengikuti Voice Bible — Domang tertinggi
+laki-laki, Narrator terendah, Seroja tertinggi perempuan, Ria terendah
+perempuan):
+
+| Karakter | Model Piper | Alasan singkat |
+|---|---|---|
+| Narrator | en_US-joe-medium (93 Hz) | laki-laki TERDALAM — narator mid-low, tenang |
+| Domang | en_US-bryce-medium (129 Hz) | laki-laki TERTINGGI yang jelas laki-laki — anak 4 thn, paling ceria |
+| Seroja | en_US-hifi_tts_92-medium (207 Hz) | perempuan TERTINGGI — bayi perempuan, paling tinggi + lembut |
+| Harmoni | en_US-mike-medium (120 Hz) | laki-laki menengah-atas, cerah — anak 8 thn musikal |
+| Tesso | en_US-john-medium (114 Hz) | laki-laki menengah, mantap — pemuda 18 thn percaya diri |
+| Ria | en_US-kathleen-medium (147 Hz) | perempuan TERENDAH — ibu 55 thn, dalam + lambat + menenangkan |
+| Lisa | en_US-amy-medium (187 Hz) | perempuan menengah — bibi 45 thn, hangat, lebih cerah dari Ria |
+| Imbo | en_US-norman-medium (102 Hz) | laki-laki menengah-bawah, ceria — anak 15 thn |
+| Ganesha | en_US-sam-medium (147 Hz) | TERTINGGI yang tersisa + androgini — bayi laki-laki, kata tunggal, paling lambat; sam adalah suara NON-BINER by design (Accenture), dipakai karena paling dekat dengan "sangat tinggi dan lembut" — owner menilai dari contohnya |
+
+DITOLAK dengan alasan tercatat: `ryan` + `hfc_male`/`hfc_female`
+(CC BY-NC-SA — non-komersial, bertentangan dengan target monetisasi
+YPP channel); `kusal`/`reza_ibrahim` (lisensi/aksen tidak jelas);
+semua model multi-speaker (`arctic`, `l2arctic`, `libritts`,
+`libritts_r`, `aru`, `semaine`, `vctk` — kode tidak punya dukungan
+`--speaker`). Semua suara dewasa — TIDAK ADA suara anak di katalog
+Piper; Domang (4 thn, target Shortwave ~352 Hz) tetap akan terdengar
+seperti laki-laki dewasa muda. Lisensi hifi_tts_92 (CC BY 4.0) butuh
+atribusi bila dipakai produksi (cantumkan di deskripsi video).
+
+### Yang berubah (kode)
+
+- `Dockerfile`: daftar unduh 2 model -> 9 model (joe, bryce,
+  hifi_tts_92, mike, john, kathleen, amy, norman, sam); lessac DIHAPUS.
+  Ukuran: 9 x ~63,2 MB = **~569 MB model di image** (sebelumnya ~126 MB
+  untuk 2 model) — image bertambah bersih **~443 MB** + ~50 MB
+  piper-tts/onnxruntime (sudah ada sejak build pertama).
+- `app/vo.py`: `PIPER_VOICES` 9 karakter -> 9 model (satu per karakter);
+  konstanta lama `PIPER_MODEL_MALE`/`PIPER_MODEL_FEMALE` dihapus,
+  diganti `PIPER_MODELS` (tuple 9 nama). `check_piper_synthesis()`
+  sekarang menyebut daftar 9 model terpasang di detailnya. Docstring
+  modul + `check_piper_synthesis` diperbarui (koreksi lessac).
+  Voice ID + speed Shortwave TIDAK BERUBAH; saklar default tetap
+  `'shortwave'`.
+- `seed_domang_murottal.py`: deskripsi tool "TTS (Piper)" diperbarui
+  (9 model + koreksi lessac).
+- `tests/test_piper_provider.py`: fixture `fake_piper` membuat model
+  palsu untuk SEMUA `PIPER_MODELS`; tes pemetaan menegaskan 9 model
+  berbeda + lessac tidak ada di mana pun; tes baru
+  `test_piper_dockerfile_vendors_every_mapped_model` (Dockerfile
+  mengunduh persis model yang dipetakan — tidak kurang, tidak lebih);
+  ekspektasi `check_piper_synthesis` + endpoint check diperbarui
+  (model Narrator sekarang `joe`, detail menyebut "model terpasang (9)").
+
+### File contoh untuk didengar (9 file, disintesis di VM agent)
+
+Sama seperti sebelumnya: model yang SAMA + fungsi pipeline yang SAMA
+(`vo_mod.synthesize_vo_line`, speed karakter dari Voice Bible) + kalimat
+yang SAMA ("Look, a red balloon!") — dibuat di VM (x86-64) karena file
+dari container tidak bisa diambil; Piper offline deterministik, jadi
+audio = output container bila saklar aktif.
+
+- `~/workspace/hafiztech/piper-sample-narrator.mp3` — joe, speed 65
+  (length-scale 1,54): 2,79 dtk, mean_volume -18,5 dB.
+- `~/workspace/hafiztech/piper-sample-domang.mp3` — bryce, speed 70
+  (length-scale 1,43): 2,76 dtk, mean_volume -15,7 dB.
+- `~/workspace/hafiztech/piper-sample-seroja.mp3` — hifi_tts_92, speed 60
+  (length-scale 1,67): 1,88 dtk, mean_volume -15,6 dB.
+- `~/workspace/hafiztech/piper-sample-harmoni.mp3` — mike, speed 65
+  (length-scale 1,54): 2,04 dtk, mean_volume -14,5 dB.
+- `~/workspace/hafiztech/piper-sample-tesso.mp3` — john, speed 65
+  (length-scale 1,54): 2,91 dtk, mean_volume -17,7 dB.
+- `~/workspace/hafiztech/piper-sample-ria.mp3` — kathleen, speed 80
+  (length-scale 1,25): 1,68 dtk, mean_volume -14,1 dB.
+- `~/workspace/hafiztech/piper-sample-lisa.mp3` — amy, speed 80
+  (length-scale 1,25): 2,28 dtk, mean_volume -16,9 dB.
+- `~/workspace/hafiztech/piper-sample-imbo.mp3` — norman, speed 65
+  (length-scale 1,54): 2,44 dtk, mean_volume -17,2 dB.
+- `~/workspace/hafiztech/piper-sample-ganesha.mp3` — sam, speed 45
+  (length-scale 2,00, dijepit): 3,42 dtk, mean_volume -18,3 dB.
+  (Paling panjang — sesuai speed 45 yang paling lambat.)
+
+File lama: `piper-sample-lessac.mp3` -> `piper-sample-lessac-SUPERSEDED-female.mp3`
+(mislabeled, jangan dipakai); `piper-sample-amy.mp3` (speed 60, tes Seroja)
+-> `piper-sample-amy-SUPERSEDED.mp3` (digantikan `piper-sample-lisa.mp3`,
+amy pada speed Lisa 80).
+
+### Tes + verifikasi live
+
+- Full suite: **348 passed, 1 skipped, 6 warnings, 813 dtk** (5 Des 2026,
+  kondisi bersih — 347 sebelumnya + 1 tes baru
+  `test_piper_dockerfile_vendors_every_mapped_model`; tes pemetaan
+  diperbarui ke 9 model berbeda + lessac dilarang).
+- Dua kegagalan di run pertama (BUKAN dari perubahan ini): 2 tes kalender
+  (`test_tick_creates_one_prep_task_and_priority_marks`,
+  `test_tick_ignores_past_events`) gagal karena tanggal — begitu "today"
+  (UTC) mencapai 5 Des, Harbolnas 12 Des masuk horizon 7 hari tick dan
+  mark-nya menumpang di hitungan tes yang tidak memfilter judul. Tes itu
+  lolos saat today <= 4 Des dan akan gagal untuk siapa pun yang menjalankan
+  suite mulai 5 Des, di tree mana pun. Perbaikan (hanya di TES, logika
+  produksi tidak disentuh): hitungan mark difilter berdasarkan judul
+  event yang diuji — maksud tes (tick membuat persiapan untuk event yang
+  diuji; tick mengabaikan event yang lewat) tidak berubah. Plus 1 tes
+  baru saya sendiri yang salah baca Dockerfile (loop `for m in ...`
+  memakai variabel `$m`, bukan nama literal) — diperbaiki ke parsing
+  daftar loop.
+- `node --check app/static/app.js` lolos. Sintesis NYATA 9 contoh di VM
+  dengan biner + model asli: semua lolos audibilitas (lihat tabel di atas).
+
+### Verifikasi live sesudah deploy
+
+(DIISI SETELAH PUSH — placeholder sampai laporan akhir.)

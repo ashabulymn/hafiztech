@@ -31,23 +31,25 @@ yang diminta, tanpa pesan fallback di stderr; substitusi = gagal, output
 dihapus). JANGAN PERNAH memakai ``placeholder_tone`` sebagai VO palsu.
 
 PIPER — PROVIDER TES (5 Des 2026, perintah owner "Coba pasang dan test.
-Iya tidaknya nanti"): Piper (onnx, offline) ADALAH satu-satunya mesin TTS
-yang bisa jalan di container ARM64, jadi ia dipasang sebagai ALTERNATIF
-dengan saklar env ``HAFIZTECH_VO_PROVIDER`` (default "shortwave" = perilaku
-lama di atas; "piper" = sintesis per baris via CLI ``piper``). Dua model
-Inggris medium di-vendor ke image di ``/app/piper-voices/``:
-``en_US-lessac-medium`` (laki-laki, dataset lessac) dan
-``en_US-amy-medium`` (perempuan, dataset amy), dari rhasspy/piper-voices
-(repo MIT; ukuran ~60 MB per model). Pemetaan speaker -> model
-(``PIPER_VOICES``) HANYA untuk tes — sembilan karakter dipetakan ke dua
-model itu, dan Piper TIDAK BOLEH diklaim sebagai suara Domang / Narrator /
-karakter mana pun: voice ID + speed TERKUNCI di atas tetap milik Shortwave
-dan tidak berubah. Sampai owner bilang "iya", Piper TIDAK PERNAH menjadi
-default dan tidak pernah dipakai tanpa saklar. Verifikasi Piper per baris:
-file mp3 ada + audibilitas volumedetect > -60 dB (aturan yang sama dengan
-VO Shortwave); gagal = ``NoTTSProviderError`` supaya eksekutor VO
-menyimpan skrip dan rantai lanjut tanpa VO (pola KaraokeSkipped — jangan
-pernah memblokir publish karena VO).
+Iya tidaknya nanti"; dipetakan per karakter 5 Des 2026 08:33 WIB):
+Piper (onnx, offline) ADALAH satu-satunya mesin TTS yang bisa jalan di
+container ARM64, jadi ia dipasang sebagai ALTERNATIF dengan saklar env
+``HAFIZTECH_VO_PROVIDER`` (default "shortwave" = perilaku lama di atas;
+"piper" = sintesis per baris via CLI ``piper``). Sembilan model Inggris
+medium di-vendor ke image di ``/app/piper-voices/`` (satu per karakter),
+dari rhasspy/piper-voices (repo MIT; ukuran ~63 MB per model). Pemetaan
+speaker -> model (``PIPER_VOICES``) HANYA untuk tes, dan Piper TIDAK
+BOLEH diklaim sebagai suara Domang / Narrator / karakter mana pun: voice
+ID + speed TERKUNCI di atas tetap milik Shortwave dan tidak berubah.
+KOREKSI 5 Des 2026: "lessac" yang dulu dipakai untuk semua laki-laki
+ternyata PEREMPUAN (Catherine Byers, Blizzard 2013) — modelnya dihapus
+dari image dan pemetaan dibangun ulang dari pengukuran nada (median F0).
+Sampai owner bilang "iya", Piper TIDAK PERNAH menjadi default dan tidak
+pernah dipakai tanpa saklar. Verifikasi Piper per baris: file mp3 ada +
+audibilitas volumedetect > -60 dB (aturan yang sama dengan VO Shortwave);
+gagal = ``NoTTSProviderError`` supaya eksekutor VO menyimpan skrip dan
+rantai lanjut tanpa VO (pola KaraokeSkipped — jangan pernah memblokir
+publish karena VO).
 """
 
 from __future__ import annotations
@@ -348,21 +350,44 @@ def vo_provider() -> str:
 # Piper — provider TES (5 Des 2026). BUKAN voice terkunci.
 # ---------------------------------------------------------------------------
 PIPER_VOICES_DIR = os.environ.get("PIPER_VOICES_DIR", "/app/piper-voices")
-PIPER_MODEL_MALE = "en_US-lessac-medium"      # laki-laki, dataset lessac
-PIPER_MODEL_FEMALE = "en_US-amy-medium"       # perempuan, dataset amy
 PIPER_SAMPLE_TEXT = "Look, a red balloon!"
 
-# Pemetaan TES speaker -> model Piper (9 karakter -> 2 model). Ini BUKAN
-# voice terkunci dan BUKAN suara karakter: hanya supaya rantai VO bisa
-# jalan end-to-end di container untuk dites owner. Jangan pernah menulis
-# nama karakter di laporan sebagai "suara Domang/Narrator" bila yang
-# dipakai adalah model Piper — sebut nama modelnya (lessac/amy).
+# 9 model Piper medium (satu per karakter) — di-vendor ke image di
+# /app/piper-voices/ (lihat Dockerfile). Daftar lengkap (urutan alfabet):
+PIPER_MODELS: tuple[str, ...] = (
+    "en_US-amy-medium", "en_US-bryce-medium", "en_US-hifi_tts_92-medium",
+    "en_US-joe-medium", "en_US-john-medium", "en_US-kathleen-medium",
+    "en_US-mike-medium", "en_US-norman-medium", "en_US-sam-medium",
+)
+
+# Pemetaan TES speaker -> model Piper (9 karakter -> 9 model, SATU per
+# karakter). Ini BUKAN voice terkunci dan BUKAN suara karakter: hanya
+# supaya rantai VO bisa jalan end-to-end di container untuk dites owner.
+# Dipilih 5 Des 2026 dari pengukuran nada (median F0, YIN + autokorelasi,
+# sampel resmi piper-samples) + profil Voice Bible: laki-laki joe 93 /
+# norman 102 / john 114 / mike 120 / bryce 129 Hz, sam 147 Hz (suara
+# NON-BINER by design — androgini, dipakai untuk Ganesha bayi karena
+# itu yang paling dekat dengan "sangat tinggi dan lembut"); perempuan
+# kathleen 147 / amy 187 / hifi_tts_92 207 Hz. Urutan nada relatif
+# mengikuti Voice Bible (Domang tertinggi laki-laki, Narrator terendah,
+# Seroja tertinggi perempuan, Ria terendah perempuan).
+# KOREKSI 5 Des 2026: "lessac" (dulu semua laki-laki) ternyata PEREMPUAN
+# (Catherine Byers, Blizzard 2013) — DIHAPUS dari pemetaan dan image.
+# Jangan pernah menulis nama karakter di laporan sebagai "suara
+# Domang/Narrator" bila yang dipakai adalah model Piper — sebut nama
+# modelnya. Lisensi: CC0/domain publik kecuali hifi_tts_92 (CC BY 4.0,
+# butuh atribusi) dan amy (Mimic3 — per repo); ryan + hfc_* DITOLAK
+# (CC BY-NC-SA — non-komersial, bertentangan dengan target YPP).
 PIPER_VOICES: dict[str, str] = {
-    "Narrator": PIPER_MODEL_MALE, "Domang": PIPER_MODEL_MALE,
-    "Harmoni": PIPER_MODEL_MALE, "Tesso": PIPER_MODEL_MALE,
-    "Imbo": PIPER_MODEL_MALE, "Ganesha": PIPER_MODEL_MALE,
-    "Seroja": PIPER_MODEL_FEMALE, "Ria": PIPER_MODEL_FEMALE,
-    "Lisa": PIPER_MODEL_FEMALE,
+    "Narrator": "en_US-joe-medium",
+    "Domang": "en_US-bryce-medium",
+    "Seroja": "en_US-hifi_tts_92-medium",
+    "Harmoni": "en_US-mike-medium",
+    "Tesso": "en_US-john-medium",
+    "Ria": "en_US-kathleen-medium",
+    "Lisa": "en_US-amy-medium",
+    "Imbo": "en_US-norman-medium",
+    "Ganesha": "en_US-sam-medium",
 }
 _VOICE_ID_TO_SPEAKER = {v: k for k, v in VOICES.items()}
 
@@ -450,7 +475,7 @@ def _synthesize_piper_line(text: str, voice_id: str, speed: int,
 
 
 def check_piper_synthesis(timeout: int = 120) -> tuple[bool, str]:
-    """Sintesis NYATA 1 baris contoh dengan model laki-laki (lessac).
+    """Sintesis NYATA 1 baris contoh dengan model Narrator (joe).
     Dipakai endpoint GET /api/tools/{id}/check untuk TTS (Piper) —
     supaya status 'available' berarti sintesis benar-benar jalan, bukan
     sekadar biner terpasang. Kembalikan (ok, detail). Detail menyebut
@@ -474,8 +499,10 @@ def check_piper_synthesis(timeout: int = 120) -> tuple[bool, str]:
             return False, (f"sintesis Piper jalan tapi hasil tidak lolos "
                            f"audibilitas ({detail}) — {active}")
         dur_s = f"{duration:.1f} dtk" if duration else "durasi tidak terbaca"
+        installed = ", ".join(sorted(set(PIPER_VOICES.values())))
         return True, (f"sintesis contoh '{PIPER_SAMPLE_TEXT}' berhasil "
-                      f"dengan model {model} ({dur_s}, {detail}) — {active}")
+                      f"dengan model {model} ({dur_s}, {detail}) — {active}; "
+                      f"model terpasang (9): {installed}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
