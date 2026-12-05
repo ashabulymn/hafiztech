@@ -282,6 +282,130 @@ def test_tick_lease_prevents_overlap(client, owner):
     assert "skipped" not in r.json()
 
 
+def _task_with_status(client, owner, pid, title, kind, status, age_minutes):
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": title, "kind": kind}, headers=owner)
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    old = (datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
+           ).isoformat(timespec="seconds")
+    conn = sqlite3.connect(settings.db_path)
+    conn.execute("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                 (status, old, tid))
+    conn.commit()
+    conn.close()
+    return tid
+
+
+def _task_row(tid):
+    conn = sqlite3.connect(settings.db_path)
+    row = conn.execute("SELECT status, revision FROM tasks WHERE id = ?",
+                       (tid,)).fetchone()
+    conn.close()
+    return row
+
+
+def _log_lines(pid):
+    conn = sqlite3.connect(settings.db_path)
+    rows = conn.execute("SELECT message FROM project_log WHERE project_id = ? ORDER BY id",
+                        (pid,)).fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def test_tick_resets_stale_running_task(client, owner, monkeypatch):
+    """Penjaga 5 Des 2026 (task 19 macet 'running' sejak 23:06 WIB):
+    task script 'running' berumur 20 menit direset ke pending + ada
+    baris Log — lalu dieksekusi tick yang SAMA (mock model) sampai done."""
+    _mock_model(monkeypatch)
+    p = make_project(client, owner, name="Stale Proj")
+    pid = p["id"]
+    tid = _task_with_status(client, owner, pid, "Naskah biasa 2026-12-08",
+                            "script", "running", 20)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)[0] == "done"
+    assert any("macet di status running" in m and "direset ke pending" in m
+               for m in _log_lines(pid))
+
+
+def test_tick_does_not_reset_fresh_running_task(client, owner, monkeypatch):
+    """Task 'running' berumur 2 menit (masih dalam eksekusi sah) TIDAK
+    direset — penjaga hanya menyentuh yang sudah >15 menit."""
+    _mock_model(monkeypatch)
+    p = make_project(client, owner, name="Fresh Proj")
+    pid = p["id"]
+    tid = _task_with_status(client, owner, pid, "Naskah biasa 2026-12-08",
+                            "script", "running", 2)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)[0] == "running"
+    assert not any("direset ke pending" in m for m in _log_lines(pid))
+
+
+def _insert_media_job(room_id, aid, tid, pid):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = sqlite3.connect(settings.db_path)
+    conn.execute(
+        "INSERT INTO media_jobs (chatroom_id, account_id, kind, prompt, status, "
+        "task_id, project_id, created_at, updated_at) VALUES (?, ?, 'video', ?, "
+        "'pending', ?, ?, ?, ?)",
+        (room_id, aid, "prompt video", tid, pid, now, now))
+    conn.commit()
+    conn.close()
+
+
+def test_tick_does_not_reset_video_task_with_active_media_job(client, owner, monkeypatch):
+    """Task video 'running' berumur 20 menit dengan media job pending
+    TIDAK direset — video sah menunggu poller (timeout job 30 menit)."""
+    _mock_model(monkeypatch)
+    p = make_project(client, owner, name="Video Stale Proj")
+    pid = p["id"]
+    tid = _task_with_status(client, owner, pid, "Video Shorts 2026-12-08",
+                            "video", "running", 20)
+    room = _project_room(client, owner, pid)
+    _insert_media_job(room["id"], _account_id(client, owner), tid, pid)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)[0] == "running"
+
+
+def test_tick_does_not_reset_task_with_active_media_job(client, owner, monkeypatch):
+    """Klausul media job berdiri sendiri: task script 'running' 20 menit
+    TAPI masih punya media job aktif -> TIDAK direset (belt and braces)."""
+    _mock_model(monkeypatch)
+    p = make_project(client, owner, name="Script Job Proj")
+    pid = p["id"]
+    tid = _task_with_status(client, owner, pid, "Naskah biasa 2026-12-08",
+                            "script", "running", 20)
+    room = _project_room(client, owner, pid)
+    _insert_media_job(room["id"], _account_id(client, owner), tid, pid)
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)[0] == "running"
+
+
+def test_tick_guarded_execution_parks_task_on_unexpected_error(client, owner, monkeypatch):
+    """Audit jalur return 5 Des 2026: eksekutor yang melempar exception
+    tak terduga (bukan kegagalan model biasa) TIDAK BOLEH meninggalkan
+    task di 'running' — tick menangkapnya, task kembali 'pending', dan
+    ada baris Log yang jujur."""
+    def _boom(account_id, system, user_text, timeout=90):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(services, "_call_chat_model", _boom)
+    p = make_project(client, owner, name="Boom Proj")
+    pid = p["id"]
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Naskah biasa 2026-12-08", "kind": "script"},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    r = client.post(f"/api/projects/{pid}/leader/tick", headers=owner)
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)[0] == "pending"
+    assert any("gagal tak terduga" in m for m in _log_lines(pid))
+
+
 def test_tick_refreshes_youtube_token(client, owner, monkeypatch):
     # Akun sendiri (bukan owner): koneksi oauth 'connected' di sini tidak
     # boleh mencemari tes YouTube lain yang menghitung koneksi owner.

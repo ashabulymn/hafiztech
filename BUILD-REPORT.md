@@ -2203,3 +2203,146 @@ manual sesuai perintah.
   reset manual) sebelum rantai lanjut; perbaikan ini tidak me-resetnya.
 - File VO `vo-2026-12-04.mp3` yang sudah terpasang (309 dtk) TIDAK
   diubah; judul Short 4 Des yang sudah terposting TIDAK diubah.
+
+## Tambahan 5 Desember 2026 — Naskah long-form per batch + penjaga task 'running' (perintah owner 23:32 WIB)
+
+Dua cacat lanjutan dari run long-form Sabtu 5 Des 19:00 WIB (diselidiki
+parent sebelum perintah, bukan dari nol):
+
+1. Model muse-spark via muse2api **gagal pada output panjang, bukan
+   karena prompt executor** — probe chatroom terkontrol malam itu:
+   jawaban pendek OK, JSON 2 scene OK, JSON 5 scene (2.265 karakter) OK
+   dan valid, JSON 12 scene GAGAL (hanya baris Judul, 27 karakter); sore
+   harinya lebih parah (13x error provider "Sorry, I ran into a problem
+   while responding. Please try again." sebagai draft, 19:17–20:22 WIB).
+   Ambang terbukti: 5 scene bisa, 12 scene tidak.
+2. Task 19 "Naskah Long-form 2026-12-05" **macet status 'running' sejak
+   23:06:53 WIB** — tick 23:06 memulainya, tick selesai 23:17 tanpa
+   pernah menyelesaikannya (tanpa memory baru, tanpa perubahan status,
+   tanpa baris log untuk task itu). Tick hanya mengambil task 'pending',
+   jadi task 19 tidak akan pernah dicoba lagi. Endpoint revise TIDAK
+   membantu (`task_revise` mempertahankan status — rev naik tapi tetap
+   'running').
+
+### Perbaikan 1 — Naskah long-form per batch kecil
+
+- `app/longform.py`: konstanta baru `LONGFORM_SCENES_PER_CALL = 5`
+  (angka yang TERBUKTI bisa — jangan pakai angka lain tanpa bukti) +
+  `batch_ranges(total=12, per_call=5)` -> `[(1, 5), (6, 10), (11, 12)]`.
+  `LONGFORM_MAX_SCENES = 12` TIDAK berubah.
+- `app/services.py` — `_lf_validate_batch(draft, start, end, need_title)`:
+  sukses bila `parse_scenes()` menghasilkan >= jumlah yang diminta
+  (diambil N pertama, dinomori ulang ke rentang batch); batch 1 wajib
+  membawa baris `Judul:` (regex `^Judul:`), batch berikutnya tidak.
+- `app/services.py` — `_lf_run_batches(account_id, make_system,
+  user_prompt, project_id)`: tiap batch memakai prompt JSON-only seperti
+  sebelumnya (baris 'Judul:' hanya di batch pertama; batch 2+ malah
+  dilarang eksplisit menulis Judul; tiap batch menyebut nomor scene yang
+  diminta); batch 2+ menerima scene sebelumnya sebagai JSON di user
+  prompt (kontinuitas cerita + penomoran bersambung); tiap batch
+  divalidasi sendiri + repair 1x bila gagal; hasil digabung jadi SATU
+  daftar scene lalu dikembalikan; bila satu batch gagal total (setelah
+  repair) -> error yang **menyebut nomor batch** ("batch scene 6–10
+  gagal: ..."); model mengembalikan None (timeout/error) di batch mana
+  pun -> transient (pending tanpa naik revisi, seperti dulu).
+- Cabang script long-form di `execute_agent_task` ditulis ulang:
+  sukses -> SATU `agent_result` berisi `Judul:` + blok json 12 scene,
+  divalidasi sekali lagi dengan `parse_scenes()` sebelum `_finish("done")`
+  (batch perantara TIDAK disimpan — QC membaca agent_result terbaru, jadi
+  menyimpan batch parsial akan membuat QC hanya melihat scene terakhir);
+  gagal -> `task_revise` + Log dengan nomor batch (rev 3 -> needs_owner +
+  inbox urgent, seperti sebelumnya). Jalur naskah non-long-form
+  (Shorts/dll) TIDAK berubah.
+
+### Perbaikan 2 — Penjaga task 'running' yang macet
+
+- `app/services.py` — `_reset_stale_running_tasks(conn, project_id)`
+  (dipanggil di awal content check tiap `leader_tick`, SEBELUM query
+  task pending): task non-video (`research`/`plan`/`script`/`content`/
+  `qc`/`voice`) yang 'running' lebih dari `STALE_RUNNING_MINUTES = 15`
+  direset ke 'pending' + dicatat di project_log ("Task '...' macet di
+  status running sejak ... — direset ke pending."). Angka 15 menit
+  diverifikasi dari kode: eksekusi sah terlama = 2 panggilan model x
+  timeout 90 dtk + overhead — jauh di bawah 15 menit. Guard HARUS sempit:
+  task video TIDAK PERNAH direset (sah menunggu media job — dicek dulu
+  `media_jobs` pending/running untuk task itu, mengikuti pola `_park()`);
+  task 'running' yang masih segar (<15 menit) tidak disentuh. Karena
+  guard berjalan di tick, task 19 otomatis terbebas pada tick berikutnya
+  — tanpa edit DB manual, tanpa endpoint baru.
+- `app/services.py` — `_execute_task_guarded(task, account_id,
+  project_id)`: membungkus kedua pemanggilan `execute_agent_task` di
+  tick (loop pending + loop failed). Bila eksekutor melempar exception
+  tak terduga (bukan kegagalan model biasa — itu sudah ditangani di
+  dalam eksekutor), task dikembalikan ke 'pending' HANYA bila status DB
+  masih 'running' + dicatat di Log ("eksekutor gagal tak terduga (...) —
+  task dikembalikan ke pending.").
+- Audit jalur return: SEMUA cabang executor (script/vo/qc/video/
+  assemble/publish) sudah berakhir di `_finish`/`_park`/UPDATE status
+  eksplisit — satu-satunya lubang adalah exception di tengah cabang
+  (mis. DB lock, `build_prompt` gagal, error sintesis di luar
+  `NoTTSProviderError`), yang kini ditutup oleh `_execute_task_guarded`
+  + penjaga 15 menit sebagai backstop.
+
+### Tes (baru 8, diubah 3)
+
+- `tests/test_longform_pipeline.py`: `test_batch_ranges`;
+  `test_longform_script_batches_merge_twelve_scenes` (mock 3 batch ->
+  SATU agent_result 12 scene, penomoran 1–12 bersambung, Judul hanya di
+  batch 1, tidak ada batch yang meminta >5 scene);
+  `test_longform_script_batch_failure_names_batch` (batch 2 gagal setelah
+  repair -> task pending rev 1, alasan + Log menyebut "batch scene
+  6–10", TIDAK ADA agent_result parsial); `test_longform_script_prompt_is_json_only`
+  ditulis ulang batch-aware; `test_longform_script_executor_repairs_prose_then_succeeds`
+  ditulis ulang (prosa batch 1 -> repair valid -> batch 2/3 valid ->
+  SATU agent_result 12 scene, 4 panggilan model);
+  `test_longform_chain_full_run_to_publish` disesuaikan: naskah kini
+  selalu 12 scene (bukan 2) — 12 task video, 12 media job 16:9, rakitan
+  12 klip.
+- `tests/test_leader_tick.py`: `test_tick_resets_stale_running_task`
+  (20 menit -> reset + Log + dieksekusi tick yang sama sampai done);
+  `test_tick_does_not_reset_fresh_running_task` (2 menit -> tetap
+  'running'); `test_tick_does_not_reset_video_task_with_active_media_job`
+  (video + media job pending -> tetap 'running');
+  `test_tick_does_not_reset_task_with_active_media_job` (script + media
+  job aktif -> tetap 'running');
+  `test_tick_guarded_execution_parks_task_on_unexpected_error`
+  (`_call_chat_model` melempar -> tick 200, task kembali 'pending', Log
+  "gagal tak terduga").
+
+### Tes + verifikasi live
+
+- Full suite: **362 passed, 1 skipped, 6 warnings (868 dtk)** — run
+  kedua; run pertama (865 dtk) melaporkan 3 gagal yang ketiganya
+  LOLOS saat dijalankan ulang terpisah (`test_due_longform_schedule_creates_chain_once`,
+  `test_longform_chain_full_run_to_publish`,
+  `test_vo_task_synthesizes_with_piper_when_enabled`) dan lolos juga
+  dalam run 5 file tetangga (75 passed) — flake/order-dependence di
+  bawah beban VM (load ~1,9), BUKAN cacat kode; run ulang penuh hijau
+  mengonfirmasi. (Catatan: suite pertama sesudah perbaikan batch juga
+  sempat gagal 1x di `test_longform_chain_full_run_to_publish` karena
+  tes itu masih mengasumsikan draft 2 scene — diperbaiki ke 12 scene,
+  lolos sesudahnya.)
+- `node --check app/static/app.js` lolos (JS tidak disentuh).
+
+### Verifikasi live sesudah deploy
+
+(PENDING — diisi sesudah push + tick manual: status task 19/20/21 +
+jumlah scene yang terbentuk.)
+
+### Batasan jujur
+
+- Perbaikan batch TIDAK menjamin model mengembalikan JSON valid — ia
+  hanya menjaga tiap panggilan tetap di bawah ambang output panjang yang
+  terbukti (5 scene). Bila provider memburuk lagi (error "Sorry..."),
+  batch tetap bisa gagal; eskalasi rev 3 -> needs_owner berlaku seperti
+  sebelumnya.
+- Penjaga TIDAK menyentuh task video/assemble/publish yang 'running'
+  (sengaja — video sah menunggu media job sampai timeout poller 30
+  menit; rakitan/upload bisa lama). Bila task video/assemble/publish
+  macet, tetap butuh pemeriksaan manual.
+- Task 20 (QC Long-form 5 Des) SUDAH needs_owner (rev 3) sebelum
+  perbaikan ini — tick tidak menyentuh task needs_owner. Bila task 19
+  berhasil sesudah perbaikan, QC tetap butuh tindakan owner (revise /
+  reset manual) sebelum rantai lanjut; perbaikan ini tidak me-resetnya.
+- File VO `vo-2026-12-04.mp3` yang sudah terpasang (309 dtk) TIDAK
+  diubah; judul Short 4 Des yang sudah terposting TIDAK diubah.

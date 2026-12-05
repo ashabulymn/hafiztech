@@ -599,6 +599,71 @@ def _call_chat_model(account_id: int, system: str, user_text: str, timeout: int 
         return None, f"gagal menghubungi provider: {str(e)[:120]}"
 
 
+def _lf_validate_batch(draft, start, end, need_title):
+    """Validasi satu batch scene long-form: HARUS berisi tepat
+    (end-start+1) scene JSON yang valid; scene dinomori ulang ke rentang
+    batch (parse_scenes menomori ulang dari 1). Batch pertama WAJIB
+    membawa baris 'Judul:'. Kembalikan (scenes, judul_line) atau
+    (None, None)."""
+    scenes = lf_mod.parse_scenes(draft or "")
+    if len(scenes) < end - start + 1:
+        return None, None
+    scenes = scenes[:end - start + 1]
+    for i, s in enumerate(scenes):
+        s["n"] = start + i
+    title = None
+    if need_title:
+        m = re.search(r"^Judul:\s*(.+?)\s*$", draft, re.MULTILINE)
+        title = m.group(0).strip() if m else None
+        if not title:
+            return None, None
+    return scenes, title
+
+
+def _lf_run_batches(account_id, make_system, user_prompt, project_id):
+    """Jalankan semua batch scene long-form (LONGFORM_SCENES_PER_CALL
+    scene per panggilan — model TERBUKTI gagal pada 12 scene sekaligus,
+    5 Des 2026). make_system(start, end, first, fix) -> system prompt
+    lengkap untuk panggilan itu. Kembalikan (scenes, title_line, error,
+    transient): scenes = daftar lengkap (maks LONGFORM_MAX_SCENES)
+    bila semua batch lolos; error = alasan jujur bila ada batch gagal
+    (menyebut rentang batch); transient True bila model tidak menjawab
+    sama sekali (coba lagi tick berikut tanpa naik revisi)."""
+    all_scenes: list[dict] = []
+    title_line = None
+    for start, end in lf_mod.batch_ranges():
+        first = start == 1
+        # Batch 2+ diberi konteks scene sebelumnya supaya cerita
+        # bersambung (bukan mulai ulang / mengulang adegan).
+        batch_prompt = user_prompt
+        if all_scenes:
+            batch_prompt = (user_prompt + "\n\nScene yang sudah ditulis "
+                            "sebelumnya (lanjutkan ceritanya, jangan ulangi):\n"
+                            + json.dumps({"scenes": all_scenes},
+                                         ensure_ascii=False))
+        system = make_system(start, end, first, fix=False)
+        draft, note = _call_chat_model(account_id, system, batch_prompt)
+        if draft is None:
+            return None, None, f"tidak bisa jalan: {note}", True
+        scenes, title = _lf_validate_batch(draft, start, end, first)
+        if scenes is None:
+            fix_system = make_system(start, end, first, fix=True)
+            draft2, _note2 = _call_chat_model(account_id, fix_system, batch_prompt)
+            if draft2 is not None:
+                scenes, title = _lf_validate_batch(draft2, start, end, first)
+            if scenes is None:
+                return None, None, (
+                    f"batch scene {start}–{end} gagal: model tidak mengembalikan "
+                    f"{end - start + 1} scene JSON yang valid (setelah 1x perbaikan)"), False
+        all_scenes.extend(scenes)
+        if first:
+            title_line = title
+        _leader_log(project_id,
+                    f"Naskah long-form: batch scene {start}–{end} selesai "
+                    f"({len(scenes)} scene valid).")
+    return all_scenes, title_line, None, False
+
+
 def execute_agent_task(task: dict, account_id: int) -> dict:
     """Agen mengerjakan satu task. Tidak pernah menandai selesai tanpa
     hasil nyata. Mengembalikan {"executed": bool, "reason": str}."""
@@ -682,22 +747,54 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         # baris Judul) sehingga parse_scenes gagal tiap tick tanpa eskalasi.
         # Untuk naskah long-form, instruksi bahasa itu TIDAK berlaku: draft
         # = HANYA baris Judul + SATU blok json (narasi scene tetap Inggris).
+        # PERBAIKAN 5 Des 2026 (23:32 WIB): model TERBUKTI gagal pada
+        # output panjang — 5 scene (2.265 karakter) OK, 12 scene sekaligus
+        # hanya mengembalikan baris Judul. Naskah long-form dibuat per
+        # BATCH (LONGFORM_SCENES_PER_CALL scene per panggilan) lalu
+        # digabung jadi satu daftar scene; jangan pernah minta 12 scene
+        # dalam satu panggilan model. Baris 'Judul:' hanya di batch
+        # pertama; batch berikutnya tidak menulis Judul lagi.
         _is_lf_script = kind == "script" and lf_mod.is_longform_task(task)
-        _lf_scene_rule = ""
-        if _is_lf_script:
-            _lf_scene_rule = (
-                f"INI NASKAH LONG-FORM: sesudah baris 'Judul:', keluarkan SATU blok "
-                f"```json dengan {{\"scenes\": [...]}} — tiap scene {{\"n\": nomor, "
-                f"\"prompt\": prompt video untuk scene itu (deskripsi visual lengkap, "
-                f"bahasa Inggris), \"narration\": kalimat narasi yang dibacakan (bahasa "
-                f"Inggris), \"speaker\": nama karakter sesuai bible project, "
-                f"\"duration_s\": perkiraan durasi detik}}. MAKSIMAL "
-                f"{lf_mod.LONGFORM_MAX_SCENES} scene. Jangan menulis teks lain di luar "
-                f"baris Judul dan blok json. Contoh bentuk (SATU scene saja): "
-                f"```json\n{{\"scenes\": [{{\"n\": 1, \"prompt\": \"Domang the young "
-                f"elephant holds a red balloon in Sunny Meadow, soft 3D animation, "
-                f"front view\", \"narration\": \"Look, a red balloon!\", "
-                f"\"speaker\": \"Domang\", \"duration_s\": 10}}]}}\n```")
+
+        def _make_batch_system(start, end, first, fix=False):
+            """System prompt lengkap untuk satu batch scene long-form.
+            fix=True = perintah korektif (repair 1x) bila batch gagal."""
+            count = end - start + 1
+            if fix:
+                return (
+                    "Kamu adalah agen Script Writer. Tulis ulang batch naskah "
+                    f"long-form scene {start}–{end}. Keluarkan HANYA "
+                    + ("baris 'Judul: <judul video>' lalu " if first else "")
+                    + f"SATU blok ```json {{\"scenes\": [...]}} — tepat {count} scene, "
+                    f"nomor {start} sampai {end}, tiap scene {{\"n\": nomor, "
+                    f"\"prompt\": deskripsi visual (bahasa Inggris), \"narration\": "
+                    f"kalimat yang dibacakan (bahasa Inggris), \"speaker\": nama "
+                    f"karakter, \"duration_s\": perkiraan detik}}. Tanpa kalimat "
+                    f"pembuka/penutup, tanpa penjelasan, tanpa prosa.")
+            rule = (
+                f"INI NASKAH LONG-FORM batch scene {start}–{end}: "
+                + ("sesudah baris 'Judul:', " if first else "")
+                + f"keluarkan SATU blok ```json dengan {{\"scenes\": [...]}} — tiap scene "
+                f"{{\"n\": nomor, \"prompt\": prompt video untuk scene itu (deskripsi "
+                f"visual lengkap, bahasa Inggris), \"narration\": kalimat narasi yang "
+                f"dibacakan (bahasa Inggris), \"speaker\": nama karakter sesuai bible "
+                f"project, \"duration_s\": perkiraan durasi detik}}. Nomor scene HARUS "
+                f"{start} sampai {end} — tepat {count} scene dalam panggilan ini, "
+                f"tidak kurang, tidak lebih. Jangan menulis teks lain di luar "
+                + ("baris Judul dan blok json. " if first else "blok json. ")
+                + "Contoh bentuk (SATU scene saja): ```json\n{\"scenes\": [{\"n\": "
+                + str(start)
+                + ", \"prompt\": \"Domang the young elephant holds a red balloon in "
+                  "Sunny Meadow, soft 3D animation, front view\", \"narration\": \"Look, "
+                  "a red balloon!\", \"speaker\": \"Domang\", \"duration_s\": 10}]}\n```")
+            base = (
+                f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
+                "Kerjakan tugas berikut dengan mengikuti semua aturan bible yang tercantum. "
+                + (_lang_rule if first else
+                   "Keluarkan HANYA SATU blok ```json — tanpa baris 'Judul:', tanpa "
+                   "kalimat pembuka/penutup, tanpa penjelasan, tanpa prosa di luar "
+                   "blok json. Jujur, dan jangan mengklaim hal yang tidak kamu kerjakan. "))
+            return base + (_title_rule if first else "") + rule
         # Label baris non-ucapan (5 Des 2026, perbaikan tugas VO): arahan
         # visual/metadata HARUS berlabel supaya tidak dibacakan sebagai
         # narasi (parser VO membuang baris berlabel). Berlaku untuk naskah
@@ -715,17 +812,54 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 "(dialog dengan prefix nama karakter). JANGAN menulis arahan "
                 "visual sebagai prosa tanpa label.")
         if _is_lf_script:
+            # Naskah long-form per BATCH (5 Des 2026, 23:32 WIB): tiap
+            # batch meminta LONGFORM_SCENES_PER_CALL scene, lalu digabung
+            # jadi SATU daftar scene dan disimpan sebagai SATU agent_result
+            # (batch perantara TIDAK disimpan — QC membaca agent_result
+            # terbaru, jadi menyimpan batch parsial akan membuat QC hanya
+            # melihat scene terakhir).
             _lang_rule = (
                 "Keluarkan HANYA baris 'Judul:' dan SATU blok ```json — tanpa "
                 "kalimat pembuka/penutup, tanpa penjelasan, tanpa prosa di luar "
                 "blok json. Jujur, dan jangan mengklaim hal yang tidak kamu kerjakan. ")
-        else:
-            _lang_rule = (
-                "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang "
-                "tidak kamu kerjakan. ")
+            scenes, title_line, err, transient = _lf_run_batches(
+                account_id, _make_batch_system, built["prompt"], project_id)
+            if transient:
+                _finish("pending", err, worked=False)
+                return {"executed": False, "reason": err}
+            if err:
+                with connect() as conn:
+                    rev = task_revise(conn, account_id, project_id, task, err)
+                    if agent:
+                        _set_status(conn, agent["id"], "idle", False)
+                _leader_log(project_id,
+                            f"Task '{task['title']}' (Script Writer): naskah long-form "
+                            f"tidak berisi daftar scene JSON yang valid — {err} "
+                            f"(percobaan ke-{rev['revision']} dari {MAX_REVISIONS}, "
+                            f"status: {rev['status']}).")
+                return {"executed": False, "reason": err}
+            merged = (title_line + "\n\n```json\n"
+                      + json.dumps({"scenes": scenes}, ensure_ascii=False)
+                      + "\n```\n")
+            if len(lf_mod.parse_scenes(merged)) != len(scenes):
+                _finish("pending",
+                        "naskah long-form gabungan gagal divalidasi ulang — "
+                        "menunggu naskah baru", worked=False)
+                return {"executed": False, "reason": "naskah gabungan tidak valid"}
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                    "VALUES (?, ?, 'agent_result', ?)",
+                    (project_id, merged, now_iso()))
+            _finish("done",
+                    f"selesai — naskah long-form {len(scenes)} scene tersimpan di memory")
+            return {"executed": True, "reason": "done"}
+        _lang_rule = (
+            "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang "
+            "tidak kamu kerjakan. ")
         system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
                   "Kerjakan tugas berikut dengan mengikuti semua aturan bible yang tercantum. "
-                  + _lang_rule + _title_rule + _lf_scene_rule + _vo_label_rule)
+                  + _lang_rule + _title_rule + _vo_label_rule)
         draft, note = _call_chat_model(account_id, system, built["prompt"])
         if draft is None:
             if "belum ada model chat" in (note or ""):
@@ -742,55 +876,6 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 "INSERT INTO project_memory (project_id, content, kind, created_at) "
                 "VALUES (?, ?, 'agent_result', ?)",
                 (project_id, draft, now_iso()))
-        if _is_lf_script:
-            # Validasi naskah long-form: HARUS berisi daftar scene JSON
-            # yang bisa di-parse — bila tidak, QC tidak memeriksa teks
-            # mentah yang tidak bisa dipecah jadi scene.
-            # PERBAIKAN 5 Des 2026 (task 19): (a) bila parse gagal, coba
-            # SEKALI lagi dengan perintah korektif yang eksplisit — model
-            # sering mengembalikan prosa / hanya baris Judul pada
-            # percobaan pertama; (b) bila perbaikan juga gagal, naikkan
-            # revisi lewat task_revise — pada revisi ke-3 task jadi
-            # needs_owner + leader melapor urgent. Task TIDAK BOLEH
-            # pending selamanya seperti sebelumnya (rev 0 setelah 15+
-            # percobaan gagal).
-            scenes = lf_mod.parse_scenes(draft)
-            if not scenes:
-                _lf_fix_system = (
-                    "Kamu adalah agen Script Writer. Tulis ulang naskah long-form. "
-                    "Keluarkan HANYA baris 'Judul: <judul video>' lalu SATU blok "
-                    "```json {\"scenes\": [...]} — tanpa kalimat pembuka/penutup, "
-                    "tanpa penjelasan, tanpa prosa. Tiap scene: {\"n\": nomor, "
-                    "\"prompt\": deskripsi visual (bahasa Inggris), \"narration\": "
-                    "kalimat yang dibacakan (bahasa Inggris), \"speaker\": nama "
-                    "karakter, \"duration_s\": perkiraan detik. MAKSIMAL "
-                    f"{lf_mod.LONGFORM_MAX_SCENES} scene.")
-                draft2, _note2 = _call_chat_model(account_id, _lf_fix_system, built["prompt"])
-                if draft2 is not None:
-                    scenes = lf_mod.parse_scenes(draft2)
-                    if scenes:
-                        draft = draft2
-                        with connect() as conn:
-                            conn.execute(
-                                "INSERT INTO project_memory (project_id, content, kind, created_at) "
-                                "VALUES (?, ?, 'agent_result', ?)",
-                                (project_id, draft, now_iso()))
-            if not scenes:
-                with connect() as conn:
-                    rev = task_revise(conn, account_id, project_id, task,
-                                      "naskah long-form tidak berisi daftar scene JSON yang valid")
-                    if agent:
-                        _set_status(conn, agent["id"], "idle", False)
-                _leader_log(project_id,
-                            f"Task '{task['title']}' (Script Writer): naskah long-form tidak "
-                            f"berisi daftar scene JSON yang valid — percobaan ke-{rev['revision']} "
-                            f"dari {MAX_REVISIONS} (status: {rev['status']}).")
-                return {"executed": False, "reason": "naskah bukan JSON scene"}
-            if len(scenes) > lf_mod.LONGFORM_MAX_SCENES:
-                _leader_log(project_id,
-                            f"Naskah long-form {len(scenes)} scene — QC hanya memakai "
-                            f"{lf_mod.LONGFORM_MAX_SCENES} scene pertama (batas fase 1; "
-                            f"scene {lf_mod.LONGFORM_MAX_SCENES + 1}+ tidak diproduksi).")
         _finish("done", f"selesai — draft tersimpan di memory ({draft[:200]})")
         return {"executed": True, "reason": "done"}
 
@@ -1592,6 +1677,86 @@ def _ensure_three_day_coverage(project: dict) -> list:
     return created
 
 
+# Penjaga task 'running' yang macet (5 Des 2026: task 19 macet di
+# 'running' sejak 23:06 WIB — satu eksekusi tick mati tanpa
+# menyelesaikan task, dan tick hanya mengambil task 'pending').
+STALE_RUNNING_MINUTES = 15
+# Hanya kind non-video yang boleh direset otomatis: video sah menunggu
+# media job (poller, timeout 30 menit) dan rakitan/upload bisa lama.
+_STALE_RESET_KINDS = ("research", "plan", "script", "content", "qc", "voice")
+
+
+def _reset_stale_running_tasks(conn, project_id: int) -> list[dict]:
+    """Reset task non-video yang macet di status 'running' lebih dari
+    STALE_RUNNING_MINUTES ke 'pending' supaya tick berikutnya bisa
+    mencoba lagi. Eksekusi sah terlama: 2 panggilan model x timeout
+    90 dtk + overhead — jauh di bawah 15 menit. Task apa pun yang
+    masih punya media job aktif TIDAK disentuh. Kembalikan daftar
+    task yang direset (title, updated_at) — pemanggil yang menulis
+    Log-nya sesudah koneksi ditutup (aturan tetap: jangan panggil
+    _leader_log selagi transaksi tulis masih terbuka)."""
+    rows = conn.execute(
+        "SELECT id, title, kind, agent_id, updated_at FROM tasks "
+        "WHERE project_id = ? AND status = 'running'",
+        (project_id,)).fetchall()
+    reset: list[dict] = []
+    for r in rows:
+        if r["kind"] not in _STALE_RESET_KINDS:
+            continue
+        try:
+            updated = datetime.fromisoformat(r["updated_at"])
+        except Exception:
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if (utcnow() - updated).total_seconds() < STALE_RUNNING_MINUTES * 60:
+            continue
+        active_job = conn.execute(
+            "SELECT id FROM media_jobs WHERE task_id = ? "
+            "AND status IN ('pending', 'running')", (r["id"],)).fetchone()
+        if active_job:
+            continue
+        conn.execute("UPDATE tasks SET status = 'pending', updated_at = ? WHERE id = ?",
+                     (now_iso(), r["id"]))
+        if r["agent_id"]:
+            conn.execute("UPDATE agents SET status = 'idle' WHERE id = ?", (r["agent_id"],))
+        reset.append({"title": r["title"], "updated_at": r["updated_at"]})
+    return reset
+
+
+def _execute_task_guarded(task, account_id, project_id):
+    """Panggil execute_agent_task; bila eksekutor melempar exception tak
+    terduga (bukan kegagalan model biasa — itu sudah ditangani di dalam
+    eksekutor), kembalikan task ke 'pending' + catat alasannya — jangan
+    pernah membiarkan task macet di 'running'. Hanya task yang MASIH
+    berstatus 'running' yang direset (bila _finish sudah berhasil
+    sebelum exception, statusnya dibiarkan). Backstop-nya penjaga
+    _reset_stale_running_tasks di tick berikutnya."""
+    try:
+        return execute_agent_task(task, account_id)
+    except Exception as e:
+        parked = False
+        try:
+            with connect() as conn:
+                cur = row_to_dict(conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (task["id"],)).fetchone())
+                if cur and cur["status"] == "running":
+                    conn.execute(
+                        "UPDATE tasks SET status = 'pending', updated_at = ? WHERE id = ?",
+                        (now_iso(), task["id"]))
+                    if task.get("agent_id"):
+                        conn.execute("UPDATE agents SET status = 'idle' WHERE id = ?",
+                                     (task["agent_id"],))
+                    parked = True
+        except Exception:
+            pass
+        _leader_log(project_id,
+                    f"Task '{task['title']}': eksekutor gagal tak terduga ({e}) — "
+                    + ("task dikembalikan ke pending."
+                       if parked else "status task dibiarkan (sudah bukan 'running')."))
+        return {"executed": False, "reason": f"eksekutor gagal: {e}"}
+
+
 def leader_tick(project_id: int, account_id: int) -> dict:
     """Satu putaran kerja leader: cek konfigurasi, waktu, jadwal, konten,
     dan token YouTube. Idempotent; tidak pernah melakukan aksi terlarang.
@@ -1809,6 +1974,16 @@ def leader_tick(project_id: int, account_id: int) -> dict:
 
         # (d) Content check — task pending bertugas ke agen; task gagal
         # di-retry maks 3x; yang sudah needs_owner tidak disentuh.
+        # Penjaga 5 Des 2026: bebaskan task non-video yang macet di
+        # 'running' lebih dari 15 menit (task 19 macet sejak 23:06 WIB)
+        # supaya bisa dieksekusi tick ini juga.
+        with connect() as conn:
+            stale = _reset_stale_running_tasks(conn, project_id)
+        for s in stale:
+            _leader_log(project_id,
+                        f"Task '{s['title']}' macet di status running sejak "
+                        f"{s['updated_at']} — direset ke pending.")
+            counts["tasks_reset"] = counts.get("tasks_reset", 0) + 1
         with connect() as conn:
             pending = [dict(r) for r in conn.execute(
                 "SELECT * FROM tasks WHERE project_id = ? AND status = 'pending' ORDER BY id",
@@ -1828,7 +2003,7 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                         counts["tasks_assigned"] += 1
             if not t.get("agent_id"):
                 continue
-            res = execute_agent_task(t, account_id)
+            res = _execute_task_guarded(t, account_id, project_id)
             if res.get("executed"):
                 counts["tasks_executed"] += 1
             else:
@@ -1837,7 +2012,7 @@ def leader_tick(project_id: int, account_id: int) -> dict:
             # Eksekusi dulu, baru revisi — supaya bila revisi ke-3 ini yang
             # membuat task jadi needs_owner, pesan eskalasinya membawa alasan
             # gagal SEBENARNYA dari eksekusi barusan (bukan kalimat umum).
-            res = execute_agent_task(dict(t, status="pending"), account_id)
+            res = _execute_task_guarded(dict(t, status="pending"), account_id, project_id)
             if res.get("executed"):
                 counts["tasks_executed"] += 1
                 continue

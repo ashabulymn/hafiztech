@@ -6,6 +6,7 @@ API YouTube + model video di-MOCK — tanpa jaringan nyata. ffmpeg ASLI
 dipakai untuk tes unit rakitan/QC klip (ffmpeg terpasang di VM tes)."""
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 
@@ -271,28 +272,64 @@ def _lf_script_task(client, headers, pid,
             "SELECT * FROM tasks WHERE id = ?", (r.json()["id"],)).fetchone())
 
 
+def _lf_batch_draft(start, end,
+                    title="Judul: The Blue Puddle | Learn BLUE with Domang | Domang's World"):
+    """Draft JSON valid untuk satu batch scene start–end (baris Judul
+    hanya bila batch pertama)."""
+    scenes = ", ".join(
+        '{"n": %d, "prompt": "Scene %d prompt, Sunny Meadow, soft 3D animation", '
+        '"narration": "Narration scene %d.", "speaker": "Narrator", "duration_s": 10}'
+        % (n, n, n) for n in range(start, end + 1))
+    head = (title + "\n") if start == 1 else ""
+    return head + "```json\n{\"scenes\": [" + scenes + "]}\n```\n"
+
+
+def _lf_batch_fake(calls, fail_ranges=frozenset()):
+    """Fake model per batch: membaca rentang scene dari system prompt
+    dan mengembalikan draft JSON valid untuk rentang itu (atau prosa
+    bila rentang itu ada di fail_ranges — untuk menguji repair/gagal).
+    Tanpa rentang di system prompt (mis. naskah Shorts), kembalikan
+    LF_DRAFT seperti biasa."""
+    def fake(account_id, system, user_text, timeout=90):
+        calls.append(system)
+        m = re.search(r"(?:batch )?scene (\d+)–(\d+)", system)
+        if not m:
+            return (LF_DRAFT, None)
+        start, end = int(m.group(1)), int(m.group(2))
+        if (start, end) in fail_ranges:
+            return (BLUE_PUDDLE_PROSE, None)
+        return (_lf_batch_draft(start, end), None)
+    return fake
+
+
 def test_longform_script_prompt_is_json_only(client, owner, monkeypatch):
     """Perbaikan executor 5 Des 2026: prompt naskah long-form tegas
     JSON-only — TANPA 'Jawab dalam Bahasa Indonesia' (bertentangan
     dengan tuntutan JSON) dan berisi contoh bentuk scene. Naskah Shorts
-    tetap memakai instruksi Bahasa Indonesia + aturan label VO."""
+    tetap memakai instruksi Bahasa Indonesia + aturan label VO.
+    Perbaikan batch 23:32 WIB: naskah dibuat per batch (5 scene per
+    panggilan) — baris 'Judul:' hanya di batch pertama, tiap batch
+    menyebut rentangnya dan jumlah scene yang tepat."""
     u = second_user(client, owner, email="lf-prompt@test.id")
     p = make_project(client, u, name="LF Prompt", niche="global kids")
     pid = p["id"]
     aid = _account_id(client, u)
-    seen = {}
-
-    def fake_model(account_id, system, user_text, timeout=90):
-        seen["system"] = system
-        return (LF_DRAFT, None)
-
-    monkeypatch.setattr(svc, "_call_chat_model", fake_model)
+    seen = []
+    monkeypatch.setattr(svc, "_call_chat_model", _lf_batch_fake(seen))
     task = _lf_script_task(client, u, pid)
     assert svc.execute_agent_task(task, aid)["executed"] is True
-    assert "Jawab dalam Bahasa Indonesia" not in seen["system"]
-    assert "HANYA baris 'Judul:'" in seen["system"]
-    assert '"scenes":' in seen["system"]
-    assert "prefix label" not in seen["system"]  # label VO bukan untuk long-form
+    assert len(seen) == 3
+    assert "1–5" in seen[0] and "6–10" in seen[1] and "11–12" in seen[2]
+    assert "tepat 5 scene" in seen[0] and "tepat 5 scene" in seen[1]
+    assert "tepat 2 scene" in seen[2]
+    for system in seen:
+        assert "Jawab dalam Bahasa Indonesia" not in system
+        assert '"scenes":' in system
+        assert "prefix label" not in system  # label VO bukan untuk long-form
+    assert "HANYA baris 'Judul:'" in seen[0]
+    # Batch 2/3 tidak diminta menulis Judul — malah dilarang eksplisit.
+    assert "HANYA baris 'Judul:'" not in seen[1] and "HANYA baris 'Judul:'" not in seen[2]
+    assert "tanpa baris 'Judul:'" in seen[1] and "tanpa baris 'Judul:'" in seen[2]
     # Shorts: instruksi Bahasa Indonesia + aturan label VO tetap ada.
     r = client.post(f"/api/projects/{pid}/tasks",
                     json={"title": "Naskah Shorts 2026-12-08 — Shorts Test",
@@ -302,9 +339,71 @@ def test_longform_script_prompt_is_json_only(client, owner, monkeypatch):
         shorts_task = dict(conn.execute(
             "SELECT * FROM tasks WHERE id = ?", (r.json()["id"],)).fetchone())
     assert svc.execute_agent_task(shorts_task, aid)["executed"] is True
-    assert "Jawab dalam Bahasa Indonesia" in seen["system"]
-    assert "prefix label" in seen["system"]
-    assert "Visual:" in seen["system"]
+    assert "Jawab dalam Bahasa Indonesia" in seen[-1]
+    assert "prefix label" in seen[-1]
+    assert "Visual:" in seen[-1]
+
+
+def test_batch_ranges():
+    """Batch long-form 5 Des 2026: 12 scene dipecah 5 + 5 + 2 (angka 5
+    TERBUKTI bisa dari probe model; jangan ubah tanpa bukti baru)."""
+    assert lf_mod.LONGFORM_SCENES_PER_CALL == 5
+    assert lf_mod.batch_ranges() == [(1, 5), (6, 10), (11, 12)]
+    assert lf_mod.batch_ranges(total=12, per_call=5) == [(1, 5), (6, 10), (11, 12)]
+
+
+def test_longform_script_batches_merge_twelve_scenes(client, owner, monkeypatch):
+    """Perbaikan batch 5 Des 2026 (23:32 WIB): 12 scene TIDAK PERNAH
+    diminta sekaligus — model dipanggil 3x (5 + 5 + 2 scene), hasilnya
+    digabung jadi satu naskah 12 scene dengan penomoran bersambung dan
+    SATU agent_result (batch perantara tidak disimpan)."""
+    u = second_user(client, owner, email="lf-batch@test.id")
+    p = make_project(client, u, name="LF Batch", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    task = _lf_script_task(client, u, pid)
+    calls = []
+    monkeypatch.setattr(svc, "_call_chat_model", _lf_batch_fake(calls))
+    assert svc.execute_agent_task(task, aid)["executed"] is True
+    assert len(calls) == 3
+    assert "1–5" in calls[0] and "6–10" in calls[1] and "11–12" in calls[2]
+    assert "tepat 5 scene" in calls[0]
+    assert "tepat 2 scene" in calls[2]
+    mem = _memory(pid, "agent_result")
+    assert len(mem) == 1
+    scenes = lf_mod.parse_scenes(mem[0])
+    assert [s["n"] for s in scenes] == list(range(1, 13))
+    assert mem[0].startswith("Judul: The Blue Puddle")
+    assert "batch scene" not in mem[0]  # draft gabungan bersih dari instruksi batch
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task["id"],)).fetchone()
+    assert row["status"] == "done"
+
+
+def test_longform_script_batch_failure_names_batch(client, owner, monkeypatch):
+    """Perbaikan batch 5 Des 2026: batch 2 gagal total (setelah repair)
+    -> task gagal dengan alasan yang menyebut batch itu + revision naik;
+    TIDAK ADA agent_result parsial yang tersimpan (QC tidak boleh
+    melihat batch 1 saja sebagai naskah lengkap)."""
+    u = second_user(client, owner, email="lf-batchfail@test.id")
+    p = make_project(client, u, name="LF Batch Fail", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    task = _lf_script_task(client, u, pid)
+    calls = []
+    monkeypatch.setattr(svc, "_call_chat_model",
+                        _lf_batch_fake(calls, fail_ranges={(6, 10)}))
+    res = svc.execute_agent_task(task, aid)
+    assert res["executed"] is False
+    assert "6–10" in res["reason"]
+    assert _memory(pid, "agent_result") == []
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status, revision FROM tasks WHERE id = ?",
+            (task["id"],)).fetchone()
+    assert (row["status"], row["revision"]) == ("pending", 1)
+    assert any("batch scene 6–10" in m for m in _log_lines(pid))
 
 
 def test_longform_script_executor_repairs_prose_then_succeeds(
@@ -312,27 +411,35 @@ def test_longform_script_executor_repairs_prose_then_succeeds(
     """Perbaikan executor 5 Des 2026: percobaan pertama mengembalikan
     prosa (hanya baris Judul, seperti task 19) -> executor mencoba
     SEKALI lagi dengan perintah korektif; draft perbaikan yang valid
-    tersimpan dan task selesai."""
+    tersimpan dan task selesai.
+    Perbaikan batch 23:32 WIB: repair berlaku PER BATCH — batch 1
+    prosa -> repair valid, batch 2 dan 3 valid langsung; hasilnya
+    digabung jadi SATU agent_result 12 scene (batch perantara tidak
+    disimpan)."""
     u = second_user(client, owner, email="lf-repair@test.id")
     p = make_project(client, u, name="LF Repair", niche="global kids")
     pid = p["id"]
     aid = _account_id(client, u)
     task = _lf_script_task(client, u, pid)
-    calls = {"systems": []}
-    responses = iter([(BLUE_PUDDLE_PROSE, None), (LF_DRAFT, None)])
+    calls = []
 
     def fake_model(account_id, system, user_text, timeout=90):
-        calls["systems"].append(system)
-        return next(responses)
+        calls.append(system)
+        m = re.search(r"(?:batch )?scene (\d+)–(\d+)", system)
+        if m and (int(m.group(1)), int(m.group(2))) == (1, 5) and len(calls) == 1:
+            return (BLUE_PUDDLE_PROSE, None)
+        if m:
+            return (_lf_batch_draft(int(m.group(1)), int(m.group(2))), None)
+        return (LF_DRAFT, None)
 
     monkeypatch.setattr(svc, "_call_chat_model", fake_model)
     assert svc.execute_agent_task(task, aid)["executed"] is True
-    assert len(calls["systems"]) == 2
-    assert "HANYA baris 'Judul: <judul video>'" in calls["systems"][1]
-    assert "tanpa penjelasan, tanpa prosa" in calls["systems"][1]
+    assert len(calls) == 4  # batch 1 awal + repair + batch 2 + batch 3
+    assert "HANYA baris 'Judul: <judul video>'" in calls[1]
+    assert "tanpa penjelasan, tanpa prosa" in calls[1]
     mem = _memory(pid, "agent_result")
-    assert len(mem) == 2
-    assert [s["n"] for s in lf_mod.parse_scenes(mem[-1])] == [1, 2]
+    assert len(mem) == 1  # hanya draft gabungan yang disimpan
+    assert [s["n"] for s in lf_mod.parse_scenes(mem[-1])] == list(range(1, 13))
     with connect() as conn:
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (task["id"],)).fetchone()
@@ -652,10 +759,12 @@ def test_due_longform_schedule_creates_chain_once(client, owner, monkeypatch):
 # ---------------------------------------------------------------- rantai penuh -> publish
 def test_longform_chain_full_run_to_publish(client, owner, monkeypatch, tmp_path):
     """End-to-end (mock video + upload + rakitan): jadwal due -> ... ->
-    episode ter-posting dengan URL watch (bukan Shorts), posts=1."""
+    episode ter-posting dengan URL watch (bukan Shorts), posts=1.
+    Sejak perbaikan batch 5 Des 2026 (23:32 WIB) naskah selalu 12 scene
+    (3 batch x 5/5/2) — rakitan + poller memakai 12 klip, bukan 2."""
     monkeypatch.setenv("HAFIZTECH_LONGFORM_ENABLED", "1")
     monkeypatch.setenv("CHAT_UPLOADS_DIR", str(tmp_path))
-    _mock_model(monkeypatch, LF_DRAFT)
+    monkeypatch.setattr(svc, "_call_chat_model", _lf_batch_fake([]))
     _mock_youtube_upload(monkeypatch)
     u = second_user(client, owner, email="lf-full@test.id")
     _provider_with_model(client, u, "video", "muse-video")
@@ -676,7 +785,7 @@ def test_longform_chain_full_run_to_publish(client, owner, monkeypatch, tmp_path
                    "duration": 10.0, "black_s": 0.0, "freeze_s": 0.0})
 
     def fake_assemble(clip_paths, vo_path, out_path):
-        assert len(clip_paths) == 2
+        assert len(clip_paths) == 12
         assert vo_path is None  # tanpa provider TTS -> tanpa VO
         from pathlib import Path
         Path(out_path).write_bytes(b"FAKE-EPISODE")
@@ -701,7 +810,7 @@ def test_longform_chain_full_run_to_publish(client, owner, monkeypatch, tmp_path
     assert [t["status"] for t in by_kind["script"]] == ["done"]
     assert [t["status"] for t in by_kind["qc"]] == ["done"]
     assert [t["status"] for t in by_kind["voice"]] == ["done"]
-    assert len(by_kind["video"]) == 2
+    assert len(by_kind["video"]) == 12
     assert len(by_kind["assemble"]) == 1
 
     # Tick 2: task video scene membuat media job 16:9; poller menyelesaikan.
@@ -709,7 +818,7 @@ def test_longform_chain_full_run_to_publish(client, owner, monkeypatch, tmp_path
     with connect() as conn:
         jobs = [dict(x) for x in conn.execute(
             "SELECT * FROM media_jobs WHERE project_id = ?", (pid,)).fetchall()]
-    assert len(jobs) == 2
+    assert len(jobs) == 12
     assert {j["aspect_ratio"] for j in jobs} == {"16:9"}
     svc.poll_media_jobs()
     svc.poll_media_jobs()
@@ -717,13 +826,13 @@ def test_longform_chain_full_run_to_publish(client, owner, monkeypatch, tmp_path
         done = conn.execute(
             "SELECT COUNT(*) FROM media_jobs WHERE project_id = ? AND status = 'done'",
             (pid,)).fetchone()[0]
-    assert done == 2
+    assert done == 12
 
     # Tick 3: scene selesai (QC klip mock) + rakitan jalan -> task publish dibuat.
     _tick(client, u, pid)
     tasks = {t["id"]: t for t in _tasks(client, u, pid)}
     scene_tasks = [t for t in tasks.values() if t["kind"] == "video"]
-    assert [t["status"] for t in scene_tasks] == ["done", "done"]
+    assert [t["status"] for t in scene_tasks] == ["done"] * 12
     asm = [t for t in tasks.values() if t["kind"] == "assemble"][0]
     assert asm["status"] == "done"
     assert len(_memory(pid, "lf_video_file")) == 1

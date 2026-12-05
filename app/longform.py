@@ -42,6 +42,20 @@ from pathlib import Path
 
 # Batas scene per episode (fase 1 — lihat docstring di atas).
 LONGFORM_MAX_SCENES = 12
+# Jumlah scene per panggilan model (5 Des 2026, 23:32 WIB): muse-spark
+# via muse2api TERBUKTI bisa 5 scene (2.265 karakter JSON valid) tapi
+# GAGAL pada 12 scene sekaligus (hanya baris Judul yang kembali) —
+# naskah long-form HARUS dibuat per batch kecil lalu digabung; jangan
+# pernah minta 12 scene dalam satu panggilan model.
+LONGFORM_SCENES_PER_CALL = 5
+
+
+def batch_ranges(total: int = LONGFORM_MAX_SCENES,
+                 per_call: int = LONGFORM_SCENES_PER_CALL) -> list[tuple[int, int]]:
+    """Rentang nomor scene per batch: [(1, 5), (6, 10), (11, 12)] untuk
+    total 12 scene @ 5 scene per panggilan."""
+    return [(s, min(s + per_call - 1, total))
+            for s in range(1, total + 1, per_call)]
 # Dimensi video long-form (landscape 16:9).
 LONGFORM_WIDTH = 1920
 LONGFORM_HEIGHT = 1080
