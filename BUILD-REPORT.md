@@ -2326,8 +2326,28 @@ parent sebelum perintah, bukan dari nol):
 
 ### Verifikasi live sesudah deploy
 
-(PENDING — diisi sesudah push + tick manual: status task 19/20/21 +
-jumlah scene yang terbentuk.)
+TERVERIFIKASI 6 Des 2026 ~00:40–00:42 WIB (push commit
+`c982a773dbfb2f1bc781038a521ffa05bade2b4f`, auto-deploy; /health 200).
+Tick manual 00:34 WIB masih berjalan di kode LAMA (deploy belum selesai
+— tick 3 detik, 0 dijalankan, task 19 tetap 'running'), jadi BUKAN
+bukti. Bukti kode baru datang dari tick loop 00:40:08 WIB: Log membawa
+kalimat baru **"Task 'Naskah Long-form 2026-12-05 ...' macet di status
+running sejak 2026-12-05T16:06:53+00:00 — direset ke pending."** —
+penjaga TERBUKTI jalan dan task 19 TERBEBAS dari 'running' tanpa edit DB
+manual. Tick yang sama lalu menjalankan executor batch: **tapi model
+TETAP GAGAL walau batch sudah 5 scene** — Log 00:42:03 WIB: "batch
+scene 1–5 gagal: model tidak mengembalikan 5 scene JSON yang valid
+(setelah 1x perbaikan) (percobaan ke-2 dari 3, status: pending)".
+Memory terbaru (id 85) = baris Judul saja ("The Red Balloon | Learn RED
+with Domang! | Domang's World", 64 karakter) — pola gagal yang SAMA
+seperti sebelum perbaikan (Judul saja, judul episode berbeda). **0 scene
+terbentuk.** Keberhasilan JSON 5 scene dari probe terkontrol malam itu
+TIDAK terulang di live 00:40 WIB — kondisi model malam ini lebih buruk
+dari saat probe. TIDAK dipaksa retry berulang: sesuai desain, tick loop
+berikutnya mencoba lagi (rev 2 -> bila gagal, rev 3 -> needs_owner +
+inbox urgent). Status akhir: task 19 pending rev 2; task 20 QC tetap
+needs_owner rev 3 (tidak direset, sesuai perintah); task 21 VO pending
+(menunggu scene).
 
 ### Batasan jujur
 
