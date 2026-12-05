@@ -2034,4 +2034,15 @@ amy pada speed Lisa 80).
 
 ### Verifikasi live sesudah deploy
 
-(DIISI SETELAH PUSH — placeholder sampai laporan akhir.)
+TERVERIFIKASI 5 Des 2026 ~09:2x WIB (push commit
+`ed23de0e5459cfc2a4c198e66599ef4ea0745559`, auto-deploy — image lebih
+besar, ~570 MB model): /health 200 (smtp+oauth true).
+`GET /api/tools/8/check` -> `available: true, version: "piper 1.9.0"`,
+detail: "sintesis contoh 'Look, a red balloon!' berhasil dengan model
+piper:en_US-joe-medium (2,8 dtk, mean_volume -18,8 dB (> -60 dB)) —
+provider belum diaktifkan (HAFIZTECH_VO_PROVIDER=shortwave — default);
+model terpasang (9): en_US-amy-medium, en_US-bryce-medium,
+en_US-hifi_tts_92-medium, en_US-joe-medium, en_US-john-medium,
+en_US-kathleen-medium, en_US-mike-medium, en_US-norman-medium,
+en_US-sam-medium". Cek pertama sesudah push masih menjawab kode lama
+(lessac) — deploy belum selesai saat itu, bukan cacat check.
