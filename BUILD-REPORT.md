@@ -2046,3 +2046,146 @@ en_US-hifi_tts_92-medium, en_US-joe-medium, en_US-john-medium,
 en_US-kathleen-medium, en_US-mike-medium, en_US-norman-medium,
 en_US-sam-medium". Cek pertama sesudah push masih menjawab kode lama
 (lessac) — deploy belum selesai saat itu, bukan cacat check.
+
+## Tambahan 5 Desember 2026 — Perbaikan executor naskah long-form + parser VO (perintah owner malam hari)
+
+Dua cacat dari run Sabtu 5 Des 19:00 WIB, diperbaiki dalam satu pekerjaan
+(perintah owner 22:39 WIB: "Perbaiki executor naskahnya" + "Ya, perbaiki
+tugas VO-nya").
+
+### Perbaikan A — Executor naskah long-form (task 19 macet)
+
+Bukti live sebelum perbaikan: task 19 "Naskah Long-form 2026-12-05"
+pending dengan revision 0 sesudah 15+ percobaan gagal (19:00–21:00 WIB);
+task 20 QC needs_owner (rev 3); task 21 VO pending. Log tick berulang:
+"naskah long-form tidak berisi daftar scene JSON yang valid". Isi memory
+id 67 (naskah yang dihasilkan): HANYA baris `Judul: The Blue Puddle |
+Learn BLUE with Domang | Domang's World` (64 karakter, tanpa blok json).
+Memory id 50/52–63 (11 baris): kalimat error provider "Sorry, I ran into
+a problem while responding. Please try again." tersimpan sebagai draft.
+
+Akar masalah (tiga lapis):
+1. Prompt executor naskah long-form (`app/services.py`, blok script)
+   meminta SATU blok ```json, TAPI instruksi dasar system prompt di baris
+   yang sama berkata "Jawab dalam Bahasa Indonesia" — model menulis prosa
+   Indonesia (atau hanya baris Judul) sehingga `parse_scenes()` gagal.
+2. Validasi gagal -> task tetap "pending" dan di-retry tiap tick dengan
+   prompt YANG SAMA -> gagal selamanya; revision tidak pernah naik (tick
+   hanya menaikkan revisi untuk task 'failed', bukan 'pending').
+3. Kalimat error provider diperlakukan sebagai draft dan tersimpan di
+   memory sebagai `agent_result`.
+
+Yang diubah (`app/services.py`):
+- Prompt naskah long-form tegas JSON-only: instruksi "Jawab dalam Bahasa
+  Indonesia" DIGANTI aturan "Keluarkan HANYA baris 'Judul:' dan SATU blok
+  ```json — tanpa kalimat pembuka/penutup, tanpa penjelasan, tanpa prosa
+  di luar blok json" (narasi scene tetap bahasa Inggris); `_lf_scene_rule`
+  kini berisi contoh bentuk SATU scene lengkap supaya formatnya terjangkar.
+- Repair loop: bila `parse_scenes()` gagal, executor mencoba SEKALI lagi
+  dengan perintah korektif eksplisit ("keluarkan HANYA baris 'Judul: ...'
+  lalu SATU blok ```json ... — tanpa kalimat pembuka/penutup, tanpa
+  penjelasan, tanpa prosa"); draft perbaikan yang valid disimpan sebagai
+  `agent_result` baru (yang dibaca QC adalah yang terbaru).
+- Batas percobaan: bila perbaikan juga gagal, revision naik lewat
+  `task_revise` (mekanisme yang sudah ada); pada revisi ke-3 task jadi
+  `needs_owner` + inbox urgent ke owner dengan alasan jujur + catatan Log
+  ("percobaan ke-N dari 3"). Task tidak pernah pending selamanya.
+- `_call_chat_model`: jawaban provider yang diawali "Sorry, I ran into a
+  problem" diperlakukan sebagai kegagalan model (kembali None + alasan),
+  bukan draft — supaya tidak mencemari memory.
+
+### Perbaikan B — Tugas VO membacakan arahan visual sebagai narasi
+
+Bukti live: memory kind 'vo_script' id 38 (project 1, 4 Des 2026) — 28
+baris, disintesis jadi `vo-2026-12-04.mp3` 309,5 dtk (mean -21,8 dB) untuk
+klip ~50 dtk. Baris yang SALAH dibacakan sebagai Narrator: header
+"SHORTS S1E1 — T H E R E D BALLOON", metadata format ("YouTube Shorts,
+Vertical 1080×1920, target fifty seconds, English, ages four-eight"),
+"Sunny Meadow — master painting, Daytime variant", daftar pemain,
+"R E D only", "Visual locks for all scenes:" + SATU paragraf raksasa
+spesifikasi desain karakter dengan kode hex (#9AA5B5, #3E7C4F, #E63946,
+dsb. — baris ini saja ~102 dtk), arahan panggung ("Storybook page over
+Sunny Meadow...", "Domang stands upright in the lower two-thirds of the
+vertical frame...", "The string slips gently... Slow wonder zoom.").
+
+Akar masalah: `app/vo.py parse_script_lines()` — aturan "baris prosa
+tanpa prefix speaker -> Narrator", dan hanya baris 'Judul:' yang dilewati.
+Label seperti "Format:", "Location:", "Visual:" diperlakukan sebagai
+speaker tak dikenal lalu tetap dibacakan sebagai Narrator.
+
+Yang diubah (`app/vo.py`):
+- `parse_script_lines()` kini MEMBUANG baris non-ucapan, dengan peringatan
+  yang TERCATAT (masuk `warnings` -> tersimpan di memory `vo_script`):
+  (a) label non-ucapan di awal baris — `Format:`, `Location:`, `Cast:`,
+  `Learning word:`, `Visual:`, `Visual locks`, `On-screen ...`,
+  `Continuity:`, `Title card`; (b) baris prosa yang mengandung kode warna
+  hex (`#[0-9A-Fa-f]{6}`), penanda episode (`S1E1`), atau penanda arahan
+  visual/framing (`bipedal`, `quadruped`, `master painting`, `storybook
+  page`, `vertical frame`, `of/in the frame`, `zoom`, `on-screen` /
+  `on screen`, `visual lock` — dicocokkan dengan batas kata supaya
+  "zooms" di dalam dialog tidak ikut terbuang); (c) header huruf kapital
+  semua (≥2 kata, tanpa tanda kutip). Aturan penyaringan hanya berlaku
+  untuk baris TANPA prefix speaker dikenal — dialog (`DOMANG: ...`)
+  tidak pernah diperiksa.
+- Prompt executor naskah/QC diperkuat (`app/services.py`): segala yang
+  BUKAN ucapan HARUS ditulis dengan prefix label (`Visual:`, `Format:`,
+  `Location:`, `Cast:`, `On-screen text:`, `Continuity:`) — SATU cara,
+  konsisten; prompt auto-fix QC membawa aturan yang sama (kecuali untuk
+  naskah long-form, yang visualnya sudah di field "prompt" tiap scene).
+- Voice ID/speed (VOICES/SPEEDS) TIDAK berubah; logika karaoke/publish
+  TIDAK disentuh.
+
+### Tes (baru 6)
+
+- `tests/test_vo_pipeline.py::test_parse_script_lines_drops_visual_directions_dec4`
+  — fixture = naskah Shorts 4 Des ASLI (memory id 37, 2962 karakter).
+  Hasil: HANYA 11 baris ucapan lolos (speaker + teks diverifikasi persis);
+  tidak ada baris berisi kode hex / "Visual locks" / "vertical frame" /
+  "zoom" / "Storybook" / "master painting" / "SHORTS S1E1" / "On-screen" /
+  "Continuity" / "bipedal"; 24 peringatan tercatat; perkiraan durasi
+  ~75 kata pada 125 kata/menit = 36 dtk (dari 309,5 dtk) — masuk 30–50 dtk.
+- `tests/test_longform_pipeline.py` (5 baru):
+  `test_parse_scenes_rejects_blue_puddle_prose` (isi memory 67 + prosa
+  bebas -> []); `test_longform_script_prompt_is_json_only` (prompt
+  long-form tanpa "Jawab dalam Bahasa Indonesia" + berisi contoh scene;
+  prompt Shorts tetap Bahasa Indonesia + aturan label VO);
+  `test_longform_script_executor_repairs_prose_then_succeeds` (percobaan
+  1 prosa -> repair loop -> draft JSON valid tersimpan, task done, model
+  dipanggil tepat 2x);
+  `test_longform_script_executor_escalates_after_max_revisions`
+  (revision 2 + gagal terus -> needs_owner, revision 3, inbox urgent
+  berisi "scene JSON" dan "3x");
+  `test_call_chat_model_rejects_provider_error_string` (kalimat error
+  provider -> (None, "pesan error"), bukan draft).
+
+### Tes + verifikasi live
+
+- Full suite: **354 passed, 1 skipped, 6 warnings, 517 dtk** (5 Des 2026,
+  23:00 WIB — 348 sebelumnya + 6 tes baru).
+- `node --check app/static/app.js` lolos (tidak ada perubahan JS; dicek
+  sebagai rutinitas).
+
+### Verifikasi live sesudah deploy
+
+(MENUNGGU — diisi sesudah push + auto-deploy; cek: /health 200, lalu
+leader tick manual POST /api/projects/1/leader/tick dan status task 19 +
+apakah scene terbentuk.)
+
+### Batasan jujur
+
+- Perbaikan A tidak menjamin model mengembalikan JSON valid — ia hanya
+  membuat prompt tidak bertentangan, memberi satu kesempatan perbaikan,
+  dan menjamin eskalasi (bukan macet selamanya). Bila provider terus
+  error ("Sorry, I ran into a problem..."), task akan mencapai
+  needs_owner dalam ~3 tick (±15 menit) dan butuh tindakan owner.
+- Perbaikan B menyaring dari TEKS draft yang sudah ada. Bila naskah
+  mendatang menulis arahan visual sebagai prosa polos tanpa label dan
+  tanpa kata kunci yang dikenal (mis. "Domang tersenyum lalu menoleh"),
+  baris itu masih bisa lolos sebagai narasi — penyaring kata kunci
+  sengaja dibuat ketat supaya dialog/narasi asli tidak ikut terbuang.
+- Task 20 (QC Long-form 5 Des) SUDAH needs_owner (rev 3) sebelum
+  perbaikan ini — tick tidak menyentuh task needs_owner. Bila task 19
+  berhasil sesudah perbaikan, QC tetap butuh tindakan owner (revise /
+  reset manual) sebelum rantai lanjut; perbaikan ini tidak me-resetnya.
+- File VO `vo-2026-12-04.mp3` yang sudah terpasang (309 dtk) TIDAK
+  diubah; judul Short 4 Des yang sudah terposting TIDAK diubah.

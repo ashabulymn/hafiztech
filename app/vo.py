@@ -258,14 +258,66 @@ def speed_for_speaker(speaker: str) -> int:
 # ---------------------------------------------------------------------------
 _KNOWN_SPEAKERS = set(VOICES) | {"Narrator"}
 
+# Label baris non-ucapan (5 Des 2026 — VO Shorts 4 Des membacakan header,
+# metadata, dan arahan visual sebagai narasi: 28 baris, 309 dtk vs klip
+# ~50 dtk): baris yang diawali label ini TIDAK PERNAH dibacakan — dibuang
+# + peringatan. Draft naskah WAJIB memakai label ini untuk segala yang
+# bukan ucapan (aturan prompt executor naskah di services.py).
+_NON_SPEECH_LABELS = (
+    "format:", "location:", "cast:", "learning word:", "visual:",
+    "visual locks", "on-screen", "continuity:", "title card",
+)
+
+# Kata/frasa penanda arahan visual atau framing kamera (5 Des 2026):
+# muncul di baris prosa (tanpa prefix speaker dikenal) -> baris itu
+# arahan panggung, bukan narasi — dibuang + peringatan. Dipakai dengan
+# batas kata (\b) supaya "zooms" di dalam dialog tidak ikut terbuang.
+_VISUAL_MARKERS = (
+    r"bipedal", r"quadruped", r"master painting", r"storybook page",
+    r"vertical frame", r"of the frame", r"in the frame", r"zoom",
+    r"on-screen", r"on screen", r"visual lock",
+)
+_VISUAL_RE = re.compile(
+    r"\b(" + "|".join(_VISUAL_MARKERS) + r")\b", re.IGNORECASE)
+_HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
+_EPISODE_MARK_RE = re.compile(r"\bS\d+E\d+\b", re.IGNORECASE)
+
+
+def _non_speech_reason(stripped: str) -> str | None:
+    """Kembalikan alasan baris ini non-ucapan, atau None bila baris
+    mungkin ucapan. Dipakai HANYA untuk baris tanpa prefix speaker
+    dikenal (dialog 'DOMANG: ...' tidak pernah diperiksa di sini —
+    ucapan karakter boleh menyebut kata apa pun)."""
+    if _HEX_RE.search(stripped):
+        return "mengandung kode warna hex (spesifikasi visual)"
+    if _EPISODE_MARK_RE.search(stripped):
+        return "penanda episode (header)"
+    if _VISUAL_RE.search(stripped):
+        return "mengandung penanda arahan visual/framing"
+    letters = [c for c in stripped if c.isalpha()]
+    words = stripped.split()
+    if (len(letters) >= 2 and len(words) >= 2
+            and all(c.isupper() for c in letters)
+            and '"' not in stripped and "'" not in stripped):
+        return "header huruf kapital semua"
+    return None
+
 
 def parse_script_lines(draft: str) -> tuple[list[dict], list[str]]:
     """Pecah draft naskah menjadi baris VO: [{"speaker", "text", "raw"}].
 
     Aturan:
     - Baris 'Judul: ...' dilewati (bukan narasi).
+    - Baris berlabel non-ucapan ('Format:', 'Location:', 'Cast:',
+      'Learning word:', 'Visual:', 'Visual locks', 'On-screen ...',
+      'Continuity:', 'Title card') dibuang + peringatan — label-label
+      ini TIDAK PERNAH dibacakan (5 Des 2026).
     - 'Speaker: teks' dengan Speaker dikenal -> speaker itu.
-    - Baris prosa tanpa prefix speaker -> Narrator.
+    - Baris prosa tanpa prefix speaker -> Narrator, KECUALI mengandung
+      kode warna hex, penanda episode (S1E1), penanda arahan
+      visual/framing ('bipedal', 'vertical frame', 'zoom', 'Storybook
+      page', 'master painting', ...), atau berupa header huruf kapital
+      semua -> dibuang + peringatan (5 Des 2026).
     - 'X: teks' dengan X tidak dikenal -> seluruh baris jadi narasi
       Narrator + peringatan (teks tidak dibuang).
     - Speaker pensiun -> baris dibuang + peringatan.
@@ -281,8 +333,14 @@ def parse_script_lines(draft: str) -> tuple[list[dict], list[str]]:
             continue
         if stripped.lower().startswith("judul:"):
             continue
+        lower = stripped.lower()
+        if any(lower.startswith(lbl) for lbl in _NON_SPEECH_LABELS):
+            warnings.append(
+                f"baris '{stripped[:60]}' dibuang — label non-ucapan")
+            continue
         speaker = "Narrator"
         text = stripped
+        known_speaker = False
         m = re.match(r"^([A-Za-z][A-Za-z ]{1,20}):\s+(.+)$", stripped)
         if m:
             candidate, rest = m.group(1).strip(), m.group(2).strip()
@@ -291,6 +349,7 @@ def parse_script_lines(draft: str) -> tuple[list[dict], list[str]]:
                 None)
             if canonical:
                 speaker, text = canonical, rest
+                known_speaker = True
             elif candidate in RETIRED_NAMES:
                 warnings.append(
                     f"baris '{stripped[:60]}' dibuang — {candidate} karakter pensiun")
@@ -302,6 +361,12 @@ def parse_script_lines(draft: str) -> tuple[list[dict], list[str]]:
         if speaker in RETIRED_NAMES:
             warnings.append(f"baris '{stripped[:60]}' dibuang — speaker pensiun")
             continue
+        if not known_speaker:
+            reason = _non_speech_reason(stripped)
+            if reason:
+                warnings.append(
+                    f"baris '{stripped[:60]}' dibuang — {reason}")
+                continue
         normalized = normalize_text(text)
         if not normalized:
             warnings.append(

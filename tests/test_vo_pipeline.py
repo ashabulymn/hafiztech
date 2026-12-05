@@ -169,6 +169,92 @@ def test_parse_script_lines():
     assert any("kosong sesudah normalisasi" in w for w in warnings)
 
 
+# Naskah Shorts 4 Des 2026 ASLI (project_memory id 37, 2962 karakter) —
+# naskah yang VO-nya jadi 309 dtk karena header/metadata/arahan visual
+# ikut dibacakan sebagai narasi. Dipakai sebagai fixture regresi.
+DEC4_DRAFT = (
+    "Judul: The Red Balloon | Learn RED with Domang | Domang's World\n"
+    "SHORTS S1E1 — THE RED BALLOON\n"
+    "Format: YouTube Shorts, Vertical 1080×1920, target 50 seconds, English, ages 4-8\n"
+    "Location: Sunny Meadow — master painting, Daytime variant\n"
+    "Cast: Narrator (voice only, no avatar), Domang, Seroja, Harmoni\n"
+    "Learning word: RED only\n"
+    "\n"
+    "Visual locks for all scenes:\n"
+    "Domang — bipedal, exactly two legs and two arms, body vertical, chest facing forward, warm grey skin #9AA5B5, green baseball cap #3E7C4F with 'Domang' in white, two small identical white tusks, no cheek blush, woven basket carried on his trunk. Seroja — bipedal, smallest at 0.42 scale, light grey skin #B7BCC4, pink lotus #F2B8C6 behind her RIGHT ear, no tusks, very large round eyes. Harmoni — bipedal, 0.68 scale, slightly taller than Domang, grey skin #A3A8B0, plain yellow headband #FFD66B with no flower, two small identical white tusks, no cheek blush, cream songbook #FFF8E7 and short pencil. Balloon — true learning red #E63946 in every frame, never dull, never orange, never pink. Sunny Meadow daisies — white petals #FFFDF5 and yellow centers #FFD66B only.\n"
+    "\n"
+    "[Title Card — 3 seconds]\n"
+    "Visual: Storybook page over Sunny Meadow, title \"The Red Balloon\"\n"
+    "NARRATOR: \"Welcome to Domang's World!\"\n"
+    "\n"
+    "[Scene 1 — Sunny Meadow — 9 seconds]\n"
+    "Visual: Domang stands upright in the lower two-thirds of the vertical frame, holding the string of one big red balloon high in the center of the frame. Seroja stands beside him, waddling gently in place.\n"
+    "DOMANG: \"Lihat! That means look! A big balloon!\"\n"
+    "SEROJA: \"Me too! Me too!\"\n"
+    "\n"
+    "[Scene 2 — The Balloon Floats — 10 seconds]\n"
+    "Visual: The string slips gently from Domang's trunk. The balloon rises slowly. No panic, no crying, no danger. Slow wonder zoom.\n"
+    "DOMANG: \"I wonder why it floats up… Let's find out!\"\n"
+    "NARRATOR: \"A balloon filled with light air floats up, up, up! The balloon is red. Red!\"\n"
+    "On-screen text: Cream card #FFF8E7, large rounded letters, Fredoka Bold — RED\n"
+    "\n"
+    "[Scene 3 — Following the Balloon — 13 seconds]\n"
+    "Visual: Domang and Seroja walk upright at a gentle walking pace under the balloon. Giant white and yellow daisies in the background only.\n"
+    "DOMANG: \"Red balloon, red balloon, up in the blue sky!\"\n"
+    "SEROJA: \"Toot!\"\n"
+    "\n"
+    "[Scene 4 — The Wonder Find — 10 seconds]\n"
+    "Visual: The balloon drifts far away and becomes a small, safe dot. One red feather falls gently. Domang catches it and places it into his woven basket on screen.\n"
+    "NARRATOR: \"Domang found a red feather to remember.\"\n"
+    "DOMANG: \"A red feather! My first wonder find!\"\n"
+    "Continuity: Domang's basket after this episode contains the red feather only.\n"
+    "\n"
+    "[Ending — 5 seconds]\n"
+    "Visual: Harmoni enters holding his cream songbook and short pencil, swaying gently. Domang, Seroja, and Harmoni stand together and wave.\n"
+    "HARMONI: \"Let's sing it so we remember. Red, red, the red balloon!\"\n"
+    "ALL: \"Bye-bye!\"\n"
+    "On-screen end card: What did we learn today? RED\n"
+    "Continuity: Harmoni's songbook gains its first verse — The Red Balloon.\n"
+)
+
+
+def test_parse_script_lines_drops_visual_directions_dec4():
+    """Regresi 5 Des 2026: skrip Shorts 4 Des dibacakan utuh sebagai
+    narasi — 28 baris, 309 dtk — karena header, metadata, dan arahan
+    visual tidak disaring. Sesudah perbaikan: hanya 11 baris ucapan
+    yang lolos; tiap baris yang dibuang tercatat sebagai peringatan."""
+    lines, warnings = vo_mod.parse_script_lines(DEC4_DRAFT)
+    assert [(l["speaker"], l["text"]) for l in lines] == [
+        ("Narrator", '"Welcome to Domang\'s World!"'),
+        ("Domang", '"Lihat! That means look! A big balloon!"'),
+        ("Seroja", '"Me too! Me too!"'),
+        ("Domang", '"I wonder why it floats up… Let\'s find out!"'),
+        ("Narrator", '"A balloon filled with light air floats up, up, up! '
+                    'The balloon is red. Red!"'),
+        ("Domang", '"Red balloon, red balloon, up in the blue sky!"'),
+        ("Seroja", '"Toot!"'),
+        ("Narrator", '"Domang found a red feather to remember."'),
+        ("Domang", '"A red feather! My first wonder find!"'),
+        ("Harmoni", '"Let\'s sing it so we remember. Red, red, the red balloon!"'),
+        ("Narrator", '"Bye-bye!"'),
+    ]
+    joined = " ".join(l["text"] for l in lines)
+    for banned in ("#9AA5B5", "#E63946", "#FFF8E7", "Visual locks",
+                   "vertical frame", "zoom", "Storybook", "master painting",
+                   "SHORTS S1E1", "On-screen", "Continuity", "bipedal"):
+        assert banned not in joined, banned
+    # Tiap baris yang dibuang tercatat sebagai peringatan (bukan diam-diam).
+    assert len(warnings) >= 10
+    assert any("Visual" in w for w in warnings)
+    assert any("hex" in w for w in warnings)
+    assert any("label non-ucapan" in w for w in warnings)
+    # Perkiraan durasi: ~75 kata pada 125 kata/menit -> ~36 dtk
+    # (dari 309,5 dtk hasil sintesis sebelumnya) — masuk 30-50 dtk.
+    words = sum(len(l["text"].split()) for l in lines)
+    est_s = words / 125.0 * 60.0
+    assert 30 <= est_s <= 50, est_s
+
+
 # ---------------------------------------------------------------- verifikasi §8
 def test_verify_tts_result_ok_and_substitution():
     stdout = json.dumps({"ok": True, "voice": "avocado_v2:vdc_NOID72"})

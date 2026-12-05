@@ -244,6 +244,153 @@ def test_longform_task_helpers():
     assert lf_mod.LONGFORM_MAX_SCENES == 12
 
 
+# Naskah long-form task 19 ASLI (project_memory id 67, 64 karakter):
+# model hanya mengembalikan baris Judul — tanpa blok json scene.
+BLUE_PUDDLE_PROSE = (
+    "Judul: The Blue Puddle | Learn BLUE with Domang | Domang's World\n")
+
+
+def test_parse_scenes_rejects_blue_puddle_prose():
+    """Regresi 5 Des 2026: naskah long-form task 19 hanya berisi baris
+    Judul (memory 67) — parse_scenes HARUS menolaknya, begitu pula
+    prosa bebas tanpa JSON."""
+    assert lf_mod.parse_scenes(BLUE_PUDDLE_PROSE) == []
+    prose = (BLUE_PUDDLE_PROSE +
+             "\nDomang finds a blue puddle in Sunny Meadow. He splashes happily "
+             "with Seroja and Harmoni. They learn the color blue together.\n")
+    assert lf_mod.parse_scenes(prose) == []
+
+
+def _lf_script_task(client, headers, pid,
+                    title="Naskah Long-form 2026-12-08 — Long-form Test"):
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": title, "kind": "script"}, headers=headers)
+    assert r.status_code == 200, r.text
+    with connect() as conn:
+        return dict(conn.execute(
+            "SELECT * FROM tasks WHERE id = ?", (r.json()["id"],)).fetchone())
+
+
+def test_longform_script_prompt_is_json_only(client, owner, monkeypatch):
+    """Perbaikan executor 5 Des 2026: prompt naskah long-form tegas
+    JSON-only — TANPA 'Jawab dalam Bahasa Indonesia' (bertentangan
+    dengan tuntutan JSON) dan berisi contoh bentuk scene. Naskah Shorts
+    tetap memakai instruksi Bahasa Indonesia + aturan label VO."""
+    u = second_user(client, owner, email="lf-prompt@test.id")
+    p = make_project(client, u, name="LF Prompt", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    seen = {}
+
+    def fake_model(account_id, system, user_text, timeout=90):
+        seen["system"] = system
+        return (LF_DRAFT, None)
+
+    monkeypatch.setattr(svc, "_call_chat_model", fake_model)
+    task = _lf_script_task(client, u, pid)
+    assert svc.execute_agent_task(task, aid)["executed"] is True
+    assert "Jawab dalam Bahasa Indonesia" not in seen["system"]
+    assert "HANYA baris 'Judul:'" in seen["system"]
+    assert '"scenes":' in seen["system"]
+    assert "prefix label" not in seen["system"]  # label VO bukan untuk long-form
+    # Shorts: instruksi Bahasa Indonesia + aturan label VO tetap ada.
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Naskah Shorts 2026-12-08 — Shorts Test",
+                          "kind": "script"}, headers=u)
+    assert r.status_code == 200, r.text
+    with connect() as conn:
+        shorts_task = dict(conn.execute(
+            "SELECT * FROM tasks WHERE id = ?", (r.json()["id"],)).fetchone())
+    assert svc.execute_agent_task(shorts_task, aid)["executed"] is True
+    assert "Jawab dalam Bahasa Indonesia" in seen["system"]
+    assert "prefix label" in seen["system"]
+    assert "Visual:" in seen["system"]
+
+
+def test_longform_script_executor_repairs_prose_then_succeeds(
+        client, owner, monkeypatch):
+    """Perbaikan executor 5 Des 2026: percobaan pertama mengembalikan
+    prosa (hanya baris Judul, seperti task 19) -> executor mencoba
+    SEKALI lagi dengan perintah korektif; draft perbaikan yang valid
+    tersimpan dan task selesai."""
+    u = second_user(client, owner, email="lf-repair@test.id")
+    p = make_project(client, u, name="LF Repair", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    task = _lf_script_task(client, u, pid)
+    calls = {"systems": []}
+    responses = iter([(BLUE_PUDDLE_PROSE, None), (LF_DRAFT, None)])
+
+    def fake_model(account_id, system, user_text, timeout=90):
+        calls["systems"].append(system)
+        return next(responses)
+
+    monkeypatch.setattr(svc, "_call_chat_model", fake_model)
+    assert svc.execute_agent_task(task, aid)["executed"] is True
+    assert len(calls["systems"]) == 2
+    assert "HANYA baris 'Judul: <judul video>'" in calls["systems"][1]
+    assert "tanpa penjelasan, tanpa prosa" in calls["systems"][1]
+    mem = _memory(pid, "agent_result")
+    assert len(mem) == 2
+    assert [s["n"] for s in lf_mod.parse_scenes(mem[-1])] == [1, 2]
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task["id"],)).fetchone()
+    assert row["status"] == "done"
+
+
+def test_longform_script_executor_escalates_after_max_revisions(
+        client, owner, monkeypatch):
+    """Perbaikan executor 5 Des 2026: naskah yang tetap bukan JSON scene
+    sesudah repair loop menaikkan revisi; pada revisi ke-3 task jadi
+    needs_owner + inbox urgent ke owner — TIDAK pending selamanya
+    (task 19: rev 0 sesudah 15+ percobaan gagal)."""
+    u = second_user(client, owner, email="lf-escalate@test.id")
+    p = make_project(client, u, name="LF Escalate", niche="global kids")
+    pid = p["id"]
+    aid = _account_id(client, u)
+    task = _lf_script_task(client, u, pid)
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET revision = 2 WHERE id = ?", (task["id"],))
+    task["revision"] = 2
+    monkeypatch.setattr(
+        svc, "_call_chat_model",
+        lambda a, s, u_, timeout=90: (BLUE_PUDDLE_PROSE, None))
+    res = svc.execute_agent_task(task, aid)
+    assert res["executed"] is False
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status, revision FROM tasks WHERE id = ?",
+            (task["id"],)).fetchone()
+    assert (row["status"], row["revision"]) == ("needs_owner", 3)
+    assert any("scene JSON" in m["body"] and "3x" in m["body"]
+               for m in _inbox(aid))
+
+
+def test_call_chat_model_rejects_provider_error_string(
+        client, owner, monkeypatch):
+    """Regresi 5 Des 2026: provider mengembalikan 'Sorry, I ran into a
+    problem...' SEBAGAI jawaban — itu bukan draft dan tidak boleh
+    tersimpan sebagai agent_result (11 baris error di memory live)."""
+    u = second_user(client, owner, email="lf-errstr@test.id")
+    _provider_with_model(client, u, "chat", "muse-spark")
+    aid = _account_id(client, u)
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content":
+                "Sorry, I ran into a problem while responding. "
+                "Please try again."}}]}
+
+    _FakeHttp.post_fn = lambda url, **kw: _Resp()
+    monkeypatch.setattr(svc, "httpx", _FakeHttp)
+    text, note = svc._call_chat_model(aid, "system", "user")
+    assert text is None
+    assert "pesan error" in (note or "")
+
+
 def test_build_lf_vo_script_md_names_longform_file():
     md = lf_mod.build_lf_vo_script_md(
         [{"speaker": "Domang", "text": "Look, a red balloon!"}],

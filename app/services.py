@@ -584,6 +584,16 @@ def _call_chat_model(account_id: int, system: str, user_text: str, timeout: int 
         content = content.strip()
         if not content:
             return None, "provider mengembalikan jawaban kosong"
+        # 5 Des 2026 — bukti live: model berulang kali mengembalikan
+        # kalimat error ini SEBAGAI jawaban ("Sorry, I ran into a
+        # problem..."), lalu kalimat itu tersimpan sebagai draft
+        # (agent_result) dan dieksekusi berkali-kali tanpa hasil. Itu
+        # bukan draft — perlakukan sebagai kegagalan model supaya tidak
+        # mencemari memory.
+        if content.startswith("Sorry, I ran into a problem"):
+            return None, ("provider mengembalikan pesan error, bukan draft: "
+                          "'Sorry, I ran into a problem while responding. "
+                          "Please try again.'")
         return content[:4000], None
     except Exception as e:
         return None, f"gagal menghubungi provider: {str(e)[:120]}"
@@ -666,8 +676,15 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
         # scene JSON yang bisa dipecah jadi task video per scene. Baris
         # 'Judul:' tetap di baris pertama (dipakai saat publish), lalu
         # SATU blok ```json dengan {"scenes": [...]}.
+        # PERBAIKAN executor 5 Des 2026 (task 19 macet 19:00-21:00 WIB):
+        # instruksi lama "Jawab dalam Bahasa Indonesia" BERTENTANGAN dengan
+        # tuntutan output JSON — model menulis prosa Indonesia (atau hanya
+        # baris Judul) sehingga parse_scenes gagal tiap tick tanpa eskalasi.
+        # Untuk naskah long-form, instruksi bahasa itu TIDAK berlaku: draft
+        # = HANYA baris Judul + SATU blok json (narasi scene tetap Inggris).
+        _is_lf_script = kind == "script" and lf_mod.is_longform_task(task)
         _lf_scene_rule = ""
-        if kind == "script" and lf_mod.is_longform_task(task):
+        if _is_lf_script:
             _lf_scene_rule = (
                 f"INI NASKAH LONG-FORM: sesudah baris 'Judul:', keluarkan SATU blok "
                 f"```json dengan {{\"scenes\": [...]}} — tiap scene {{\"n\": nomor, "
@@ -676,11 +693,39 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 f"Inggris), \"speaker\": nama karakter sesuai bible project, "
                 f"\"duration_s\": perkiraan durasi detik}}. MAKSIMAL "
                 f"{lf_mod.LONGFORM_MAX_SCENES} scene. Jangan menulis teks lain di luar "
-                f"baris Judul dan blok json.")
+                f"baris Judul dan blok json. Contoh bentuk (SATU scene saja): "
+                f"```json\n{{\"scenes\": [{{\"n\": 1, \"prompt\": \"Domang the young "
+                f"elephant holds a red balloon in Sunny Meadow, soft 3D animation, "
+                f"front view\", \"narration\": \"Look, a red balloon!\", "
+                f"\"speaker\": \"Domang\", \"duration_s\": 10}}]}}\n```")
+        # Label baris non-ucapan (5 Des 2026, perbaikan tugas VO): arahan
+        # visual/metadata HARUS berlabel supaya tidak dibacakan sebagai
+        # narasi (parser VO membuang baris berlabel). Berlaku untuk naskah
+        # Shorts (teks bebas) — BUKAN long-form (visual sudah di field
+        # "prompt" tiap scene).
+        _vo_label_rule = ""
+        if kind in ("script", "content") and not _is_lf_script:
+            _vo_label_rule = (
+                "Semua yang BUKAN ucapan — arahan visual, spesifikasi karakter, "
+                "metadata format/lokasi/pemain/kata yang dipelajari, teks layar, "
+                "catatan kontinuitas — HARUS ditulis dengan prefix label "
+                "('Visual:', 'Format:', 'Location:', 'Cast:', 'On-screen text:', "
+                "'Continuity:'); baris berlabel TIDAK dibacakan sebagai narasi. "
+                "Narasi/dialog ditulis HANYA sebagai kalimat yang diucapkan "
+                "(dialog dengan prefix nama karakter). JANGAN menulis arahan "
+                "visual sebagai prosa tanpa label.")
+        if _is_lf_script:
+            _lang_rule = (
+                "Keluarkan HANYA baris 'Judul:' dan SATU blok ```json — tanpa "
+                "kalimat pembuka/penutup, tanpa penjelasan, tanpa prosa di luar "
+                "blok json. Jujur, dan jangan mengklaim hal yang tidak kamu kerjakan. ")
+        else:
+            _lang_rule = (
+                "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang "
+                "tidak kamu kerjakan. ")
         system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
                   "Kerjakan tugas berikut dengan mengikuti semua aturan bible yang tercantum. "
-                  "Jawab dalam Bahasa Indonesia, jujur, dan jangan mengklaim hal yang tidak kamu kerjakan. "
-                  + _title_rule + _lf_scene_rule)
+                  + _lang_rule + _title_rule + _lf_scene_rule + _vo_label_rule)
         draft, note = _call_chat_model(account_id, system, built["prompt"])
         if draft is None:
             if "belum ada model chat" in (note or ""):
@@ -697,18 +742,49 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                 "INSERT INTO project_memory (project_id, content, kind, created_at) "
                 "VALUES (?, ?, 'agent_result', ?)",
                 (project_id, draft, now_iso()))
-        if kind == "script" and lf_mod.is_longform_task(task):
+        if _is_lf_script:
             # Validasi naskah long-form: HARUS berisi daftar scene JSON
-            # yang bisa di-parse — bila tidak, task tetap pending supaya
-            # QC tidak memeriksa teks mentah yang tidak bisa dipecah
-            # jadi scene (task akan di-retry; Script Writer menulis ulang).
+            # yang bisa di-parse — bila tidak, QC tidak memeriksa teks
+            # mentah yang tidak bisa dipecah jadi scene.
+            # PERBAIKAN 5 Des 2026 (task 19): (a) bila parse gagal, coba
+            # SEKALI lagi dengan perintah korektif yang eksplisit — model
+            # sering mengembalikan prosa / hanya baris Judul pada
+            # percobaan pertama; (b) bila perbaikan juga gagal, naikkan
+            # revisi lewat task_revise — pada revisi ke-3 task jadi
+            # needs_owner + leader melapor urgent. Task TIDAK BOLEH
+            # pending selamanya seperti sebelumnya (rev 0 setelah 15+
+            # percobaan gagal).
             scenes = lf_mod.parse_scenes(draft)
             if not scenes:
-                _finish("pending",
-                        "naskah long-form tidak berisi daftar scene JSON yang valid — "
-                        "menunggu naskah multi-scene (blok ```json dengan "
-                        "{scenes: [{n, prompt, narration, speaker?, duration_s?}]})",
-                        worked=False)
+                _lf_fix_system = (
+                    "Kamu adalah agen Script Writer. Tulis ulang naskah long-form. "
+                    "Keluarkan HANYA baris 'Judul: <judul video>' lalu SATU blok "
+                    "```json {\"scenes\": [...]} — tanpa kalimat pembuka/penutup, "
+                    "tanpa penjelasan, tanpa prosa. Tiap scene: {\"n\": nomor, "
+                    "\"prompt\": deskripsi visual (bahasa Inggris), \"narration\": "
+                    "kalimat yang dibacakan (bahasa Inggris), \"speaker\": nama "
+                    "karakter, \"duration_s\": perkiraan detik. MAKSIMAL "
+                    f"{lf_mod.LONGFORM_MAX_SCENES} scene.")
+                draft2, _note2 = _call_chat_model(account_id, _lf_fix_system, built["prompt"])
+                if draft2 is not None:
+                    scenes = lf_mod.parse_scenes(draft2)
+                    if scenes:
+                        draft = draft2
+                        with connect() as conn:
+                            conn.execute(
+                                "INSERT INTO project_memory (project_id, content, kind, created_at) "
+                                "VALUES (?, ?, 'agent_result', ?)",
+                                (project_id, draft, now_iso()))
+            if not scenes:
+                with connect() as conn:
+                    rev = task_revise(conn, account_id, project_id, task,
+                                      "naskah long-form tidak berisi daftar scene JSON yang valid")
+                    if agent:
+                        _set_status(conn, agent["id"], "idle", False)
+                _leader_log(project_id,
+                            f"Task '{task['title']}' (Script Writer): naskah long-form tidak "
+                            f"berisi daftar scene JSON yang valid — percobaan ke-{rev['revision']} "
+                            f"dari {MAX_REVISIONS} (status: {rev['status']}).")
                 return {"executed": False, "reason": "naskah bukan JSON scene"}
             if len(scenes) > lf_mod.LONGFORM_MAX_SCENES:
                 _leader_log(project_id,
@@ -767,11 +843,21 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
             _leader_log(project_id, f"Task '{task['title']}' gagal QC setelah 3x revisi — needs_owner")
             return {"executed": False, "reason": "max revisions"}
         firmer = (result.get("auto_fix") or {}).get("firmer_prompt", "")
+        # Perbaikan draft juga harus menjaga label baris non-ucapan
+        # (5 Des 2026, perbaikan tugas VO) — kecuali naskah long-form,
+        # yang visualnya sudah di field "prompt" tiap scene.
+        _vo_label_fix = ""
+        if not lf_mod.is_longform_task(task):
+            _vo_label_fix = (
+                " Arahan visual/metadata HARUS memakai prefix label ('Visual:', "
+                "'Format:', 'Location:', 'Cast:', 'On-screen text:', "
+                "'Continuity:') — baris berlabel tidak dibacakan sebagai narasi; "
+                "jangan tulis arahan visual sebagai prosa tanpa label.")
         system = (f"Kamu adalah agen '{agent_name}' di project '{project['name']}'. {jobdesk} "
                   "Perbaiki draft berikut sampai lolos semua aturan bible. "
                   "Keluarkan HANYA draft yang sudah diperbaiki, TANPA header atau catatan revisi di atasnya "
                   "(tanpa 'Berikut revisi', tanpa 'Revision'), dan PERTAHANKAN baris 'Judul:' dari draft asal "
-                  "sebagai baris pertama bila ada.")
+                  "sebagai baris pertama bila ada." + _vo_label_fix)
         fixed, note = _call_chat_model(account_id, system, firmer + "\n\nDRAFT:\n" + draft)
         if fixed is None:
             _finish("pending", f"auto-fix gagal: {note}", worked=False)
