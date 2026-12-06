@@ -109,9 +109,20 @@ def update_notification_settings(account_id: int, fields: dict) -> dict:
     return get_notification_settings(account_id)
 
 
+def _dedup_key(body: str) -> str:
+    """Kunci stabil untuk dedup 24 jam (6 Des 2026, email juga nyampah):
+    peringatan 'Koneksi X ... akan habis <jam>' memuat jam habis yang
+    maju tiap refresh token — hash badan persis tidak pernah dedup,
+    sehingga tiap tick (5 menit) mengirim email baru untuk koneksi yang
+    sama. Yang stabil adalah nama platformnya; potong di situ."""
+    if "akan habis" in (body or ""):
+        return body.split(" (")[0]
+    return body
+
+
 def _body_hash(account_id: int, channel: str, body: str) -> str:
     return hashlib.sha256(
-        f"{account_id}|{channel}|{body}".encode("utf-8")).hexdigest()
+        f"{account_id}|{channel}|{_dedup_key(body)}".encode("utf-8")).hexdigest()
 
 
 def _already_sent(account_id: int, channel: str, body: str) -> bool:
@@ -313,6 +324,18 @@ def flush_notification_queue(limit: int = 20) -> dict:
                 if sent_any and not active_failed:
                     conn.execute("DELETE FROM notification_queue WHERE id = ?",
                                  (row["id"],))
+                    # 6 Des 2026, pangkas spam Pesan: notifikasi yang
+                    # sudah sampai lewat kanal aktif tidak perlu juga
+                    # duduk di Pesan — hapus salinan inbox-nya (yang
+                    # dibuat bersama antrean ini). Bila pengiriman
+                    # gagal / tidak ada kanal aktif, salinan inbox
+                    # tetap ada sebagai fallback.
+                    conn.execute(
+                        "DELETE FROM inbox_messages WHERE id = ("
+                        "SELECT id FROM inbox_messages WHERE account_id = ? "
+                        "AND project_id IS ? AND body = ? "
+                        "ORDER BY id DESC LIMIT 1)",
+                        (row["account_id"], row["project_id"], row["body"]))
                     out["sent"] += 1
                 elif active_failed:
                     age_old = conn.execute(

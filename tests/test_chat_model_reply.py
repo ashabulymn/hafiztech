@@ -1,9 +1,16 @@
 """Leader chatroom benar-benar menjawab lewat model (2 Des 2026):
 sebelumnya semua pesan dijawab kalimat baku tanpa pernah memanggil model.
-Probe HTTP di-mock — tanpa jaringan."""
+Probe HTTP di-mock — tanpa jaringan.
+
+Perubahan 6 Des 2026 (perbaikan loop): fallback model-gagal kini jujur
+("Maaf, saya tidak bisa menjawab sekarang...") tanpa klaim "Dicatat ke
+memory project"; "Halo" tidak lagi tersimpan sebagai project memory."""
+import sqlite3
+
 from conftest import make_project
 
 import app.routers.prompts as pr
+from app.config import settings
 
 
 class _FakeResp:
@@ -63,7 +70,14 @@ def test_project_chat_gets_real_model_reply(client, owner, monkeypatch):
     assert calls["json"]["model"] == "muse-spark"
     # System prompt membawa identitas leader project.
     assert "Proj Chat" in calls["json"]["messages"][0]["content"]
-    # Pesan owner tetap tersimpan sebagai project memory.
+    # "Halo" bukan instruksi — tidak lagi tersimpan sebagai project memory
+    # (predikat 6 Des 2026). Project tetap bisa dibaca.
+    conn = sqlite3.connect(settings.db_path)
+    n = conn.execute(
+        "SELECT COUNT(*) FROM project_memory WHERE project_id = ? AND kind = 'fact'",
+        (pid,)).fetchone()[0]
+    conn.close()
+    assert n == 0
     r = client.get(f"/api/projects/{pid}", headers=owner)
     assert r.status_code == 200
 
@@ -76,8 +90,9 @@ def test_no_model_falls_back_with_honest_note(client, owner):
     pid, rid = _project_room(client, other)
     r = _send(client, other, rid, "Halo")
     assert r.status_code == 200, r.text
-    assert "Dicatat ke memory project" in r.json()["reply"]
+    assert "Maaf, saya tidak bisa menjawab sekarang" in r.json()["reply"]
     assert "belum ada model chat" in r.json()["reply"]
+    assert "Dicatat" not in r.json()["reply"]
 
 
 def test_provider_without_key_falls_back(client, owner):
@@ -87,8 +102,9 @@ def test_provider_without_key_falls_back(client, owner):
     _provider_with_model(client, other, key=None)
     pid, rid = _project_room(client, other)
     r = _send(client, other, rid, "Halo")
-    assert "Dicatat ke memory project" in r.json()["reply"]
+    assert "Maaf, saya tidak bisa menjawab sekarang" in r.json()["reply"]
     assert "belum punya API key" in r.json()["reply"]
+    assert "Dicatat" not in r.json()["reply"]
 
 
 def test_provider_http_error_falls_back(client, owner, monkeypatch):
@@ -99,8 +115,9 @@ def test_provider_http_error_falls_back(client, owner, monkeypatch):
                         _FakeResp(500))
     r = _send(client, owner, rid, "Halo")
     assert r.status_code == 200, r.text
-    assert "Dicatat ke memory project" in r.json()["reply"]
+    assert "Maaf, saya tidak bisa menjawab sekarang" in r.json()["reply"]
     assert "HTTP 500" in r.json()["reply"]
+    assert "Dicatat" not in r.json()["reply"]
 
 
 def test_system_prompt_forbids_browser_claims(client, owner, monkeypatch):

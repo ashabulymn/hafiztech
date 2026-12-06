@@ -81,14 +81,19 @@ def test_tick_empty_project_counts_zero_and_no_false_claims(client, owner):
     # Tidak ada jadwal/provider/koneksi — tidak ada yang bisa jalan.
     assert res["schedules_run"] == 0
     assert res["tasks_executed"] == 0
-    bodies = _inbox_bodies(client, owner, after_id=before)
-    assert bodies, "tick project kosong harus melapor"
-    # Ringkasan tick ini sendiri jujur: kegagalan dijalankan disebut
-    # angkanya ("3 task gagal dijalankan"), bukan disembunyikan.
-    summary = [b for b in bodies if b.startswith("[Leader — Honest Empty Proj] Tick")]
-    assert summary, f"ringkasan tick tidak ada; inbox: {bodies}"
+    # 6 Des 2026 (pangkas spam Pesan): ringkasan tick TIDAK lagi ke
+    # Pesan — ia tetap ditulis, jujur, ke Log project. Yang dicek di
+    # sini: ringkasan Log-nya menyebut angka nyata (bukan klaim kosong).
+    r = client.get(f"/api/projects/{pid}/log", headers=owner)
+    assert r.status_code == 200, r.text
+    log_msgs = [row["message"] for row in r.json()["log"]]
+    summary = [m for m in log_msgs if m.startswith("Tick Honest Empty Proj:")]
+    assert summary, f"ringkasan tick tidak ada di Log; log: {log_msgs[:5]}"
     assert "0 jadwal jalan" in summary[0]
     assert "gagal dijalankan" in summary[0]
+    # Dan tick tidak menulis ringkasan ke Pesan (spam yang dipangkas).
+    bodies = _inbox_bodies(client, owner, after_id=before)
+    assert not any(b.startswith("[Leader — Honest Empty Proj] Tick") for b in bodies)
     # Kekurangan nyata sudah dilaporkan (oleh tick bootstrap saat project
     # dibuat — pesan gap di-dedupe 24 jam, jadi tick kedua tidak mengulang):
     # ambil semua inbox project ini, bukan hanya yang baru.

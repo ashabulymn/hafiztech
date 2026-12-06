@@ -755,6 +755,31 @@ def init_db(db_path: str = None):
                     "gowa_username", "gowa_password"):
             if col not in cols:
                 conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        # 6 Des 2026 (perbaikan loop chat): bersihkan data loop yang
+        # sudah telanjur tersimpan di project Domang's World. Idempotent
+        # — barisnya hilang sesudah boot pertama, jadi aman di-boot
+        # berikutnya. (a) 21 'fact' sampah di project 1 (sapaan,
+        # "Lanjutkan", keluhan, teks lampiran, perintah sekali jalan).
+        # Aturan sungguhan id 15/16/17 DIPERTAHANKAN. (b) Balasan baku
+        # loop + kalimat error provider di chatroom 1. Pesan job video
+        # ("Video selesai/gagal") dan pesan user TIDAK disentuh.
+        conn.execute(
+            "DELETE FROM project_memory WHERE kind = 'fact' AND project_id = 1 AND id IN "
+            "(7, 8, 9, 10, 11, 12, 14, 18, 19, 20, 21, 24, 26, 32, 33, 35, 36, 44, 95, 106, 107)")
+        conn.execute(
+            "DELETE FROM chat_messages WHERE chatroom_id = 1 AND "
+            "(body LIKE 'Dicatat ke memory project. Leader akan memakai ini%' "
+            "OR body = 'Sorry, I ran into a problem while responding. Please try again.')")
+        # 6 Des 2026 (pangkas spam Pesan): hapus sampah inbox yang sudah
+        # telanjur menumpuk — ringkasan tick (satu pesan tiap 5 menit,
+        # isinya sudah ada di Log project) dan peringatan 'akan habis'
+        # yang berulang tiap tick. Peringatan koneksi dibuat ulang
+        # (dedup 24 jam) oleh leader_check berikutnya bila masih
+        # berlaku, jadi tidak ada info yang hilang.
+        conn.execute(
+            "DELETE FROM inbox_messages WHERE body LIKE '%Tick %: % diperiksa,%'")
+        conn.execute(
+            "DELETE FROM inbox_messages WHERE body LIKE '%akan habis %'")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)

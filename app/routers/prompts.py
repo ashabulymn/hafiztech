@@ -249,13 +249,17 @@ def _leader_system_prompt(conn, room: dict) -> str:
         parts.append(f"Deskripsi project: {project['description']}")
     if project and project.get("niche"):
         parts.append(f"Niche: {project['niche']}")
+    # Cap CHAT saja (6 Des 2026, perbaikan loop): system prompt chat yang
+    # terlalu besar (80 aturan + 20 memory) membuat model timeout dan
+    # fallback berbohong. Generate TIDAK disentuh — build_prompt punya
+    # jalurnya sendiri di services.py.
     rules = []
     for bible in assigned_bibles(conn, room["project_id"]):
         for rule in active_rules(conn, bible["id"]):
             rules.append(f"- [{bible['name']}] {rule['text']}")
-            if len(rules) >= 80:
+            if len(rules) >= 20:
                 break
-        if len(rules) >= 80:
+        if len(rules) >= 20:
             break
     if rules:
         parts.append("ATURAN PROJECT (bible — harus dipatuhi saat generate):\n" + "\n".join(rules))
@@ -264,7 +268,7 @@ def _leader_system_prompt(conn, room: dict) -> str:
         parts.append("ATURAN LEADER (berlaku setiap saat):\n" + "\n".join(f"- {r}" for r in lrules))
     parts.append("KEADAAN PROJECT SAAT INI (data live — jangan mengarang):\n"
                  + leader_knowledge_snapshot(conn, room["project_id"], room["account_id"]))
-    memories = [f"- {m['content']}" for m in project_memory(conn, room["project_id"], limit=20)]
+    memories = [f"- {m['content']}" for m in project_memory(conn, room["project_id"], limit=8)]
     if memories:
         parts.append("MEMORY PROJECT (fakta/contoh dari owner):\n" + "\n".join(memories))
     return "\n\n".join(parts)
@@ -312,6 +316,19 @@ def _dedupe_reply(content: str):
     return text
 
 
+# Pesan assistant yang BUKAN percakapan — notifikasi job video, balasan
+# baku, dan kalimat error provider (6 Des 2026, perbaikan loop). Bila
+# masuk history model, model meniru nadanya dan loop menular; karena itu
+# dibuang dari payload model, BUKAN dari DB.
+_HISTORY_DROP_PREFIXES = (
+    "Video selesai",
+    "Video gagal",
+    "Dicatat ke memory project",
+    "Sorry, I ran into a problem",
+    "Permintaan '",
+)
+
+
 def _leader_model_reply(account_id: int, room: dict, text: str):
     """Ask the configured chat model to answer in the chatroom.
 
@@ -331,7 +348,7 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
         system = _leader_system_prompt(conn, room)
         history = [dict(r) for r in conn.execute(
             "SELECT role, body, attachments FROM chat_messages WHERE chatroom_id = ? "
-            "ORDER BY id DESC LIMIT 10", (room["id"],)).fetchall()][::-1]
+            "ORDER BY id DESC LIMIT 6", (room["id"],)).fetchall()][::-1]
     if not prov or not prov.get("api_key"):
         return None, f"provider '{model.get('provider_name')}' belum punya API key"
     # Attachment: leader hanya menerima METADATA file (nama, jenis, ukuran)
@@ -357,6 +374,11 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
     base_url = (prov.get("base_url") or model.get("base_url") or "").rstrip("/")
     messages = [{"role": "system", "content": system}]
     for h in history:
+        # Hygiene history: buang pesan assistant yang bukan percakapan
+        # (notifikasi job / balasan baku / kalimat error) — hanya
+        # percakapan sungguhan yang masuk ke model.
+        if h["role"] == "assistant" and (h["body"] or "").strip().startswith(_HISTORY_DROP_PREFIXES):
+            continue
         # Hygiene history: potong tiap body jadi maks 600 karakter supaya
         # pesan loop yang sudah tersimpan di DB tidak mendominasi prompt
         # balasan berikutnya (loop itu menular lewat history).
@@ -374,9 +396,22 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
     payload = {"model": model["model"], "messages": messages, "temperature": 0.7,
                "max_tokens": 800, "frequency_penalty": 0.6, "presence_penalty": 0.3}
     headers = {"Authorization": f"Bearer {prov['api_key']}"}
+    # Retry SEKALI bila gagal transport/timeout (6 Des 2026, perbaikan
+    # loop) — baru menyerah sesudah percobaan kedua. HTTP error (mis. 500)
+    # bukan transport: langsung jadi note, tanpa retry.
+    resp = None
+    last_exc = None
+    for _attempt in range(2):
+        try:
+            resp = httpx.post(base_url + "/chat/completions", headers=headers,
+                              json=payload, timeout=90)
+            break
+        except Exception as e:
+            last_exc = e
+            resp = None
+    if resp is None:
+        return None, f"gagal menghubungi provider: {str(last_exc)[:120]}"
     try:
-        resp = httpx.post(base_url + "/chat/completions", headers=headers,
-                          json=payload, timeout=90)
         if resp.status_code == 400:
             # Sebagian gateway menolak penalty params — coba sekali lagi
             # tanpa itu (tetap dengan max_tokens).
@@ -390,6 +425,11 @@ def _leader_model_reply(account_id: int, room: dict, text: str):
         content = content.strip()
         if not content:
             return None, "provider mengembalikan jawaban kosong"
+        # Kalimat error literal provider BUKAN jawaban (6 Des 2026):
+        # "Sorry, I ran into a problem..." sempat lolos dan disajikan
+        # sebagai jawaban leader.
+        if "sorry, i ran into a problem" in content.lower():
+            return None, "model mengembalikan pesan error provider, bukan jawaban"
         deduped = _dedupe_reply(content)
         if deduped is None:
             return None, "jawaban model berulang — dibuang"
@@ -474,6 +514,32 @@ def _start_video_job(account_id: int, chatroom_id: int, prompt: str):
 
 class MessageIn(BaseModel):
     body: str
+
+
+# Predikat "pesan ini instruksi/aturan owner" (6 Des 2026, perbaikan loop):
+# sebelumnya SETIAP pesan owner di chatroom project disimpan sebagai
+# project_memory 'fact' — "Halo", "Lanjutkan", keluhan, sampai teks
+# lampiran ikut tersimpan dan mengotori memory yang dibaca saat generate.
+_FACT_MARKERS = ("catat", "ingat", "aturan", "jangan", "selalu", "harus",
+                 "maksimal", "wajib", "tolong", "buatkan", "ganti", "pakai")
+_COMPLAINT_MARKERS = ("sayang sekali", "sayangnya", "kecewa", "padahal",
+                      "kenapa", "kok bisa", "gagal", "parah", "menyedihkan")
+
+
+def _looks_like_rule(text: str, has_attachments: bool = False) -> bool:
+    """True bila pesan tampak seperti instruksi/aturan owner yang layak
+    disimpan sebagai project memory 'fact'. Teks lampiran tidak pernah
+    disimpan (itu deskripsi file, bukan aturan). Keluhan tidak disimpan
+    walau panjang. Penanda instruksi menang atas penanda keluhan — mis.
+    "tolong perbaiki video yang gagal" tetap tersimpan."""
+    if has_attachments:
+        return False
+    lowered = (text or "").lower()
+    if any(m in lowered for m in _FACT_MARKERS):
+        return True
+    if any(m in lowered for m in _COMPLAINT_MARKERS):
+        return False
+    return len(text or "") > 40
 
 
 @router.post("/chatrooms/{chatroom_id}/messages")
@@ -636,8 +702,10 @@ async def send_chat_message(chatroom_id: int, request: Request,
 
     # Chatroom project: jawaban owner disimpan sebagai project memory —
     # SEBELUM balasan apa pun (termasuk media), supaya permintaan gambar/
-    # video juga tercatat.
-    if room.get("project_id") and text:
+    # video juga tercatat. HANYA bila tampak seperti instruksi/aturan
+    # (predikat _looks_like_rule, 6 Des 2026) — sapaan, keluhan, dan teks
+    # lampiran tidak disimpan.
+    if room.get("project_id") and text and _looks_like_rule(text, bool(attachments)):
         with connect() as conn:
             conn.execute(
                 "INSERT INTO project_memory (project_id, content, kind, created_at) VALUES (?, ?, 'fact', ?)",
@@ -722,10 +790,14 @@ async def send_chat_message(chatroom_id: int, request: Request,
         reply_text, note = _leader_model_reply(account["id"], room, text)
         if reply_text:
             return reply_with(reply_text, model_reply=True)
+        # Fallback jujur (6 Des 2026, perbaikan loop): JANGAN klaim
+        # "Dicatat ke memory project" bila model tidak menjawab — klaim
+        # itu yang membuat user mengulang pesan yang sama dan mendapat
+        # balasan baku yang sama lagi.
+        reason = note or "alasan tidak diketahui"
         return reply_with(
-            "Dicatat ke memory project. Leader akan memakai ini sebagai aturan/contoh "
-            "saat generate — dan bila ini aturan tetap, saya akan mempelajarinya ke bible."
-            + (f" (Catatan: {note}.)" if note else ""))
+            f"Maaf, saya tidak bisa menjawab sekarang ({reason}). "
+            "Coba kirim lagi sebentar lagi.")
     reply_text, note = _leader_model_reply(account["id"], room, text)
     if reply_text:
         return reply_with(reply_text, model_reply=True)

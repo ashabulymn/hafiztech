@@ -354,6 +354,17 @@ def _compute_findings(conn, project: dict, account_id: int) -> tuple:
     return findings, proposals, missing
 
 
+def _finding_dedup_prefix(project_name: str, finding: dict) -> str | None:
+    """Awalan stabil untuk dedup temuan (6 Des 2026, pangkas spam Pesan):
+    detail connection_expiring memuat jam habis yang berubah tiap refresh
+    token, jadi pencocokan badan persis tidak pernah dedup — yang stabil
+    adalah nama platformnya."""
+    if finding["kind"] == "connection_expiring":
+        platform = finding["detail"].split(" (")[0].removeprefix("Koneksi ")
+        return f"[Leader — {project_name}] Koneksi {platform}"
+    return None
+
+
 def leader_check(project_id: int, account_id: int) -> dict:
     """Leader proactively checks the project: checklist, expiring
     connections, schedules, failures. Findings become inbox messages and
@@ -366,8 +377,11 @@ def leader_check(project_id: int, account_id: int) -> dict:
             raise ValueError("project not found")
         findings, proposals, _missing = _compute_findings(conn, project, account_id)
     for f in findings:
-        inbox_message(account_id, project_id, "urgent" if f["kind"] in ("connection_expiring", "connection_error", "connection_effective", "schedule_failed") else "info",
-                      f"[Leader — {project['name']}] {f['detail']}")
+        # 6 Des 2026, pangkas spam Pesan: temuan yang sama cukup sekali
+        # sehari (dedup 24 jam; awalan stabil via _finding_dedup_prefix).
+        inbox_message_once(account_id, project_id, "urgent" if f["kind"] in ("connection_expiring", "connection_error", "connection_effective", "schedule_failed") else "info",
+                           f"[Leader — {project['name']}] {f['detail']}",
+                           dedup_prefix=_finding_dedup_prefix(project['name'], f))
     with connect() as conn:
         conn.execute(
             "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
@@ -398,6 +412,22 @@ def inbox_message(account_id: int, project_id, level: str, body: str, link_url: 
         if level == "urgent":
             notify_mod.queue_notification(account_id, project_id, body, link_url, conn=conn)
         return cur.lastrowid
+    # conn=None — jalur tanpa transaksi (6 Des 2026, pangkas spam Pesan):
+    # pesan urgent diteruskan DULU ke kanal aktif (WhatsApp/email). Bila
+    # sudah sampai lewat kanal (terkirim, atau sudah dikirim <24 jam —
+    # dedup notify), JANGAN tulis ke Pesan — itu duplikat yang memenuhi
+    # inbox. Bila tidak ada kanal aktif / semua gagal, tulis ke Pesan
+    # sebagai fallback supaya peringatan tidak hilang.
+    if level == "urgent":
+        try:
+            results = notify_mod.forward_urgent(account_id, project_id, body, link_url)
+        except Exception:
+            results = {}
+        delivered = bool(results) and not any(
+            (not r.get("sent")) and "dedup" not in str(r.get("detail", ""))
+            for r in results.values())
+        if delivered:
+            return None
     with connect() as c:
         cur = c.execute(
             "INSERT INTO inbox_messages (account_id, project_id, level, body, link_url, created_at) "
@@ -405,25 +435,31 @@ def inbox_message(account_id: int, project_id, level: str, body: str, link_url: 
             (account_id, project_id, level, body, link_url, now_iso()),
         )
         msg_id = cur.lastrowid
-    # Sudah commit (with connect() keluar di atas) — aman forward.
-    if level == "urgent":
-        try:
-            notify_mod.forward_urgent(account_id, project_id, body, link_url)
-        except Exception:
-            pass  # forward_urgent tidak pernah melempar; sabuk pengaman.
     return msg_id
 
 
 def inbox_message_once(account_id: int, project_id, level: str, body: str,
-                       window_hours: int = 24, link_url: str = None):
+                       window_hours: int = 24, link_url: str = None,
+                       dedup_prefix: str | None = None):
     """Kirim inbox hanya bila belum ada pesan yang sama dalam jendela waktu
     — supaya tick yang jalan tiap 5 menit tidak membanjiri Menu Pesan
-    dengan pemberitahuan yang sama berulang-ulang."""
+    dengan pemberitahuan yang sama berulang-ulang. Bila dedup_prefix
+    diberikan, yang dicek adalah pesan berawalan itu (6 Des 2026, pangkas
+    spam Pesan): perlu untuk temuan yang detailnya berubah tiap tick,
+    mis. 'Koneksi youtube ... akan habis <waktu>' — waktunya maju tiap
+    refresh token, jadi pencocokan badan persis tidak pernah dedup."""
     with connect() as conn:
-        row = conn.execute(
-            "SELECT id FROM inbox_messages WHERE account_id = ? AND project_id IS ? "
-            "AND level = ? AND body = ? AND created_at >= datetime('now', ?)",
-            (account_id, project_id, level, body, f"-{window_hours} hours")).fetchone()
+        if dedup_prefix:
+            row = conn.execute(
+                "SELECT id FROM inbox_messages WHERE account_id = ? AND project_id IS ? "
+                "AND level = ? AND body LIKE ? AND created_at >= datetime('now', ?)",
+                (account_id, project_id, level, dedup_prefix + "%",
+                 f"-{window_hours} hours")).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id FROM inbox_messages WHERE account_id = ? AND project_id IS ? "
+                "AND level = ? AND body = ? AND created_at >= datetime('now', ?)",
+                (account_id, project_id, level, body, f"-{window_hours} hours")).fetchone()
         if row:
             return None
     return inbox_message(account_id, project_id, level, body, link_url)
@@ -1894,7 +1930,8 @@ def leader_tick(project_id: int, account_id: int) -> dict:
             if f["kind"] in ("connection_expiring", "connection_error", "connection_effective",
                              "schedule_failed"):
                 sent = inbox_message_once(account_id, project_id, "urgent",
-                    f"[Leader — {project['name']}] {f['detail']}")
+                    f"[Leader — {project['name']}] {f['detail']}",
+                    dedup_prefix=_finding_dedup_prefix(project['name'], f))
                 if sent:
                     counts["escalated"] += 1
         for prop in proposals:
@@ -2164,10 +2201,11 @@ def leader_tick(project_id: int, account_id: int) -> dict:
                    f"{counts['schedules_run']} jadwal jalan, {counts['schedules_skipped']} jadwal dilewati, "
                    f"{counts['escalated']} butuh owner.")
         _leader_log(project_id, summary)
-        if needs_attention:
-            inbox_message(account_id, project_id,
-                          "urgent" if counts["escalated"] > 0 else "info",
-                          f"[Leader — {project['name']}] {summary}")
+        # 6 Des 2026, pangkas spam Pesan: ringkasan tick TIDAK lagi
+        # dikirim ke Pesan — isinya sudah ada di Log project, dan
+        # masalah sungguhan sudah punya pesannya sendiri (eskalasi /
+        # leader_error_report). Sebelumnya tiap tick (5 menit) yang
+        # bermasalah menulis satu pesan — 65 pesan dalam sehari.
         result = {"project_id": project_id, **counts,
                   "failed_executions": failed_executions,
                   "needs_attention": needs_attention, "summary": summary}

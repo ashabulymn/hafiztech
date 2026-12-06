@@ -155,7 +155,10 @@ def test_history_bodies_truncated_to_600(client, owner, monkeypatch):
     assert any(len(m["content"]) == 600 for m in history)
 
 
-def test_loop_model_reply_stores_default_not_loop(client, owner, monkeypatch):
+def test_loop_model_reply_falls_back_honestly(client, owner, monkeypatch):
+    # Dulu: jawaban model yang loop dibuang lalu diganti balasan baku
+    # "Dicatat ke memory project" — klaim yang memicu user mengulang pesan.
+    # Sekarang: fallback jujur tanpa klaim "Dicatat".
     _provider_with_model(client, owner)
     pid, rid = _project_room(client, owner)
     monkeypatch.setattr(pr.httpx, "post",
@@ -163,12 +166,13 @@ def test_loop_model_reply_stores_default_not_loop(client, owner, monkeypatch):
                         _completion("Siap, dicatat.\n\nSiap, dicatat.\n\nSiap, dicatat."))
     r = _send(client, owner, rid, "Status S1E1?")
     assert r.status_code == 200, r.text
-    assert "Dicatat ke memory project" in r.json()["reply"]
+    assert "Maaf, saya tidak bisa menjawab sekarang" in r.json()["reply"]
     assert "jawaban model berulang — dibuang" in r.json()["reply"]
+    assert "Dicatat" not in r.json()["reply"]
     conn = sqlite3.connect(settings.db_path)
     last = conn.execute(
         "SELECT body FROM chat_messages WHERE chatroom_id = ? AND role = 'assistant' "
         "ORDER BY id DESC LIMIT 1", (rid,)).fetchone()[0]
     conn.close()
     assert "Siap, dicatat." not in last
-    assert "Dicatat ke memory project" in last
+    assert "Maaf, saya tidak bisa menjawab sekarang" in last
