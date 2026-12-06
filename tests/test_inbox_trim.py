@@ -32,7 +32,7 @@ def _tag():
 
 
 # ------------------------------------------------- urgent vs Pesan
-def test_urgent_delivered_skips_inbox(monkeypatch):
+def test_urgent_delivered_skips_inbox(owner, monkeypatch):
     body = f"[test-{_tag()}] urgent terkirim"
     monkeypatch.setattr(notify_mod, "forward_urgent",
                         lambda *a, **k: {"email": {"sent": True, "detail": "ok"}})
@@ -40,7 +40,7 @@ def test_urgent_delivered_skips_inbox(monkeypatch):
     assert _inbox_count(f"%{body}%") == 0
 
 
-def test_urgent_no_channel_falls_back_to_inbox(monkeypatch):
+def test_urgent_no_channel_falls_back_to_inbox(owner, monkeypatch):
     body = f"[test-{_tag()}] urgent tanpa kanal"
     monkeypatch.setattr(notify_mod, "forward_urgent",
                         lambda *a, **k: {})
@@ -48,7 +48,7 @@ def test_urgent_no_channel_falls_back_to_inbox(monkeypatch):
     assert _inbox_count(f"%{body}%") == 1
 
 
-def test_urgent_failed_channel_falls_back_to_inbox(monkeypatch):
+def test_urgent_failed_channel_falls_back_to_inbox(owner, monkeypatch):
     body = f"[test-{_tag()}] urgent gagal kirim"
     monkeypatch.setattr(notify_mod, "forward_urgent",
                         lambda *a, **k: {"email": {"sent": False, "detail": "SMTP error"}})
@@ -56,7 +56,7 @@ def test_urgent_failed_channel_falls_back_to_inbox(monkeypatch):
     assert _inbox_count(f"%{body}%") == 1
 
 
-def test_urgent_already_sent_today_skips_inbox(monkeypatch):
+def test_urgent_already_sent_today_skips_inbox(owner, monkeypatch):
     body = f"[test-{_tag()}] urgent sudah dikirim"
     monkeypatch.setattr(notify_mod, "forward_urgent",
                         lambda *a, **k: {"email": {"sent": False,
@@ -65,7 +65,7 @@ def test_urgent_already_sent_today_skips_inbox(monkeypatch):
     assert _inbox_count(f"%{body}%") == 0
 
 
-def test_info_still_goes_to_inbox(monkeypatch):
+def test_info_still_goes_to_inbox(owner, monkeypatch):
     body = f"[test-{_tag()}] info biasa"
     called = []
     monkeypatch.setattr(notify_mod, "forward_urgent",
@@ -98,7 +98,7 @@ def test_finding_dedup_prefix_helper():
 
 
 # ------------------------------------------------- dedup email/WhatsApp
-def test_notify_dedup_key_expiring_same_connection(monkeypatch):
+def test_notify_dedup_key_expiring_same_connection(owner, monkeypatch):
     calls = []
     monkeypatch.setattr(notify_mod, "send_email_notification",
                         lambda *a, **k: calls.append(True) or (True, "ok"))

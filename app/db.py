@@ -763,9 +763,12 @@ def init_db(db_path: str = None):
         # Aturan sungguhan id 15/16/17 DIPERTAHANKAN. (b) Balasan baku
         # loop + kalimat error provider di chatroom 1. Pesan job video
         # ("Video selesai/gagal") dan pesan user TIDAK disentuh.
+        # Koreksi 22:30 WIB: enumerasi awal hanya melihat 24 fact
+        # terbaru — ternyata ada 6 fact lama (id 1–6: sapaan + perintah
+        # browser) yang juga sampah; ikut dihapus di sini.
         conn.execute(
             "DELETE FROM project_memory WHERE kind = 'fact' AND project_id = 1 AND id IN "
-            "(7, 8, 9, 10, 11, 12, 14, 18, 19, 20, 21, 24, 26, 32, 33, 35, 36, 44, 95, 106, 107)")
+            "(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 18, 19, 20, 21, 24, 26, 32, 33, 35, 36, 44, 95, 106, 107)")
         conn.execute(
             "DELETE FROM chat_messages WHERE chatroom_id = 1 AND "
             "(body LIKE 'Dicatat ke memory project. Leader akan memakai ini%' "
