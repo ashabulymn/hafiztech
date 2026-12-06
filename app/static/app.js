@@ -436,7 +436,7 @@ const pageHead = (title, sub, extra) =>
 
 /* ================= OWNER SPACE ================= */
 async function pageOwner(page) {
-  const [ov, ac, onb, gt, users, actLog, loginLog] = await Promise.all([
+  const [ov, ac, onb, gt, users, actLog, loginLog, notif] = await Promise.all([
     apiGet("/api/owner/overview").catch(e => { throw e; }),
     apiGet("/api/owner/action-center").catch(() => ({ items: [] })),
     apiGet("/api/owner/onboarding").catch(() => ({ steps: [], done: 0, total: 0 })),
@@ -444,6 +444,7 @@ async function pageOwner(page) {
     apiGet("/api/owner/users").catch(() => ({ users: [], invites: [] })),
     apiGet("/api/owner/activity-log").catch(() => ({ activity_log: [] })),
     apiGet("/api/owner/login-log").catch(() => ({ login_log: [] })),
+    apiGet("/api/owner/notifications").catch(() => ({})),
   ]);
   const projects = ov.projects || [];
   const statCard = (icon, label, num, sub) =>
@@ -526,6 +527,21 @@ async function pageOwner(page) {
     (usersHtml || '<tr><td colspan="5"><p class="empty">Belum ada pengguna.</p></td></tr>') + "</tbody></table></div>" +
     ((users.invites && users.invites.length) ? '<p class="muted small mt8">Pending invites: ' + esc(users.invites.map(i => i.email || i).join(", ")) + "</p>" : "") +
     '<div id="user-detail" class="mt12"></div></div></div>' +
+    '<div class="card mt16"><h3>Notifications</h3><p class="muted small">Pesan leader level urgent diteruskan ke WhatsApp dan/atau email, supaya tidak terlewat saat Anda tidak membuka dashboard. Pesan biasa (info) tetap hanya di Menu Pesan. Satu pesan yang sama hanya diteruskan sekali per 24 jam per kanal.</p>' +
+    '<div class="grid grid2 mt12">' +
+    '<div><div class="row"><button class="toggle' + (notif.forward_whatsapp ? " on" : "") + '" id="notif-wa-toggle" aria-label="WhatsApp notifications toggle"></button><span><b>WhatsApp</b></span></div>' +
+    '<p class="muted small mt8">Kirim lewat GoWA ke nomor di bawah.</p></div>' +
+    '<div><div class="row"><button class="toggle' + (notif.forward_email ? " on" : "") + '" id="notif-email-toggle" aria-label="Email notifications toggle"></button><span><b>Email</b></span></div>' +
+    '<p class="muted small mt8">Kirim ke email akun owner.</p></div></div>' +
+    '<div class="form-grid mt12">' +
+    '<div class="field"><label>WhatsApp Number</label><input id="notif-number" placeholder="6289655455661" value="' + esc(notif.notify_whatsapp_number || "") + '"></div>' +
+    '<div class="field"><label>GoWA Base URL</label><input id="notif-gowa-url" placeholder="https://whatsapp.masyamin.biz.id" value="' + esc(notif.gowa_base_url || "") + '"></div>' +
+    '<div class="field"><label>GoWA Device ID</label><input id="notif-gowa-device" placeholder="6285291916565@s.whatsapp.net" value="' + esc(notif.gowa_device_id || "") + '"></div>' +
+    '<div class="field"><label>GoWA Username</label><input id="notif-gowa-user" placeholder="" value="' + esc(notif.gowa_username || "") + '"></div>' +
+    '<div class="field"><label>GoWA Password</label><input id="notif-gowa-pass" type="password" placeholder="' + (notif.gowa_password_set ? "Sudah terisi — kosongkan bila tidak diubah" : "Belum diisi") + '"></div>' +
+    '</div>' +
+    '<div class="row mt12"><button class="btn" id="notif-save">Save</button><button class="btn secondary" id="notif-test-wa">Test WhatsApp</button><button class="btn secondary" id="notif-test-email">Test Email</button></div>' +
+    '<div id="notif-msg" class="mt8"></div></div>' +
     '<div class="grid grid2 mt16">' +
     '<div class="card"><h3>Activity Log</h3><div style="overflow-x:auto;max-height:320px;overflow-y:auto"><table><tbody>' +
     (logRows(actLog.activity_log, Object.keys((actLog.activity_log || [{}])[0] || {}).slice(0, 4)) || '<tr><td><p class="empty">Tidak ada aktivitas.</p></td></tr>') +
@@ -667,6 +683,50 @@ async function pageOwner(page) {
     try { const d = await apiPost("/api/owner/users/invite", { email }); $("#invite-msg", page).innerHTML = '<div class="alert green">Undangan dikirim: ' + esc(d.invited || email) + "</div>"; renderPage(); }
     catch (e) { apiErrorToast(e); }
   };
+  // Notifications (6 Des 2026) — toggle lokal, tersimpan saat Save.
+  let notifWa = !!notif.forward_whatsapp, notifEmail = !!notif.forward_email;
+  const syncNotifToggles = () => {
+    const w = $("#notif-wa-toggle", page), e = $("#notif-email-toggle", page);
+    if (w) w.classList.toggle("on", notifWa);
+    if (e) e.classList.toggle("on", notifEmail);
+  };
+  const nwt = $("#notif-wa-toggle", page);
+  if (nwt) nwt.onclick = () => { notifWa = !notifWa; syncNotifToggles(); };
+  const net = $("#notif-email-toggle", page);
+  if (net) net.onclick = () => { notifEmail = !notifEmail; syncNotifToggles(); };
+  const nSave = $("#notif-save", page);
+  if (nSave) nSave.onclick = async () => {
+    const msgEl = $("#notif-msg", page);
+    const pass = $("#notif-gowa-pass", page).value;
+    const body = {
+      forward_whatsapp: notifWa, forward_email: notifEmail,
+      notify_whatsapp_number: $("#notif-number", page).value.trim(),
+      gowa_base_url: $("#notif-gowa-url", page).value.trim(),
+      gowa_device_id: $("#notif-gowa-device", page).value.trim(),
+      gowa_username: $("#notif-gowa-user", page).value.trim(),
+    };
+    if (pass) body.gowa_password = pass;
+    try {
+      const d = await apiPut("/api/owner/notifications", body);
+      $("#notif-gowa-pass", page).value = "";
+      $("#notif-gowa-pass", page).placeholder = d.gowa_password_set ? "Sudah terisi — kosongkan bila tidak diubah" : "Belum diisi";
+      msgEl.innerHTML = '<div class="alert green">Pengaturan notifikasi disimpan.</div>';
+    } catch (e) { apiErrorToast(e); }
+  };
+  const notifTest = async (channel, btnLabel) => {
+    const msgEl = $("#notif-msg", page);
+    msgEl.innerHTML = '<div class="alert">Mengirim pesan test ' + esc(btnLabel) + '…</div>';
+    try {
+      const d = await apiPost("/api/owner/notifications/test", { channel });
+      msgEl.innerHTML = '<div class="alert green">Test ' + esc(btnLabel) + ' terkirim' + (d.detail ? ": " + esc(d.detail) : ".") + "</div>";
+    } catch (e) {
+      msgEl.innerHTML = '<div class="alert red">Test ' + esc(btnLabel) + ' gagal: ' + esc((e && e.detail) || "tidak diketahui") + "</div>";
+    }
+  };
+  const nTestWa = $("#notif-test-wa", page);
+  if (nTestWa) nTestWa.onclick = () => notifTest("whatsapp", "WhatsApp");
+  const nTestEmail = $("#notif-test-email", page);
+  if (nTestEmail) nTestEmail.onclick = () => notifTest("email", "Email");
   // Login history + send message
   $$("[data-login-hist]", page).forEach(b => b.onclick = async () => {
     try {

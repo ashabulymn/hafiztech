@@ -20,8 +20,30 @@ CREATE TABLE IF NOT EXISTS accounts (
     auto_accept INTEGER NOT NULL DEFAULT 0,
     forward_whatsapp INTEGER NOT NULL DEFAULT 0,
     forward_email INTEGER NOT NULL DEFAULT 0,
+    notify_whatsapp_number TEXT NOT NULL DEFAULT '',
+    gowa_base_url TEXT NOT NULL DEFAULT '',
+    gowa_device_id TEXT NOT NULL DEFAULT '',
+    gowa_username TEXT NOT NULL DEFAULT '',
+    gowa_password TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     last_login_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS notification_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    channel TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    sent_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    project_id INTEGER,
+    body TEXT NOT NULL,
+    link_url TEXT,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS invites (
@@ -724,6 +746,15 @@ def init_db(db_path: str = None):
         # (heuristik project job -> 9:16, ad-hoc -> 16:9).
         if "aspect_ratio" not in cols:
             conn.execute("ALTER TABLE media_jobs ADD COLUMN aspect_ratio TEXT")
+        # 6 Des 2026 (notifikasi owner): kolom GoWA + nomor WhatsApp di
+        # accounts — toggle forward_whatsapp/forward_email sudah ada sejak
+        # awal tapi belum pernah dipakai. DB baru mendapatkannya dari
+        # CREATE TABLE di atas; DB lama ditambah di sini.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        for col in ("notify_whatsapp_number", "gowa_base_url", "gowa_device_id",
+                    "gowa_username", "gowa_password"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         for name, category, desc, structure in BUILTIN_TEMPLATES:
             row = conn.execute(
                 "SELECT id FROM templates WHERE name = ? AND source = 'builtin'", (name,)

@@ -591,6 +591,93 @@ def set_global_toggle(body: GlobalToggleIn, account: dict = Depends(require_owne
     return {"automation_global": body.enabled}
 
 
+# ---------------------------------------------------------------- notifications
+# Notifikasi owner (6 Des 2026, perintah owner): pesan leader level
+# "urgent" diteruskan ke WhatsApp (GoWA) dan/atau email. Setting per
+# akun; password GoWA TIDAK PERNAH dikembalikan lewat API.
+class NotificationsIn(BaseModel):
+    forward_whatsapp: bool | None = None
+    forward_email: bool | None = None
+    notify_whatsapp_number: str | None = None
+    gowa_base_url: str | None = None
+    gowa_device_id: str | None = None
+    gowa_username: str | None = None
+    gowa_password: str | None = None
+
+
+@router.get("/notifications")
+def get_notifications(account: dict = Depends(require_owner)):
+    from ..notify import get_notification_settings
+    return get_notification_settings(account["id"])
+
+
+@router.put("/notifications")
+def set_notifications(body: NotificationsIn, account: dict = Depends(require_owner)):
+    from ..notify import update_notification_settings
+    fields = {}
+    if body.forward_whatsapp is not None:
+        fields["forward_whatsapp"] = body.forward_whatsapp
+    if body.forward_email is not None:
+        fields["forward_email"] = body.forward_email
+    if body.notify_whatsapp_number is not None:
+        num = body.notify_whatsapp_number.strip().replace(" ", "").lstrip("+")
+        if num and (not num.isdigit() or len(num) < 9 or len(num) > 16):
+            raise HTTPException(
+                status_code=400, detail="Nomor WhatsApp tidak valid — hanya angka, 9–16 digit")
+        fields["notify_whatsapp_number"] = num
+    if body.gowa_base_url is not None:
+        url = body.gowa_base_url.strip().rstrip("/")
+        if url and not url.startswith("https://"):
+            raise HTTPException(
+                status_code=400, detail="GoWA Base URL harus diawali https://")
+        fields["gowa_base_url"] = url
+    if body.gowa_device_id is not None:
+        fields["gowa_device_id"] = body.gowa_device_id.strip()
+    if body.gowa_username is not None:
+        fields["gowa_username"] = body.gowa_username.strip()
+    if body.gowa_password:
+        fields["gowa_password"] = body.gowa_password
+    return update_notification_settings(account["id"], fields)
+
+
+class NotificationTestIn(BaseModel):
+    channel: str
+
+
+@router.post("/notifications/test")
+def test_notification(body: NotificationTestIn, account: dict = Depends(require_owner)):
+    """Kirim satu pesan test ke owner via kanal yang dipilih. Melewati
+    dedup 24 jam (ini tes eksplisit, bukan forwarding otomatis)."""
+    from .. import notify as notify_mod
+    channel = (body.channel or "").strip().lower()
+    if channel == "whatsapp":
+        cfg = notify_mod._get_full_settings(account["id"])
+        phone = cfg.get("notify_whatsapp_number") or ""
+        if not cfg.get("gowa_base_url") or not cfg.get("gowa_device_id") \
+                or not cfg.get("gowa_username") or not cfg.get("gowa_password") or not phone:
+            raise HTTPException(status_code=400, detail="GoWA belum dikonfigurasi")
+        ok, detail = notify_mod.send_whatsapp_message(
+            cfg, phone,
+            "[HAFIZTECH] Test notifikasi WhatsApp — bila pesan ini sampai, "
+            "kanal WhatsApp owner sudah terhubung.")
+        if not ok:
+            raise HTTPException(status_code=502, detail=f"Test WhatsApp gagal: {detail}")
+        return {"ok": True, "channel": "whatsapp", "detail": detail}
+    if channel == "email":
+        from ..config import settings
+        if not settings.smtp_configured:
+            raise HTTPException(status_code=400, detail="SMTP belum dikonfigurasi")
+        ok, detail = notify_mod.send_email_notification(
+            account["email"],
+            "[HAFIZTECH] Test notifikasi email",
+            "Test notifikasi email HAFIZTECH — bila email ini sampai, "
+            "kanal email owner sudah terhubung.")
+        if not ok:
+            raise HTTPException(status_code=502, detail=f"Test email gagal: {detail}")
+        return {"ok": True, "channel": "email", "detail": detail}
+    raise HTTPException(status_code=400, detail="Channel tidak dikenal — pakai 'whatsapp' atau 'email'")
+
+
 # ---------------------------------------------------------------- leader rules
 class LeaderRulesIn(BaseModel):
     rules: list

@@ -16,6 +16,7 @@ import httpx
 from .db import AGENT_CATALOG, LEADER_FORBIDDEN, connect, now_iso, row_to_dict, utcnow
 
 from . import longform as lf_mod
+from . import notify as notify_mod
 
 MAX_REVISIONS = 3  # blueprint §15.27
 
@@ -377,13 +378,25 @@ def leader_check(project_id: int, account_id: int) -> dict:
 
 
 def inbox_message(account_id: int, project_id, level: str, body: str, link_url: str = None, conn=None):
-    """conn may be passed when already inside a transaction."""
+    """conn may be passed when already inside a transaction.
+
+    Notifikasi owner (6 Des 2026): pesan level "urgent" diteruskan ke
+    WhatsApp/email (modul app.notify). Dua jalur, supaya forwarding
+    TIDAK PERNAH jalan di dalam transaksi yang belum commit:
+    - conn=None: transaksi sendiri — baris commit saat `with connect()`
+      keluar, lalu forward langsung (try/except, tidak pernah melempar).
+    - conn diberikan: baris inbox + antrean forwarding ditulis dalam
+      transaksi pemanggil yang SAMA (commit/rollback bersama); antrean
+      dikirim oleh flush_notification_queue() di akhir leader_tick.
+    """
     if conn is not None:
         cur = conn.execute(
             "INSERT INTO inbox_messages (account_id, project_id, level, body, link_url, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (account_id, project_id, level, body, link_url, now_iso()),
         )
+        if level == "urgent":
+            notify_mod.queue_notification(account_id, project_id, body, link_url, conn=conn)
         return cur.lastrowid
     with connect() as c:
         cur = c.execute(
@@ -391,7 +404,14 @@ def inbox_message(account_id: int, project_id, level: str, body: str, link_url: 
             "VALUES (?, ?, ?, ?, ?, ?)",
             (account_id, project_id, level, body, link_url, now_iso()),
         )
-        return cur.lastrowid
+        msg_id = cur.lastrowid
+    # Sudah commit (with connect() keluar di atas) — aman forward.
+    if level == "urgent":
+        try:
+            notify_mod.forward_urgent(account_id, project_id, body, link_url)
+        except Exception:
+            pass  # forward_urgent tidak pernah melempar; sabuk pengaman.
+    return msg_id
 
 
 def inbox_message_once(account_id: int, project_id, level: str, body: str,
@@ -2164,6 +2184,14 @@ def leader_tick(project_id: int, account_id: int) -> dict:
             conn.execute(
                 "UPDATE agents SET status = 'active' WHERE project_id = ? AND role = 'leader'",
                 (project_id,))
+        # Notifikasi owner (6 Des 2026): kirim antrean forwarding urgent
+        # yang dibuat di dalam transaksi tick (mis. eskalasi task_revise)
+        # — semua transaksi itu sudah commit di titik ini. Tidak pernah
+        # melempar; kegagalan dicatat notify sendiri di project_log.
+        try:
+            notify_mod.flush_notification_queue()
+        except Exception:
+            pass
     return result
 
 
