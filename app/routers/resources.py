@@ -8,7 +8,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
@@ -1167,6 +1167,86 @@ def youtube_check_video(video: str, account: dict = CurrentAccount):
             "privacy_status": st.get("privacyStatus"),
             "published_at": sn.get("publishedAt"),
             "upload_status": st.get("uploadStatus")}
+
+
+YOUTUBE_THUMBNAIL_MAX_BYTES = 2_000_000  # batas YouTube untuk thumbnail kustom
+YOUTUBE_THUMBNAIL_TYPES = {"image/png", "image/jpeg"}
+
+
+@router.post("/connections/youtube/thumbnail")
+def youtube_set_thumbnail(
+    video_id: str = Form(...),
+    conn_id: int | None = Form(None),
+    file: UploadFile = File(...),
+    account: dict = CurrentAccount,
+):
+    """Pasang thumbnail kustom pada video YouTube milik channel yang terhubung
+    (thumbnails.set, 50 unit kuota, httpx saja seperti videos.insert).
+    Hanya thumbnail yang berubah — judul, deskripsi, dan status video TIDAK
+    disentuh. Sesudah set, snippet video dibaca ulang sebagai verifikasi dan
+    thumbnail baru dikembalikan. conn_id boleh kosong: bila hanya ada satu
+    koneksi YouTube OAuth yang connected, koneksi itu yang dipakai."""
+    vid = _extract_video_id(video_id)
+    if not vid:
+        raise HTTPException(status_code=400, detail="ID atau URL video YouTube tidak dikenali.")
+    with connect() as conn:
+        if conn_id is not None:
+            row = row_to_dict(conn.execute(
+                "SELECT * FROM connections WHERE id = ? AND account_id = ?",
+                (conn_id, account["id"])).fetchone())
+            if not row:
+                raise HTTPException(status_code=404, detail="Koneksi tidak ditemukan")
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM connections WHERE account_id = ? AND platform = 'youtube' "
+                "AND auth_method = 'oauth' AND status = 'connected' ORDER BY id",
+                (account["id"],)).fetchall()]
+            row = rows[0] if rows else None
+            if not row:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Belum ada koneksi YouTube OAuth terverifikasi.")
+    row = _youtube_oauth_conn(row)
+    content_type = (file.content_type or "").lower()
+    if content_type not in YOUTUBE_THUMBNAIL_TYPES:
+        raise HTTPException(status_code=400, detail="Thumbnail harus PNG atau JPEG.")
+    image = file.file.read()
+    if not image:
+        raise HTTPException(status_code=400, detail="File thumbnail kosong.")
+    if len(image) > YOUTUBE_THUMBNAIL_MAX_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Thumbnail {len(image)} byte — batas YouTube 2 MB.")
+    row = _google_valid_row(row)
+    try:
+        resp = httpx.post(
+            "https://www.googleapis.com/upload/youtube/v3/thumbnails/set",
+            params={"videoId": vid, "part": "snippet"},
+            headers={"Authorization": f"Bearer {row['access_token']}",
+                     "Content-Type": content_type},
+            content=image, timeout=60)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Gagal menghubungi YouTube API: {e}")
+    if resp.status_code != 200:
+        detail = f"YouTube menolak pemasangan thumbnail (HTTP {resp.status_code})"
+        try:
+            err = (resp.json() or {}).get("error", {}).get("message")
+            if err:
+                detail += ": " + str(err)[:200]
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail=detail)
+    verify = _youtube_get(row, "/videos", {"part": "snippet,status", "id": vid})
+    items = verify.get("items") or []
+    if not items:
+        raise HTTPException(
+            status_code=400,
+            detail="Thumbnail terkirim tapi video tidak bisa dibaca ulang.")
+    sn, st = items[0].get("snippet") or {}, items[0].get("status") or {}
+    return {"video_id": vid, "set": True,
+            "title": sn.get("title"), "privacy_status": st.get("privacyStatus"),
+            "thumbnails": {k: v.get("url")
+                           for k, v in (sn.get("thumbnails") or {}).items()}}
 
 
 @router.get("/connections/{conn_id}/open")
