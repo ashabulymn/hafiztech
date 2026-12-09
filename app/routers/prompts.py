@@ -23,8 +23,8 @@ from ..services import (
     assigned_bibles,
     create_video_job,
     leader_knowledge_snapshot,
+    memory_for_prompt,
     merged_leader_rules,
-    project_memory,
     router_pick,
 )
 
@@ -268,7 +268,10 @@ def _leader_system_prompt(conn, room: dict) -> str:
         parts.append("ATURAN LEADER (berlaku setiap saat):\n" + "\n".join(f"- {r}" for r in lrules))
     parts.append("KEADAAN PROJECT SAAT INI (data live — jangan mengarang):\n"
                  + leader_knowledge_snapshot(conn, room["project_id"], room["account_id"]))
-    memories = [f"- {m['content']}" for m in project_memory(conn, room["project_id"], limit=8)]
+    # Penjaga memory (9 Des 2026): pakai memory_for_prompt — baris raksasa
+    # (>200 rb karakter) tidak pernah masuk system prompt chat.
+    mem_rows, _mem_skipped = memory_for_prompt(conn, room["project_id"], limit=8)
+    memories = [f"- {m['content']}" for m in mem_rows]
     if memories:
         parts.append("MEMORY PROJECT (fakta/contoh dari owner):\n" + "\n".join(memories))
     return "\n\n".join(parts)

@@ -20,6 +20,16 @@ from . import notify as notify_mod
 
 MAX_REVISIONS = 3  # blueprint §15.27
 
+# Penjaga memory (9 Des 2026, perintah owner "Bersihkan"): satu baris
+# memory video_prompt_ready pernah berisi prompt lengkap dan BERLIPAT GANDA
+# tiap generate (35 jt → 70 jt → 140 jt karakter) — endpoint memory
+# project 1 mengembalikan ~290 MB dan semua panggilan provider timeout
+# (HTTP 500/502), mematikan rantai Shorts + long-form 7–8 Des. Baris yang
+# lebih besar dari ambang ini TIDAK PERNAH disertakan dalam prompt apa pun,
+# dan total bagian memory dalam satu prompt juga dibatasi ambang yang sama.
+MEMORY_MAX_CHARS_PER_ROW = 200_000
+MEMORY_MAX_TOTAL_CHARS = 200_000
+
 # Aturan standar Shorts (perintah owner 4 Des 2026): QC Shorts maks 1x
 # revisi — kalau masih gagal, dipakai draft terbaik dan rantai lanjut
 # (tanpa needs_owner). QC non-Shorts tetap MAX_REVISIONS (3x).
@@ -121,6 +131,31 @@ def project_memory(conn, project_id: int, limit: int = 20):
     return [dict(r) for r in rows]
 
 
+def memory_for_prompt(conn, project_id: int, limit: int = 20):
+    """Baris memory yang aman disertakan dalam prompt model.
+
+    Penjaga (9 Des 2026): baris dengan isi lebih besar dari
+    MEMORY_MAX_CHARS_PER_ROW dilewati sepenuhnya, dan total isi memory
+    dalam satu prompt dibatasi MEMORY_MAX_TOTAL_CHARS (baris terbaru
+    didahulukan; sisanya dilewati). Mengembalikan (kept, skipped) —
+    skipped berisi {"id", "kind", "chars", "reason"} untuk observabilitas.
+    """
+    kept, skipped, total = [], [], 0
+    for mem in project_memory(conn, project_id, limit=limit):
+        chars = len(mem.get("content") or "")
+        if chars > MEMORY_MAX_CHARS_PER_ROW:
+            skipped.append({"id": mem["id"], "kind": mem.get("kind"),
+                            "chars": chars, "reason": "row_too_large"})
+            continue
+        if total + chars > MEMORY_MAX_TOTAL_CHARS:
+            skipped.append({"id": mem["id"], "kind": mem.get("kind"),
+                            "chars": chars, "reason": "total_budget"})
+            continue
+        kept.append(mem)
+        total += chars
+    return kept, skipped
+
+
 def build_prompt(project_id: int, task: str, user_prompt: str) -> dict:
     """Compose the generation prompt: bible rules + memory + user request."""
     with connect() as conn:
@@ -134,7 +169,8 @@ def build_prompt(project_id: int, task: str, user_prompt: str) -> dict:
             for rule in active_rules(conn, bible["id"]):
                 rules.append(f"- [{bible['name']}] {rule['text']}")
                 sources.append({"type": "bible_rule", "bible": bible["name"], "rule_id": rule["id"]})
-        for mem in project_memory(conn, project_id):
+        mem_rows, mem_skipped = memory_for_prompt(conn, project_id)
+        for mem in mem_rows:
             memories.append(f"- {mem['content']}")
             sources.append({"type": "memory", "memory_id": mem["id"]})
     header = (
@@ -153,6 +189,7 @@ def build_prompt(project_id: int, task: str, user_prompt: str) -> dict:
         "prompt": "\n\n".join(parts),
         "rules_applied": len(rules),
         "memories_applied": len(memories),
+        "memories_skipped": mem_skipped,
         "sources": sources,
     }
 

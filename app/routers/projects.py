@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from ..auth import CurrentAccount
+from ..auth import CurrentAccount, OwnerAccount
 from ..db import connect, now_iso, row_to_dict, utcnow
 from ..services import (
     CALENDAR_EVENT_KINDS,
@@ -969,6 +969,31 @@ def add_memory(project_id: int, body: MemoryIn, account: dict = CurrentAccount):
             "INSERT INTO project_memory (project_id, content, kind, created_at) VALUES (?, ?, ?, ?)",
             (project_id, body.content, body.kind, now_iso()))
     return {"id": cur.lastrowid}
+
+
+@router.delete("/{project_id}/memory/{row_id}")
+def delete_memory(project_id: int, row_id: int, account: dict = OwnerAccount):
+    """Hapus SATU baris memory project (penjaga memory, 9 Des 2026).
+
+    Owner-only: baris memory raksasa (mis. video_prompt_ready 140 jt
+    karakter) meracuni semua prompt dan harus bisa dibuang tanpa
+    menyentuh baris lain. Mengembalikan id + kind + ukuran baris yang
+    dihapus; 404 bila baris tidak ada / bukan milik project ini.
+    """
+    with connect() as conn:
+        _get_project(conn, project_id, account["id"])
+        row = row_to_dict(conn.execute(
+            "SELECT id, kind, LENGTH(content) AS chars FROM project_memory "
+            "WHERE id = ? AND project_id = ?",
+            (row_id, project_id)).fetchone())
+        if not row:
+            raise HTTPException(status_code=404, detail="Baris memory tidak ditemukan")
+        conn.execute("DELETE FROM project_memory WHERE id = ?", (row_id,))
+        conn.execute(
+            "INSERT INTO project_log (project_id, at, kind, message) VALUES (?, ?, ?, ?)",
+            (project_id, now_iso(), "info",
+             f"Baris memory #{row_id} ({row['kind']}, {row['chars']} karakter) dihapus owner."))
+    return {"deleted": row["id"], "kind": row["kind"], "chars": row["chars"]}
 
 
 # ---------------------------------------------------------------- Other: backup/export/snapshot/rollback
