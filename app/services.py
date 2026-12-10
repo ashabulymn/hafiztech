@@ -541,13 +541,19 @@ def task_revise(conn, account_id: int, project_id: int, task: dict, reason: str 
     """Semantik revisi task (dipakai endpoint /revise dan tick): revisi
     +1; pada revisi ke-3 status jadi needs_owner + leader melapor urgent.
     Bila reason diberikan (alasan gagal sebenarnya dari eksekusi terakhir),
-    alasan itu ikut ditulis di pesan eskalasi — bukan kalimat umum."""
+    alasan itu ikut ditulis di pesan eskalasi — bukan kalimat umum.
+    Eskalasi urgent HANYA sekali, tepat saat revision == MAX_REVISIONS
+    (10 Des 2026): revision naik tepat 1 tiap panggilan, jadi == 3 pasti
+    kena tepat sekali; percobaan ulang sesudahnya (rev 4, 5, ...) tidak
+    mengirim pesan urgent baru — kalau tidak, retry tiap 15 menit
+    membanjiri owner dengan email urgent yang sama isunya tapi beda
+    alasan, dan dedup body-hash 24 jam tidak menangkapnya."""
     revision = task["revision"] + 1
     status = "needs_owner" if revision >= MAX_REVISIONS else task["status"]
     conn.execute(
         "UPDATE tasks SET revision = ?, status = ?, updated_at = ? WHERE id = ?",
         (revision, status, now_iso(), task["id"]))
-    if revision >= MAX_REVISIONS:
+    if revision == MAX_REVISIONS:
         detail = (f"[Leader] Task '{task['title']}' sudah 3x revisi dan masih gagal"
                   + (f" — alasan terakhir: {reason}" if reason else "")
                   + " — butuh tindakan owner.")
@@ -1158,12 +1164,14 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                             f"Task '{task['title']}': {note}. "
                             f"Audio bisa dibuat di luar lalu dipasang sebagai "
                             f"{lf_mod.lf_vo_audio_filename(run_date)} di chatroom project.")
-                inbox_message(account_id, project_id, "info",
-                              f"[Leader — {project['name']}] VO Long-form {run_date} belum bisa "
-                              f"disintesis — {reason}. "
-                              f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
-                              "buat audionya di luar lalu lampirkan "
-                              f"{lf_mod.lf_vo_audio_filename(run_date)} ke chatroom project ini.")
+                inbox_message_once(account_id, project_id, "info",
+                                 f"[Leader — {project['name']}] VO Long-form {run_date} belum bisa "
+                                 f"disintesis — {reason}. "
+                                 f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
+                                 "buat audionya di luar lalu lampirkan "
+                                 f"{lf_mod.lf_vo_audio_filename(run_date)} ke chatroom project ini.",
+                                 dedup_prefix=f"[Leader — {project['name']}] VO Long-form "
+                                             f"{run_date} belum bisa disintesis")
                 _finish("done", note + " — rantai lanjut tanpa karaoke")
                 return {"executed": True, "reason": "vo_tanpa_provider",
                         "vo_script": vo_script_path}
@@ -1258,12 +1266,14 @@ def execute_agent_task(task: dict, account_id: int) -> dict:
                         "Shortwave ATAU model TTS di muse2api — keduanya belum tersedia. "
                         f"Audio bisa dibuat di luar lalu dipasang sebagai vo-{run_date}.mp3 "
                         "di chatroom project.")
-            inbox_message(account_id, project_id, "info",
-                          f"[Leader — {project['name']}] VO Short {run_date} belum bisa "
-                          f"disintesis — {reason}. "
-                          f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
-                          "buat audionya di luar lalu lampirkan "
-                          f"vo-{run_date}.mp3 ke chatroom project ini.")
+            inbox_message_once(account_id, project_id, "info",
+                             f"[Leader — {project['name']}] VO Short {run_date} belum bisa "
+                             f"disintesis — {reason}. "
+                             f"Skrip VO tersimpan ({att['original_name']}, {len(usable)} baris) — "
+                             "buat audionya di luar lalu lampirkan "
+                             f"vo-{run_date}.mp3 ke chatroom project ini.",
+                             dedup_prefix=f"[Leader — {project['name']}] VO Short "
+                                         f"{run_date} belum bisa disintesis")
             _finish("done", note + " — rantai lanjut tanpa karaoke")
             return {"executed": True, "reason": "vo_tanpa_provider",
                     "vo_script": vo_script_path}

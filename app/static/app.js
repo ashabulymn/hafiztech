@@ -468,9 +468,10 @@ async function pageOwner(page) {
     (it.risk ? ' <span class="pill ' + (it.risk === "high" ? "red" : it.risk === "medium" ? "amber" : "blue") + '">' + esc(it.risk) + "</span>" : "") +
     (it.source ? ' <span class="kbd-tag">' + esc(it.source) + "</span>" : "") +
     '<div class="muted small">' + esc(it.why || "") + (it.deadline ? " · Deadline: " + esc(it.deadline) : "") + '</div>' +
-    (it.steps ? '<div class="small muted">' + esc(Array.isArray(it.steps) ? it.steps.join(" → ") : it.steps) + "</div>" : "") +
+    (it.steps ? '<div class="small mt8"><b>Yang harus dilakukan:</b> ' + esc(Array.isArray(it.steps) ? it.steps.join(" → ") : it.steps) + "</div>" : "") +
     (it.status === "needs_attention" ? '<div class="small" style="color:var(--red)">Needs attention — verifikasi gagal, masih terbuka.</div>' : "") +
     '</div><div class="row">' +
+    (it.target ? '<button class="btn secondary sm" data-ac-open="' + encodeURIComponent(JSON.stringify(it.target)) + '">Open</button>' : "") +
     (showComplete ? '<button class="btn sm" data-ac="' + esc(it.id) + '">Complete</button>' : '<span class="pill green">VERIFIED</span>') +
     (it.source === "stored" && showComplete ? '<button class="btn ghost sm" style="color:var(--red)" data-ac-cancel="' + esc(it.id) + '">Batalkan</button>' : "") +
     "</div></div></div>";
@@ -564,6 +565,16 @@ async function pageOwner(page) {
       toast(d.message || ("Item " + (d.status || "selesai") + "."), "ok");
       renderPage();
     } catch (e) { apiErrorToast(e); b.disabled = false; }
+  });
+  // Action Center "Open" — tombol ke halaman penyelesaian (10 Des 2026):
+  // target = {page, id?, tab?} dari API; tab project disetel dulu supaya
+  // langsung membuka tab Tasks/Scheduler/Overview yang tepat.
+  $$("[data-ac-open]", page).forEach(b => b.onclick = () => {
+    try {
+      const t = JSON.parse(decodeURIComponent(b.dataset.acOpen));
+      if (t.tab) state.projectTab = t.tab;
+      go(t.page, t.id || null);
+    } catch (e) { toast("Tujuan tidak valid.", "error"); }
   });
   // Action Center cancel — hanya item stored; item terhitung tidak bisa
   // dihapus (cara menghilangkannya: perbaiki kondisi penyebabnya).

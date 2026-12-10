@@ -174,3 +174,79 @@ def test_flush_keeps_inbox_copy_on_failure(monkeypatch):
     out = notify_mod.flush_notification_queue()
     assert out["failed"] >= 1
     assert _inbox_count(f"%{body}%") == 1
+
+
+# ------------------------------------------------- dedup eskalasi revisi
+# (10 Des 2026): retry tiap 15 menit memanggil task_revise berulang —
+# eskalasi urgent wajib terkirim tepat SEKALI saat revision == 3, bukan
+# tiap percobaan gagal sesudahnya (alasan berbeda membuat dedup body-hash
+# 24 jam tidak menangkap duplikatnya).
+def test_task_revise_escalates_only_once(client, owner):
+    p = make_project(client, owner, name=f"Revise Dedup {_tag()}")
+    pid = p["id"]
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Tugas revisi", "kind": "script"},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    for i in range(4):
+        with db_connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+            task = dict(row)
+            # Alasan sengaja dibedakan tiap percobaan — seperti retry
+            # nyata (model gagal dengan alasan berbeda tiap kali).
+            services.task_revise(conn, _oid(), pid, task,
+                                 reason=f"alasan percobaan {i + 1}")
+    with db_connect() as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM inbox_messages WHERE account_id = ? "
+            "AND project_id = ? AND level = 'urgent' "
+            "AND body LIKE '%sudah 3x revisi%'", (_oid(), pid)).fetchone()[0]
+        rev = conn.execute(
+            "SELECT revision, status FROM tasks WHERE id = ?",
+            (tid,)).fetchone()
+    assert tuple(rev) == (4, "needs_owner")
+    assert n == 1
+
+
+# ------------------------------------------------- dedup catatan VO
+# (10 Des 2026): catatan "VO belum bisa disintesis" wajib lewat
+# inbox_message_once dengan prefix stabil per project+tanggal — contoh
+# duplikat lama: dua pesan identik 5 Des selang 3 menit (id 879/880).
+def test_vo_note_dedup_once_per_project_date(client, owner):
+    p = make_project(client, owner, name=f"VO Dedup {_tag()}")
+    pid = p["id"]
+    prefix = (f"[Leader — {p['name']}] VO Short 2026-12-10 "
+              "belum bisa disintesis")
+    services.inbox_message_once(
+        _oid(), pid, "info",
+        prefix + " — tidak ada provider TTS di container. Skrip VO tersimpan "
+        "(vo-script-2026-12-10.md, 10 baris) — buat audionya di luar.",
+        dedup_prefix=prefix)
+    services.inbox_message_once(
+        _oid(), pid, "info",
+        prefix + " — sintesis Piper gagal — model tidak ditemukan. Skrip VO "
+        "tersimpan (vo-script-2026-12-10.md, 10 baris) — buat audionya di luar.",
+        dedup_prefix=prefix)
+    assert _inbox_count(prefix + "%") == 1
+
+
+def test_vo_note_sites_use_inbox_message_once():
+    import re
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent
+           / "app" / "services.py").read_text()
+    # Kedua situs catatan VO memakai inbox_message_once (bukan biasa).
+    assert re.search(
+        r'inbox_message_once\(account_id, project_id, "info",\s*\n\s*'
+        r'f"\[Leader — \{project\[\'name\'\]\}\] VO Short', src)
+    assert re.search(
+        r'inbox_message_once\(account_id, project_id, "info",\s*\n\s*'
+        r'f"\[Leader — \{project\[\'name\'\]\}\] VO Long-form', src)
+    # Tidak ada lagi inbox_message biasa untuk catatan VO.
+    assert not re.search(
+        r'(?<!once\()inbox_message\(account_id, project_id, "info",\s*\n\s*'
+        r'f"\[Leader — \{project\[\'name\'\]\}\] VO ', src)
+    # Prefix dedup stabil ada di kedua situs.
+    assert src.count('dedup_prefix=f"[Leader — {project[\'name\']}] VO ') == 2

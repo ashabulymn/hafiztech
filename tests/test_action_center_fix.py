@@ -436,3 +436,96 @@ def test_resolve_unknown_computed_id_404_or_honest_failure(client, owner):
         assert r.status_code == 200, (gone, r.text)
         assert r.json()["status"] == "needs_attention"
         assert detail in (r.json().get("detail") or "")
+
+
+# ------------------------------------------------------------------ tambahan
+# 10 Des 2026: tiap item yang perlu aksi wajib punya tombol ke halaman
+# penyelesaian (target {page,id?,tab?}) + teks langkah Bahasa Indonesia.
+def test_computed_actions_carry_target_and_steps(client, owner):
+    from pathlib import Path
+
+    # sched- + task-: satu project
+    p = make_project(client, owner, name="AC Target Proj")
+    pid = p["id"]
+    r = client.post(f"/api/projects/{pid}/schedules", json={
+        "name": "Jadwal Target", "time": "08:00", "task": "Publish video"},
+        headers=owner)
+    sid = r.json()["id"]
+    conn = sqlite3.connect(settings.db_path)
+    conn.execute("UPDATE schedules SET last_status = 'failed' WHERE id = ?", (sid,))
+    conn.commit()
+    conn.close()
+    r = client.post(f"/api/projects/{pid}/tasks",
+                    json={"title": "Tugas target", "kind": "script"}, headers=owner)
+    tid = r.json()["id"]
+    client.put(f"/api/projects/{pid}/tasks/{tid}", json={"status": "needs_owner"},
+               headers=owner)
+    # conflict-: aturan bible bertentangan
+    r = client.post("/api/bibles", json={"name": "B Target", "description": "x"},
+                    headers=owner)
+    bible_id = r.json()["id"]
+    r = client.post(f"/api/bibles/{bible_id}/rules", json={"text": "R1"},
+                    headers=owner)
+    rule_id = r.json()["rule_id"]
+    conn = sqlite3.connect(settings.db_path)
+    conn.execute("UPDATE bible_rules SET status = 'conflicted' WHERE id = ?", (rule_id,))
+    conn.commit()
+    conn.close()
+    # prov-: provider tanpa key
+    prov_id = _provider_no_key(client, owner, "TargetNoKey")
+    # appr-: approval di chatroom project
+    r = client.post("/api/chatrooms", json={"name": "AC Target Room", "kind": "general"},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    room_id = r.json()["id"]
+    conn = sqlite3.connect(settings.db_path)
+    cur = conn.execute(
+        "INSERT INTO approvals (account_id, chatroom_id, action, payload, status, created_at) "
+        "VALUES (?, ?, 'Hapus project Y', '{}', 'pending', ?)",
+        (_account_id(client, owner), room_id,
+         datetime.now(timezone.utc).isoformat()))
+    aid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    # ready-: project baru (tanpa bible/niche)
+    p2 = make_project(client, owner, name="AC Target Ready")
+    pid2 = p2["id"]
+    # conn-: koneksi kedaluwarsa — disisipkan TERAKHIR, tepat sebelum GET,
+    # supaya jendela antara insert dan baca seminimal mungkin (pola yang
+    # sama dipakai test_connection_verify_fails_when_expired).
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    conn = sqlite3.connect(settings.db_path)
+    cur = conn.execute(
+        "INSERT INTO connections (account_id, platform, account_name, auth_method, "
+        "status, expires_at, created_at) VALUES (?, 'youtube', 'YT Target', 'api', "
+        "'connected', ?, ?)",
+        (_account_id(client, owner), past,
+         datetime.now(timezone.utc).isoformat()))
+    cid = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    items = {i["id"]: i for i in
+             client.get("/api/owner/action-center", headers=owner).json()["items"]}
+    expected = {
+        f"conn-{cid}": {"page": "connection"},
+        f"sched-{sid}": {"page": "project", "id": pid, "tab": "scheduler"},
+        f"conflict-{rule_id}": {"page": "bible", "id": bible_id},
+        f"prov-{prov_id}": {"page": "provider"},
+        f"appr-{aid}": {"page": "prompts", "id": room_id},
+        f"task-{tid}": {"page": "project", "id": pid, "tab": "tasks"},
+        f"ready-{pid2}-bible": {"page": "project", "id": pid2, "tab": "overview"},
+        f"ready-{pid2}-template": {"page": "project", "id": pid2, "tab": "overview"},
+    }
+    for item_id, target in expected.items():
+        assert item_id in items, item_id
+        assert items[item_id].get("target") == target, (item_id, items[item_id].get("target"))
+        # Langkah "yang harus dilakukan" ada dan berbahasa Indonesia.
+        steps = items[item_id].get("steps") or ""
+        assert steps, item_id
+        assert "Buka " in steps, (item_id, steps)
+    # Frontend menampilkan label + tombol Open (data-ac-open).
+    app_js = (Path(__file__).resolve().parent.parent
+              / "app" / "static" / "app.js").read_text()
+    assert "Yang harus dilakukan:" in app_js
+    assert "data-ac-open" in app_js

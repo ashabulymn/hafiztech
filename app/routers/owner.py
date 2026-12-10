@@ -94,7 +94,8 @@ def _computed_actions(conn, account_id: int) -> list:
             "id": f"conn-{e['id']}", "title": f"Koneksi {e['platform']} ({e['account_name']}) sudah kedaluwarsa {e['expires_at']}",
             "why": "Otomatisasi bisa gagal bila koneksi habis.",
             "project_id": None, "risk": "Otomatisasi berhenti",
-            "steps": "Buka Connection > pilih platform > Reauth.",
+            "steps": "Buka Connection, cari koneksi yang kedaluwarsa, klik Reauth.",
+            "target": {"page": "connection"},
             "deadline": e["expires_at"], "verify_method": "connection_active",
             "verify_ref": e["id"], "status": "open", "source": "computed",
         })
@@ -106,7 +107,8 @@ def _computed_actions(conn, account_id: int) -> list:
             "id": f"sched-{f['id']}", "title": f"Jadwal '{f['name']}' gagal terakhir kali",
             "why": "Konten tidak terkirim sesuai jadwal.",
             "project_id": f["project_id"], "risk": "Konten tertunda",
-            "steps": "Buka project > Scheduler > jalankan ulang / dry-run.",
+            "steps": "Buka project, tab Scheduler, jalankan ulang jadwal atau dry-run.",
+            "target": {"page": "project", "id": f["project_id"], "tab": "scheduler"},
             "deadline": None, "verify_method": "schedule_ok",
             "verify_ref": f["id"], "status": "open", "source": "computed",
         })
@@ -118,7 +120,8 @@ def _computed_actions(conn, account_id: int) -> list:
             "id": f"conflict-{c['id']}", "title": f"Aturan bible '{c['name']}' bertentangan",
             "why": "Aturan baru bertentangan dengan aturan lama — owner harus memilih mana yang menang.",
             "project_id": None, "risk": "Bible tidak konsisten",
-            "steps": "Buka Bible > pilih aturan yang menang.",
+            "steps": "Buka Bible, buka aturan yang bertentangan, pilih aturan yang menang (Keep).",
+            "target": {"page": "bible", "id": c["bible_id"]},
             "deadline": None, "verify_method": "bible_no_conflict",
             "verify_ref": c["bible_id"], "status": "open", "source": "computed",
         })
@@ -130,7 +133,8 @@ def _computed_actions(conn, account_id: int) -> list:
             "id": f"prov-{p['id']}", "title": f"Provider '{p['name']}' belum punya kunci",
             "why": "Model tidak bisa dipakai tanpa kunci.",
             "project_id": None, "risk": "Generate gagal",
-            "steps": "Buka Provider > isi API key.",
+            "steps": "Buka Provider, isi API key provider ini, lalu simpan.",
+            "target": {"page": "provider"},
             "deadline": None, "verify_method": "provider_key_set",
             "verify_ref": p["id"], "status": "open", "source": "computed",
         })
@@ -138,7 +142,7 @@ def _computed_actions(conn, account_id: int) -> list:
     # PENDING masuk antrean owner). Resolve = approval sudah diputuskan
     # (Approve/Reject di chatroom).
     pending = conn.execute(
-        "SELECT a.id, a.action, c.project_id FROM approvals a "
+        "SELECT a.id, a.action, a.chatroom_id, c.project_id FROM approvals a "
         "LEFT JOIN chatrooms c ON c.id = a.chatroom_id "
         "WHERE a.account_id = ? AND a.status = 'pending' ORDER BY a.id",
         (account_id,)).fetchall()
@@ -148,7 +152,9 @@ def _computed_actions(conn, account_id: int) -> list:
             "title": f"Approval menunggu keputusan: {a['action']}",
             "why": "Leader meminta persetujuan owner sebelum menjalankan aksi berisiko.",
             "project_id": a["project_id"], "risk": "Aksi tertunda",
-            "steps": "Buka chatroom > putuskan approval (Approve/Reject).",
+            "steps": "Buka chatroom, cari approval ini, klik Approve atau Reject.",
+            # Tanpa chatroom tertaut, buka daftar chatroom saja.
+            "target": {"page": "prompts", "id": a["chatroom_id"]} if a["chatroom_id"] else {"page": "prompts"},
             "deadline": None, "verify_method": "approval_decided",
             "verify_ref": a["id"], "status": "open", "source": "computed",
         })
@@ -166,7 +172,8 @@ def _computed_actions(conn, account_id: int) -> list:
             "title": f"Tugas '{t['title']}' ({t['project_name']}) butuh owner — {t['status']}",
             "why": "Tugas gagal / butuh keputusan owner; otomatisasi tidak bisa lanjut sendiri.",
             "project_id": t["project_id"], "risk": "Tugas macet",
-            "steps": "Buka project > Tasks > perbaiki atau tutup tugas.",
+            "steps": "Buka project, tab Tasks, perbaiki tugasnya atau tutup tugas bila tidak jadi dikerjakan.",
+            "target": {"page": "project", "id": t["project_id"], "tab": "tasks"},
             "deadline": None, "verify_method": "task_ok",
             "verify_ref": t["id"], "status": "open", "source": "computed",
         })
@@ -190,7 +197,8 @@ def _computed_actions(conn, account_id: int) -> list:
                 "title": f"Project '{pname}' belum ada bible di-assign",
                 "why": "Konten dibuat tanpa aturan bible — hasil bisa meleset dari karakter/niche.",
                 "project_id": pid, "risk": "Konten tidak konsisten",
-                "steps": "Buka project > Assign Bible.",
+                "steps": "Buka project, pilih bible di Assign Bible, klik Assign Bible.",
+                "target": {"page": "project", "id": pid, "tab": "overview"},
                 "deadline": None, "verify_method": "readiness_gap",
                 "verify_ref": f"{pid}:bible", "status": "open", "source": "computed",
             })
@@ -200,7 +208,8 @@ def _computed_actions(conn, account_id: int) -> list:
                 "title": f"Project '{pname}' belum ada niche/template dipilih",
                 "why": "Leader tidak tahu niche project — riset dan naskah tidak terarah.",
                 "project_id": pid, "risk": "Konten tidak terarah",
-                "steps": "Buka project > Edit > isi Niche.",
+                "steps": "Buka project, klik Edit, isi Niche, lalu simpan.",
+                "target": {"page": "project", "id": pid, "tab": "overview"},
                 "deadline": None, "verify_method": "readiness_gap",
                 "verify_ref": f"{pid}:template", "status": "open", "source": "computed",
             })
@@ -210,7 +219,8 @@ def _computed_actions(conn, account_id: int) -> list:
                 "title": f"Project '{pname}' belum ada leader aktif",
                 "why": "Tanpa leader, tidak ada yang mengeksekusi agen dan memantau project.",
                 "project_id": pid, "risk": "Project tidak jalan",
-                "steps": "Buka project > Decide Agents (Leader) untuk membuat leader.",
+                "steps": "Buka project, klik Decide Agents (Leader) untuk membuat leader.",
+                "target": {"page": "project", "id": pid, "tab": "overview"},
                 "deadline": None, "verify_method": "readiness_gap",
                 "verify_ref": f"{pid}:leader", "status": "open", "source": "computed",
             })
@@ -220,7 +230,8 @@ def _computed_actions(conn, account_id: int) -> list:
                 "title": f"Project '{pname}' otomatisasi ON tapi belum ada jadwal",
                 "why": "Otomatisasi aktif tapi tidak ada yang dijadwalkan — leader tidak punya pekerjaan rutin.",
                 "project_id": pid, "risk": "Otomatisasi diam",
-                "steps": "Buka project > Scheduler > tambah jadwal.",
+                "steps": "Buka project, tab Scheduler, tambah jadwal baru.",
+                "target": {"page": "project", "id": pid, "tab": "scheduler"},
                 "deadline": None, "verify_method": "readiness_gap",
                 "verify_ref": f"{pid}:schedule", "status": "open", "source": "computed",
             })
@@ -352,6 +363,10 @@ def action_center(account: dict = Depends(require_owner)):
             "SELECT * FROM action_items WHERE account_id = ? ORDER BY id", (account["id"],)).fetchall()]
         for s in stored:
             s["source"] = "stored"
+            # Item stored lama yang terikat project: arahkan ke halaman
+            # project itu (10 Des 2026 — tombol Open di Action Center).
+            if s.get("project_id"):
+                s["target"] = {"page": "project", "id": s["project_id"]}
         actionable = [s for s in stored if s["status"] in ("open", "needs_attention")]
         verified = [s for s in stored if s["status"] == "verified"]
         items = _computed_actions(conn, account["id"]) + actionable
